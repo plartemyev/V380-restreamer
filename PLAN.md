@@ -1,0 +1,928 @@
+# Implementation Plan: V380 Restreamer
+
+Status: planning. No service code exists yet. This document defines the
+clean-room implementation plan for a pure C23 Linux service that talks to V380
+cameras over the LAN and republishes their streams over RTSP/ONVIF without any
+cloud dependency.
+
+Normative protocol notes: `docs/PROTOCOL.md`.
+Contributor rules: `CONTRIBUTING.md`.
+License: GPL-2.0-only. See `LICENSE`.
+
+---
+
+## 1. Goals and non-goals
+
+### Goals
+
+- Direct LAN operation against V380-series cameras (TCP 8800), no vendor cloud,
+  no relay, no Internet dependency.
+- One process serving multiple cameras and multiple stream qualities.
+- RTSP output for H.264 video and PCM A-law audio, suitable for Frigate, VLC,
+  ffmpeg, and other standard clients.
+- SD (640x360) and HD (1280x720) streams, including simultaneous SD+HD when the
+  camera allows it.
+- Reliable reconnect with bounded backoff; camera resets and network loss must
+  not require a service restart.
+- Bounded memory and CPU, explicit backpressure, no unbounded queues.
+- Optional ONVIF device/media/PTZ endpoints for NVR integration.
+- Strict configuration validation, no credentials on the command line, and
+  systemd-friendly privilege separation.
+- Clean-room C23 implementation, GPL-2.0-only.
+
+### Non-goals for v1
+
+- Vendor cloud/P2P/relay mode. The protocol notes in this repository cover the
+  direct LAN path only.
+- Translating or porting any existing V380 decoder implementation. Only the
+  wire protocol and observed behavior are inputs.
+- H.265/HEVC streams, transcoding, recording, AI analytics, or a full web UI.
+- Snapshot/MJPEG endpoints. Producing JPEG requires an H.264 decoder/encoder and
+  is deliberately outside a minimal C service; RTSP is the media interface.
+- Full ONVIF conformance, WS-Discovery, WS-Security, or HTTPS/TLS termination.
+- Windows/macOS support. Target is Linux/POSIX.
+- Automatic port scanning or aggressive discovery. Cameras are fragile and
+  fixed configuration is preferred.
+
+---
+
+## 2. Clean-room and licensing rules
+
+- License is **GPL-2.0-only**, not "or later". Every source file carries
+  `SPDX-License-Identifier: GPL-2.0-only`.
+- The implementation must be written from `docs/PROTOCOL.md` and wire
+  observations. Do not copy, translate, or mechanically port code from prior
+  C#, C++, Java, Python, or decompiled sources.
+- Protocol constants and field layouts are facts, not code. Test vectors may be
+  generated independently (NIST AES vectors, synthetic frames, a mock camera).
+- Contributors attest to provenance in the pull request. Reviewers reject code
+  that resembles a translation of prior art without an independent
+  specification and tests.
+- No real device IDs, IP addresses, passwords, captures, or customer data in
+  the repository. Tests use RFC 5737 documentation addresses and synthetic
+  credentials.
+- Inbound contributions are GPL-2.0-only. Use `git commit -s` (DCO) and keep the
+  sign-off chain.
+
+---
+
+## 3. Target platform and dependencies
+
+| Item | Decision |
+|---|---|
+| Language | C23 (`-std=c23`), ISO C plus POSIX.1-2008 |
+| OS | Linux (aarch64 and x86_64), kernel 5.10+ |
+| Compilers | GCC >= 14 or Clang >= 18, `-Werror` in CI |
+| Build | Meson >= 1.4 + Ninja |
+| Crypto | OpenSSL libcrypto >= 3.0 (`EVP_*`, `RAND_bytes`) |
+| Event loop | Linux `epoll`, `signalfd`, `timerfd`, nonblocking sockets |
+| Threads | Single reactor thread for v1; optional worker pool later |
+| Media | Raw H.264 packetization; no FFmpeg/GStreamer |
+| XML/HTTP | Small in-tree tokenizer/HTTP/1.1 server for ONVIF; no libxml2 |
+| Config | Strict INI subset parsed in-tree; no external parser |
+| Tests | In-tree C test harness; mock camera; optional ffprobe/VLC externally |
+
+Rationale: a single-threaded reactor removes lock complexity and is sufficient
+for a handful of cameras and RTSP clients. AES-128-ECB over a few MB/s is cheap.
+If profiling later shows a bottleneck, a worker pool can be added behind an
+explicit queue without changing the protocol layer.
+
+Dependency policy:
+
+- libcrypto is used for AES and random bytes. Do not implement AES from scratch.
+- No FFmpeg/libavcodec in v1. Audio is repacketized PCMA; video is passed
+  through as H.264.
+- No libevent/libuv; the epoll reactor is small and testable.
+- No libxml2; ONVIF needs only a bounded subset and accepting arbitrary XML
+  entities would be a security risk.
+- No DNS resolution in the service; camera addresses are IPv4 literals.
+
+---
+
+## 4. Repository layout
+
+```
+.
+├── LICENSE
+├── README.md
+├── PLAN.md
+├── CONTRIBUTING.md
+├── .gitignore
+├── meson.build
+├── docs/
+│   ├── PROTOCOL.md
+│   ├── CONFIGURATION.md
+│   └── DEPLOYMENT.md
+├── include/v380/
+│   ├── config.h
+│   ├── log.h
+│   ├── loop.h
+│   ├── camera.h
+│   ├── stream.h
+│   ├── frame.h
+│   ├── crypto.h
+│   └── ...
+├── src/
+│   ├── main.c
+│   ├── config.c
+│   ├── log.c
+│   ├── loop.c
+│   ├── net.c
+│   ├── camera.c
+│   ├── stream.c
+│   ├── auth.c
+│   ├── prelogin.c
+│   ├── media_login.c
+│   ├── frame.c
+│   ├── crypto.c
+│   ├── rtsp/
+│   │   ├── rtsp.c
+│   │   ├── rtp.c
+│   │   └── sdp.c
+│   ├── http/
+│   │   ├── http.c
+│   │   ├── onvif.c
+│   │   └── xml.c
+│   └── util/
+│       ├── buf.c
+│       ├── endian.c
+│       ├── time.c
+│       ├── hex.c
+│       └── rand.c
+├── tests/
+│   ├── unit/
+│   ├── integration/
+│   ├── fuzz/
+│   └── mock/
+├── packaging/
+│   ├── systemd/v380-restreamer.service
+│   └── v380-restreamer.conf.example
+└── man/v380-restreamer.1
+```
+
+Source files are added per milestone; the layout is fixed early to prevent
+architectural drift.
+
+---
+
+## 5. Architecture
+
+### 5.1 Process model
+
+One process, one reactor thread, no blocking calls in the event loop:
+
+```
+                    ┌──────────────────────────────┐
+                    │         epoll reactor        │
+                    │  listeners / timers / signal │
+                    └──────────────┬───────────────┘
+                                   │
+      ┌────────────────────────────┼────────────────────────────┐
+      │                            │                            │
+┌─────▼─────┐              ┌───────▼───────┐            ┌───────▼───────┐
+│  Camera   │              │  Camera       │            │  RTSP/HTTP    │
+│  stream A │              │  stream B     │            │  clients      │
+│  state    │              │  state        │            │  state        │
+└─────┬─────┘              └───────┬───────┘            └───────┬───────┘
+      │                            │                            │
+      └───────────────┬────────────┴────────────────────────────┘
+                      │
+              ┌───────▼────────┐
+              │ frame bus      │
+              │ refcounted     │
+              │ keyframe cache │
+              └────────────────┘
+```
+
+- `camera` is configuration plus per-camera state and PTZ queue.
+- `camera_stream` is one TCP session/quality (SD or HD); parallel qualities are
+  independent state machines.
+- `frame_bus` fans frames out to RTSP clients and the keyframe cache.
+- A single frame is stored once; clients hold references, not copies.
+
+### 5.2 Main modules
+
+| Module | Responsibility |
+|---|---|
+| `config` | Parse/validate INI, secrets, limits; immutable after startup |
+| `log` | Structured key=value logging, levels, rate limiting, no secrets |
+| `loop` | epoll registration, timers, signalfd, graceful shutdown |
+| `net` | Nonblocking connect/accept, exact read/write helpers, address formatting |
+| `camera` | Camera lifecycle, stream state machines, reconnect/backoff, PTZ queue |
+| `auth` | Cmd 1167/1168 build/parse, password envelope, capability decode |
+| `prelogin` | Cmd 377/477 separate connection |
+| `media_login` | Cmd 301/401, optional 6-byte ack, media key selection |
+| `frame` | 12-byte fragment parser, assembly, validation, 16-byte header skip |
+| `crypto` | AES-128-ECB via libcrypto, key derivation/zeroization, random keys |
+| `rtsp` | RTSP/1.0 sessions, TCP interleaved and UDP RTP/RTCP |
+| `rtp` | H.264 FU-A/STAP-A packetization, PCMA packetization, pacing |
+| `sdp` | Dynamic SDP, SPS/PPS cache, profile-level-id |
+| `http` | HTTP/1.1 listener, health/metrics, ONVIF transport |
+| `onvif` | SOAP dispatch, device/media/PTZ services |
+| `xml` | Bounded XML tokenizer, no DTD/entities, depth limit |
+| `util` | Bounds-checked buffers, endian helpers, time, hex, random |
+
+### 5.3 Concurrency and ownership
+
+- All state is owned by the reactor thread. No locks in v1.
+- Camera sockets and RTSP/HTTP clients are nonblocking; every read/write path
+  is a state machine.
+- Frame references are `struct frame { _Atomic uint32_t refs; ... }` so a future
+  worker pool can be added without changing clients.
+- No allocation on the hot path after warm-up where practical: frame buffers
+  use size-class pools; connection objects use a free list.
+- A slow RTSP client must never stall a camera. Its queue is bounded; P-frames
+  may be dropped, keyframes are retained, and a permanently slow client is
+  disconnected.
+
+---
+
+## 6. State machines
+
+### 6.1 Camera stream
+
+```
+IDLE
+  └─(client/always)─> CONNECTING
+CONNECTING ──timeout/error──> BACKOFF
+CONNECTING ──connected──> AUTH_TX
+AUTH_TX ──send 1167──> AUTH_RX
+AUTH_RX ──resp 1168/1001──> PRELOGIN_CONNECT
+AUTH_RX ──1011/1012/1018──> AUTH_REJECTED (long backoff, log actionable error)
+PRELOGIN_CONNECT ──connected──> PRELOGIN_TX
+PRELOGIN_TX ──377──> PRELOGIN_RX
+PRELOGIN_RX ──477/1001──> MEDIA_CONNECT
+MEDIA_CONNECT ──connected──> MEDIA_TX
+MEDIA_TX ──301──> MEDIA_RX
+MEDIA_RX ──ack? + 401/1001──> STREAM_TX
+STREAM_TX ──303──> STREAMING
+STREAMING ──EOF/error/idle──> BACKOFF
+BACKOFF ──timer──> CONNECTING (if still needed)
+```
+
+Rules:
+
+- Each quality has its own TCP connection and auth ticket; do not assume the
+  camera shares one media session across qualities.
+- The 377/477 prelogin is a separate connection and is closed before 301.
+- The optional 6-byte zero ack is consumed before resp401.
+- No "go" wait on LAN; send 303 immediately after resp401.
+- Auth rejection (`1011`, `1012`, `1018`) backs off for minutes and logs a
+  non-retryable classification; network failures use exponential backoff
+  (1 s, 2 s, 4 s ... cap 30 s, +/- 20% jitter).
+- A stream with no subscribers may be stopped in `on_demand` mode; `always`
+  keeps it running for NVRs.
+- PTZ requires an active stream; if none, ONVIF returns a clear 503/SOAP fault.
+
+### 6.2 RTSP client
+
+```
+NEW ─> OPTIONS/DESCRIBE ─> SETUP ─> PLAY ─> STREAMING ─> TEARDOWN/EOF
+                                    │
+                                    └─(no keyframe within 10 s)─> wait/keepalive
+```
+
+- A client is bound to one camera stream at PLAY.
+- On PLAY, wait for the next keyframe; send cached SPS/PPS before it.
+- Track session ID, transport, RTP sequence, SSRC, timestamp base, and last
+  RTCP/keepalive.
+- `GET_PARAMETER` and `SET_PARAMETER` are accepted as keepalives.
+- Session timeout default 60 s; remove clients that stop reading or stop
+  sending keepalives.
+
+### 6.3 Shutdown and reload
+
+- SIGTERM/SIGINT via signalfd: stop accepting, close camera sockets, flush
+  RTSP BYE/TEARDOWN best-effort, zero keys, close fds, exit 0 within 5 s.
+- SIGHUP: parse/validate new config. v1 may reconnect cameras whose config
+  changed and leave identical ones untouched. If this is too complex, document
+  that SIGHUP performs a controlled full restart of camera streams; RTSP
+  clients may see a short interruption.
+- Systemd unit sets `TimeoutStopSec=10`, `KillSignal=SIGTERM`.
+
+---
+
+## 7. Networking and event loop
+
+- IPv4 only in v1; `bind` is an IPv4 literal (default `0.0.0.0`).
+- `socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)`.
+- `accept4` with `SOCK_NONBLOCK | SOCK_CLOEXEC`; per-IP connection caps.
+- `TCP_NODELAY` on camera and RTSP sockets; `SO_KEEPALIVE` optional.
+- Level-triggered epoll for clarity; `EPOLLRDHUP` handled.
+- Read/write helpers use deadlines and return `WOULD_BLOCK` rather than
+  blocking; no `recv(..., MSG_WAITALL)`.
+- Timers: min-heap of `{deadline, callback, arg}`; `epoll_wait` timeout is the
+  next deadline; no per-connection timerfd.
+- `signalfd` for SIGTERM/SIGINT/SIGHUP; block signals in all threads.
+- `getrandom(2)` for session IDs, SSRC, random password key; fallback to
+  `/dev/urandom`.
+- No DNS. Camera IP and bind addresses are literals. This avoids resolver
+  stalls and accidental cloud lookups.
+- Per-connection output ring buffer with high/low watermarks. Never call
+  `write` in a loop without checking `EAGAIN`.
+- Camera read buffer 64 KiB; auth 520/256; prelogin 256/16; media 256/32;
+  frame payload capped at 1 MiB per fragment and 8 MiB per assembled frame.
+- All lengths validated with `stdckdint.h`; no signed/unsigned truncation.
+
+---
+
+## 8. Protocol implementation
+
+The normative byte layouts are in `docs/PROTOCOL.md`. Implementation order:
+
+1. `auth`: build cmd 1167, parse cmd 1168, decode capabilities, classify
+   results.
+2. `password`: random 16-char key, 48-byte padded password, AES-128-ECB with
+   the fixed envelope key, then AES-128-ECB with the random key; send
+   `random_key || encrypted_password`.
+3. `prelogin`: cmd 377/477 on a separate connection.
+4. `media_login`: cmd 301/401, consume optional 6-byte ack, parse negotiated
+   width/height/FPS/audio.
+5. `stream_start`: cmd 303, 256-byte buffer, token `0x3001`.
+6. `frame`: 12-byte fragment header, assembly by `total/current`, 16-byte media
+   header skip, AES-128-ECB 64/80-byte media decryption, H.264 validation.
+7. `ptz`: 16-byte command frames on the live stream; queue and rate limit.
+
+Protocol implementation must be independent of any prior decoder source. The
+mock camera and unit tests are built from the spec, not from copied code.
+
+---
+
+## 9. Cryptography
+
+- libcrypto EVP only. No custom AES, no table-based AES, no unauthenticated
+  home-grown constructions.
+- Password envelope (tested working construction):
+  - 16-char random ASCII alphanumeric key.
+  - Password bytes copied into a zeroed 48-byte buffer.
+  - AES-128-ECB encrypt 48 bytes with `macrovideo+*#!^@` (no padding).
+  - AES-128-ECB encrypt 48 bytes with the random key (no padding).
+  - Field = random key (16) + encrypted block (48).
+- Media key:
+  - `key[0..4] = auth_ticket` (LE32).
+  - `key[4..12] = 0x618123462c14795c` (LE64).
+  - `key[12..16] = 0x82800df0` (LE32).
+- Media payload: skip the 16-byte media header, then AES-128-ECB decrypt 64
+  bytes of every 80-byte block; the 16 bytes between blocks are not decrypted.
+- Zeroize passwords, random keys, and media keys with `memset_explicit` after
+  use. Do not log keys, tickets, or passwords.
+- `RAND_bytes` for random key/session/SSRC; rejection sampling for the ASCII
+  key to avoid modulo bias.
+- Add NIST AES-128-ECB known-answer tests and a deterministic password-envelope
+  vector in unit tests.
+
+---
+
+## 10. Media pipeline
+
+### 10.1 Frame assembly
+
+- Read a 12-byte header: magic `0x7f`, type, channel, total u16, current u16,
+  payload length u16, 3 reserved bytes.
+- Validate `total` in 1..4096, `current < total`, payload length <= 64 KiB,
+  assembled size <= 8 MiB.
+- Drop incomplete frames after 2 s; resync on the next `0x7f` header.
+- Assemble into a frame object; skip the 16-byte media header; decrypt; validate
+  H.264 Annex-B start codes.
+- Cache the latest SPS/PPS and keyframe metadata for late RTSP clients.
+
+### 10.2 H.264 handling
+
+- Accept Annex-B start codes (`00 00 01` or `00 00 00 01`).
+- Detect NAL types 1 (non-IDR), 5 (IDR), 7 (SPS), 8 (PPS); reject malformed
+  NAL lengths.
+- Access unit = one assembled camera frame; marker bit on the last NAL of the
+  unit.
+- No transcoding. Pass bytes through unchanged after decryption.
+- H.265 is detected and logged as unsupported in v1; the stream is not exposed.
+
+### 10.3 Audio
+
+- PCMA (G.711 A-law), 8 kHz mono.
+- Parse the camera audio header, extract payload, repacketize to 20 ms
+  (160 bytes) RTP packets; timestamp increments by 160.
+- Audio is optional per config; video-only remains valid.
+
+### 10.4 Backpressure
+
+- Per-client queue limits: 2 s of media or 8 MiB, whichever is smaller.
+- Drop P-frames first; never drop a keyframe unless the client is disconnected.
+- If a client cannot drain within 10 s, close it and log `client_slow`.
+- Camera stream continues for other clients.
+
+---
+
+## 11. RTSP server
+
+### 11.1 URLs
+
+Canonical:
+
+```
+rtsp://<host>:8554/cam/<camera-name>/<sd|hd>
+```
+
+Examples: `/cam/front/hd`, `/cam/drive/sd`.
+
+Optional alias `/live` for a single-camera configuration may be added in v1.1;
+v1 keeps the explicit path.
+
+### 11.2 Methods
+
+- `OPTIONS`: public methods, `CSeq`.
+- `DESCRIBE`: dynamic SDP; `Content-Base`.
+- `SETUP`: `RTP/AVP/TCP;interleaved=0-1` and `RTP/AVP;unicast`; allocate UDP
+  ports; return `Session`, `Transport`, `ssrc`.
+- `PLAY`: start stream subscription, `RTP-Info`, wait for keyframe.
+- `TEARDOWN`: release client, free UDP ports, optional BYE.
+- `GET_PARAMETER` / `SET_PARAMETER`: keepalive handling.
+- Unsupported methods return 405 with `Allow`.
+
+### 11.3 SDP
+
+- H.264: payload 96, `H264/90000`, `packetization-mode=1`; include
+  `profile-level-id` and `sprop-parameter-sets` when SPS/PPS are cached.
+- PCMA: payload 8, `PCMA/8000`.
+- `a=control:trackID=0` / `trackID=1`.
+- `a=range:npt=0-`.
+- Dynamic SDP waits up to 2 s for SPS/PPS; otherwise omits sprop and sends
+  in-band.
+
+### 11.4 RTP/RTCP
+
+- H.264: single NAL for small NALs; FU-A for NAL > MTU (default 1400 bytes);
+  STAP-A for SPS/PPS optional. Marker on last NAL of access unit.
+- Timestamp 90 kHz, derived from a monotonic microsecond clock plus frame
+  arrival; handle 32-bit wrap.
+- Sequence numbers per client, random initial value; SSRC random.
+- RTCP SR every 5 s; RR parsed for stats; BYE on teardown.
+- TCP interleaved: `$<channel><length:u16be><packet>`; client RTCP frames
+  accepted and ignored except for stats.
+- UDP: RTP and RTCP sockets per client; send to the address/port from SETUP;
+  no multicast.
+- Pacing: send complete access units; do not burst more than 100 ms of media;
+  rely on epoll writability and the client queue.
+
+### 11.5 Security
+
+- v1 has no RTSP authentication. Bind to a trusted interface/firewall/WireGuard.
+- Optional Basic/Digest auth is a v1.1 item; the parser and config schema leave
+  room for it.
+- Limit sessions per IP, header size (8 KiB), body size (64 KiB), and request
+  rate; close idle sessions after 60 s.
+
+---
+
+## 12. HTTP, ONVIF, and PTZ
+
+### 12.1 HTTP server
+
+- HTTP/1.1, `Content-Length`, connection close; no chunked requests.
+- Max request line 4 KiB, headers 8 KiB, body 64 KiB.
+- Endpoints:
+  - `/healthz` - 200 if the process is alive.
+  - `/readyz` - 200 if at least one configured camera stream is streaming;
+    503 otherwise, with a text reason.
+  - `/metrics` - Prometheus text counters/gauges.
+- No Web UI in v1.
+
+### 12.2 ONVIF
+
+- SOAP 1.2 over HTTP POST.
+- Device service: `GetDeviceInformation`, `GetCapabilities`, `GetServices`,
+  `GetSystemDateAndTime`.
+- Media service: `GetProfiles`, `GetVideoSources`, `GetStreamUri`.
+- PTZ service: `GetNodes`, `GetConfigurations`, `GetConfigurationOptions`,
+  `ContinuousMove`, `Stop`, `GetStatus`.
+- One media profile per configured camera/quality; `GetStreamUri` returns the
+  RTSP URL.
+- No WS-Security in v1; bind to a trusted network. Optional HTTP Digest later.
+- XML tokenizer limits: depth 32, element length 128, attribute count 16,
+  text 4 KiB; reject DTD/entity declarations; no external entities.
+
+### 12.3 PTZ
+
+- Map ONVIF `ContinuousMove` x/y velocity to camera `PTZ_LEFT/RIGHT/UP/DOWN`
+  16-byte commands; `Stop` sends `PTZ_STOP`.
+- Zoom is not implemented in v1; `GetNodes` advertises pan/tilt only.
+- Rate limit 5 commands/s per camera; stop timer default 500 ms; queue depth 8.
+- PTZ requires an active camera stream. If none, return a SOAP fault/503.
+- PTZ hardware support varies by model; capability decoding decides whether
+  endpoints advertise PTZ. Never assume a camera with an app PTZ button has
+  motors.
+
+---
+
+## 13. Configuration and CLI
+
+### 13.1 Format
+
+Strict INI subset, no includes, no environment expansion, no multiline values:
+
+```ini
+[server]
+bind = 0.0.0.0
+rtsp_port = 8554
+http_port = 8080
+log_level = info
+stream_mode = on_demand   # on_demand | always
+
+[camera front]
+id = <device-id>
+ip = 192.0.2.10
+username = <device-id>
+password_file = /etc/v380-restreamer/front.password
+streams = sd,hd
+
+[camera drive]
+id = <device-id>
+ip = 192.0.2.11
+password_file = /etc/v380-restreamer/drive.password
+streams = hd
+```
+
+- Unknown keys/sections are errors with file/line.
+- Duplicate camera names or IDs are errors.
+- `id` is decimal, 1..2^32-1; `ip` is an IPv4 literal; `streams` is a unique
+  subset of `sd,hd`.
+- Password file: first line, trimmed CR/LF, 1..64 bytes, no NUL; must be a
+  regular file not readable by group/other (mode 0600 or 0400). Empty password
+  is an error.
+- No password on the command line, no password in the config file.
+
+### 13.2 CLI
+
+```
+v380-restreamer --config <path> [--foreground] [--log-level <level>]
+v380-restreamer --config <path> --check
+v380-restreamer --version
+v380-restreamer --help
+```
+
+- `--check` parses config and password files, resolves no network names, exits
+  0/1.
+- Default mode is foreground; systemd runs it directly. No daemonization.
+- `--foreground` is accepted for clarity/backward compatibility.
+- Credentials are never accepted as CLI arguments.
+
+### 13.3 Limits
+
+- Max cameras: 16.
+- Max streams per camera: 2 (sd/hd).
+- Max RTSP clients: 64.
+- Max ONVIF/HTTP connections: 32.
+- Max queued bytes per client: 8 MiB.
+- Max frame: 8 MiB; max fragment: 64 KiB.
+
+---
+
+## 14. Security model
+
+- Run as an unprivileged system user `v380`; no root, no capabilities needed for
+  port 8554/8080.
+- systemd hardening: `NoNewPrivileges`, `PrivateTmp`, `PrivateDevices`,
+  `ProtectSystem=strict`, `ProtectHome=true`, `ProtectKernelTunables`,
+  `ProtectKernelModules`, `ProtectControlGroups`, `RestrictAddressFamilies=AF_INET`,
+  `RestrictNamespaces`, `LockPersonality`, `MemoryDenyWriteExecute`,
+  `SystemCallFilter=@system-service`, `UMask=0077`.
+- Bind RTSP/HTTP to configured addresses (default all interfaces; recommend a
+  LAN/WireGuard address and a firewall).
+- Credentials via `password_file` or systemd `LoadCredential`; no argv, no
+  world-readable files.
+- Zeroize secrets; never log packet bodies or passwords.
+- Bounds-check every length; reject malformed frames/requests; cap XML depth
+  and size; no DTD/entities.
+- Rate-limit connections and PTZ commands; limit clients per IP.
+- No TLS in v1; deploy on a trusted LAN or a WireGuard tunnel.
+- Report vulnerabilities privately per `SECURITY.md` (to be added before the
+  first release).
+
+---
+
+## 15. Observability
+
+Structured logs to stderr/journald:
+
+```
+ts=... level=info component=camera camera=front event=auth_ok ticket=...
+ts=... level=warn component=camera camera=front event=reconnect delay_ms=...
+ts=... level=info component=rtsp client=... event=play path=/cam/front/hd
+```
+
+- No secrets, no raw payloads.
+- Counters: connects, auth failures by code, reconnects, frames, dropped frames,
+  clients, RTSP requests, PTZ commands, malformed packets.
+- `/metrics` exposes Prometheus text; labels are camera names, never IDs.
+- Rate-limit repetitive errors (e.g., one line per state change, summary every
+  30 s).
+
+---
+
+## 16. Build, CI, and tooling
+
+Reference build:
+
+```bash
+meson setup build --buildtype=release -Dwerror=true
+meson compile -C build
+meson test -C build --print-errorlogs
+```
+
+Development build:
+
+```bash
+meson setup build-asan --buildtype=debug -Db_sanitize=address,undefined
+meson test -C build-asan
+```
+
+Checks:
+
+- `-std=c23`, `-Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wformat=2
+  -Wundef -Wcast-qual -Wwrite-strings -Werror`.
+- `clang-tidy`, `scan-build`, `cppcheck` (optional in CI).
+- `valgrind --leak-check=full` on unit/integration tests.
+- `clang -fsanitize=fuzzer,address` for frame/RTSP/XML parsers.
+- `gcov`/`lcov` coverage report; target >= 80% for protocol/crypto/RTSP.
+- CI matrix: GCC 14 and Clang 18 on x86_64; aarch64 cross-build (and QEMU tests
+  if practical).
+- Markdown lint for docs; SPDX license check.
+
+Coding rules:
+
+- C23, no compiler extensions unless isolated behind `#if defined(__GNUC__)`.
+- No VLAs, no `alloca`, no unbounded stack buffers for network data.
+- `[[nodiscard]]` on functions returning status; explicit error enums.
+- Fixed-width integers; `stdckdint.h` for size arithmetic.
+- No global mutable state except the single service instance owned by `main`.
+- No `strcpy`, `sprintf`, `gets`; use bounds-checked helpers.
+- Every allocation has an owner and a cleanup path; tests run under ASan/LSan.
+
+---
+
+## 17. Testing strategy
+
+### Unit tests
+
+- Config parser: valid/invalid, unknown keys, duplicate sections, permissions.
+- Endian/buffer helpers, overflow checks.
+- Password envelope: deterministic vector; static-key AES vector; random key
+  charset.
+- Auth packet builder/parser: fields, results 1001/1011/1012/1018, short reads.
+- 377/477, 301/401, 303 builders/parsers; optional 6-byte ack.
+- Frame parser: fragment assembly, missing/duplicate/out-of-order, max sizes,
+  resync, timeout.
+- Media decryption: synthetic 80-byte blocks; known AES vector; 16-byte header
+  skip; corrupted block handling.
+- H.264 validation: start codes, NAL types, SPS/PPS, keyframe detection.
+- RTSP parser: methods, headers, CSeq, Session, Transport, interleaved frames,
+  malformed/oversized requests.
+- SDP generation: H.264/PCMA, sprop, profile-level-id.
+- RTP: FU-A boundaries, marker, sequence wrap, timestamp wrap.
+- HTTP/XML: parser limits, SOAP dispatch, PTZ mapping.
+
+### Mock camera
+
+- A test-only C program (or a Python script using only the standard library)
+  listening on loopback and serving scripted 1168/477/401/frames.
+- Scenarios: success; auth 1011/1012/1018; missing prelogin; 6-byte ack vs none;
+  partial writes; delayed responses; EOF mid-frame; malformed lengths; repeated
+  reconnects; two parallel streams.
+- Synthetic H.264 fixtures: SPS/PPS/IDR/P frames with Annex-B start codes; no
+  real camera data.
+- Integration test starts the service with a temporary config, connects an
+  in-tree RTSP test client, checks SDP/RTP/teardown, and asserts logs/stats.
+
+### Fault injection
+
+- TCP proxy between service and mock camera that drops/reset/delays connections
+  and truncates writes.
+- Assert bounded backoff, no busy loop, no fd/memory leak, recovery.
+- Slow RTSP client that stops reading; assert P-frame drops and eventual
+  disconnect, while other clients continue.
+
+### Fuzzing
+
+- `fuzz_frame`, `fuzz_rtsp`, `fuzz_http`, `fuzz_xml`, `fuzz_config` harnesses.
+- Corpus in `tests/fuzz/corpus`; run 10 minutes per PR, longer nightly.
+- No crashes, no sanitizer reports, no timeouts.
+
+### Real-camera acceptance (manual)
+
+- One short session per quality; `ffprobe` and VLC.
+- Parallel SD+HD test (short; camera may limit sessions).
+- Reconnect test: unplug network/restart camera, verify service recovers.
+- PTZ test only if the model advertises motors; small movement then stop.
+- No port scans, no packet bursts, respect the camera's fragility.
+
+### Soak
+
+- 24 h against mock camera with 4 cameras x 2 streams and 8 clients; RSS/CPU/fd
+  stable; no leaks.
+- 1 h real camera (or as camera tolerates); no service restart.
+
+---
+
+## 18. Performance targets
+
+| Metric | Target |
+|---|---|
+| Cameras | 4 |
+| Streams | 8 (4 x SD+HD) |
+| RTSP clients | 8 concurrent |
+| HD latency | < 250 ms server-side |
+| CPU on Pi 4 | < 20% for 2 cameras SD+HD |
+| RSS | < 128 MiB |
+| Startup to ready | < 2 s |
+| Reconnect after camera return | < 10 s |
+| Frame drops | 0 for keyframes; P-frame drops only under client backpressure |
+| Leaks | 0 under ASan/LSan/valgrind |
+
+---
+
+## 19. Milestones and acceptance criteria
+
+### M0 - Repository and skeleton
+
+- Meson project, `main`, config parser, logging, event loop skeleton, `--check`,
+  `--version`, CI, license headers.
+- Exit: builds with `-Werror`; config tests pass; no camera code.
+
+### M1 - Authentication
+
+- Cmd 1167/1168, password envelope, capability decode, result classification,
+  connect/timeout/backoff.
+- Mock camera auth scenarios; unit vectors.
+- Exit: mock success and all error codes; no secrets logged.
+
+### M2 - Prelogin and media login
+
+- 377/477 separate connection; 301/401; optional 6-byte ack; 303; state machine.
+- Mock camera full handshake; partial reads; missing prelogin behavior.
+- Exit: service reaches `STREAMING` against mock; reconnect works.
+
+### M3 - Frames and decryption
+
+- 12-byte parser, assembly, 16-byte header skip, AES 64/80 decrypt, H.264
+  validation, SPS/PPS/keyframe cache.
+- Exit: synthetic frames decrypt to valid Annex-B; malformed input rejected;
+  ASan clean.
+
+### M4 - RTSP H.264
+
+- RTSP listener, SDP, TCP interleaved and UDP, RTP FU-A, keyframe gating,
+  multiple clients, keepalive.
+- Exit: ffprobe/VLC play mock stream; two clients; teardown clean.
+
+### M5 - Audio
+
+- PCMA extraction/repacketization, RTP payload 8, SDP, timestamps.
+- Exit: audio plays in ffmpeg/VLC; video-only config works.
+
+### M6 - Multi-camera and parallel streams
+
+- Config multiple cameras, SD/HD sessions, on-demand/always, backpressure,
+  stats, reconnect.
+- Exit: 2 cameras x SD+HD against mock; slow client does not affect others;
+  24 h mock soak passes.
+
+### M7 - HTTP/ONVIF/PTZ
+
+- HTTP server, health/metrics, XML tokenizer, ONVIF device/media/PTZ, PTZ queue.
+- Exit: ONVIF GetProfiles/GetStreamUri; ContinuousMove/Stop reaches mock;
+  malformed XML rejected; PTZ rate limit.
+
+### M8 - Hardening and packaging
+
+- Fuzzers, clang-tidy/scan-build, systemd unit, config example, man page,
+  security docs, install rules.
+- Exit: no sanitizer/fuzz findings in CI; systemd sandbox starts; docs complete.
+
+### M9 - Real-camera acceptance and v1.0
+
+- Short real-camera tests, reconnect, parallel, PTZ if supported.
+- Exit: 1 h session stable; reconnect after camera reset; no leaks; tag
+  `v1.0.0`.
+
+---
+
+## 20. Risks and mitigations
+
+| Risk | Impact | Mitigation |
+|---|---|---|
+| Firmware variants differ in fields | Auth/media failure | Version/capability logging, conservative parser, mock scenarios, real-device acceptance |
+| Password envelope variants | Auth failure | Spec test vectors, packet-capture validation, explicit error codes |
+| Camera limits concurrent sessions | Parallel SD+HD fails | Per-stream reconnect/backoff, config to disable one quality, document limits |
+| Media header/fragment variants | Garbled video | Strict parser, start-code validation, resync, capture-driven tests |
+| H.265 cameras | No video | Detect and log unsupported; H.265 in a later milestone |
+| PTZ model differences | PTZ no-op/failure | Capability-driven ONVIF advertisement, conservative tests |
+| RTSP client quirks | No playback | Test ffmpeg/VLC/Frigate; TCP interleaved and UDP; standard SDP |
+| C23 toolchain availability | Build friction | Require GCC 14+/Clang 18+; CI matrix; document packages |
+| libcrypto API changes | Build/runtime | Pin OpenSSL 3.x; use stable EVP APIs |
+| No RTSP auth in v1 | LAN exposure | Bind/firewall/WireGuard; auth in v1.1 |
+| Clean-room provenance | Legal | Protocol-only inputs, review, attestations, no copied code |
+
+Open questions to resolve before M4:
+
+- Exact password envelope across firmware versions; add more device captures.
+- Whether all models use the 16-byte media header and 64/80 pattern.
+- Audio frame header variants and whether PCMA is always available.
+- Camera maximum parallel sessions and long-term behavior.
+- PTZ zoom support and command mapping for other models.
+- Whether `--channel`/multi-lens uses a different LAN command; v1 targets one
+  channel.
+- RTSP authentication requirements for the deployment.
+- Snapshot support via libavcodec in a future major version.
+
+---
+
+## 21. Deployment
+
+### systemd (system service)
+
+Install to `/usr/lib/systemd/system/v380-restreamer.service`:
+
+```ini
+[Unit]
+Description=V380 LAN restreamer
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=v380
+Group=v380
+ExecStart=/usr/bin/v380-restreamer --config /etc/v380-restreamer/v380.conf
+Restart=always
+RestartSec=5
+TimeoutStopSec=10
+KillSignal=SIGTERM
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallFilter=@system-service
+UMask=0077
+# Optional credential delivery:
+# LoadCredential=camera-front:/etc/v380-restreamer/front.password
+
+[Install]
+WantedBy=multi-user.target
+```
+
+- Config `/etc/v380-restreamer/v380.conf` mode 0640 root:v380.
+- Password files mode 0600 v380:v380 (or systemd credentials under
+  `/run/credentials/...`).
+- Firewall: allow 8554/tcp (RTSP) and 8080/tcp (ONVIF/HTTP) only from the NVR /
+  Frigate host or VPN.
+- RTSP URL: `rtsp://<host>:8554/cam/<name>/<sd|hd>`.
+
+### Non-systemd
+
+- Run as a dedicated user, foreground, with a config file and password files;
+  use a supervisor that sends SIGTERM and allows 5 s shutdown.
+- Do not run as root; ports >1024 require no capabilities.
+
+---
+
+## 22. Definition of done for v1.0
+
+- GPL-2.0-only license and SPDX headers on every source file.
+- Clean-room provenance documented; no copied/translated prior code.
+- 4 cameras x SD+HD supported; 8 RTSP clients; 24 h mock soak; 1 h real camera.
+- Auth, prelogin, media login, 303, frame assembly, decryption, H.264 RTSP, PCMA.
+- Reconnect/backoff works through camera resets and network loss.
+- ONVIF GetProfiles/GetStreamUri and PTZ ContinuousMove/Stop.
+- No credentials in argv/logs; systemd sandbox; config validation.
+- Tests: unit, integration, fuzz, sanitizers, valgrind, coverage target.
+- Docs: README, PLAN, PROTOCOL, CONFIGURATION, DEPLOYMENT, CONTRIBUTING,
+  SECURITY, man page.
+- No cloud dependency; no Internet requirement for LAN operation.
+- Tag `v1.0.0`; release notes.
+
+---
+
+## Appendix A - Module/data flow summary
+
+```
+config -> camera[] -> camera_stream[] -> frame_bus -> rtsp_client[]
+                          |                  |
+                          +-> ptz_queue      +-> metrics
+                          +-> stats
+```
+
+## Appendix B - Independence from existing implementations
+
+This repository does not link to, translate, vendor, or derive code from any
+existing V380 decoder. The wire protocol is implemented from
+`docs/PROTOCOL.md`; the build has no runtime dependency on a prior decoder.
+Behavioral observations are reduced to the specification before implementation.
+The protocol is small enough to implement directly with libcrypto and POSIX
+sockets.

@@ -1,0 +1,43 @@
+# Build outputs
+/build/
+/build-*/
+/out/
+*.o
+*.a
+*.so
+*.so.*
+*.d
+compile_commands.json
+.cache/
+
+# Sanitizer / profiling artifacts
+*.asan
+*.lsan
+*.tsan
+*.ubsan
+*.profraw
+*.profdata
+*.gcda
+*.gcno
+*.gcov
+vgcore.*
+
+# Test and capture data
+tests/tmp/
+*.pcap
+*.pcapng
+*.log
+
+# Secrets and local configuration
+*.password
+*.pass
+*.key
+secrets/
+local.conf
+v380.conf
+
+# Editor / OS noise
+.vscode/
+.idea/
+*.swp
+.DS_Store

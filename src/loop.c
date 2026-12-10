@@ -348,7 +348,9 @@ static void heap_pop(v380_loop *l)
 
 /* Removes the entry referencing timer slot idx (an active timer owns
  * exactly one entry). Keeps the heap invariant so the number of outstanding
- * heap entries always equals the number of active timers. */
+ * heap entries always equals the number of active timers. The replacement
+ * travels hole-based: the hole at k first sinks past smaller children, then
+ * the moved entry rises past greater parents. */
 static void heap_remove_idx(v380_loop *l, uint16_t idx)
 {
     for (size_t k = 0; k < l->heap_n; k++) {
@@ -356,9 +358,26 @@ static void heap_remove_idx(v380_loop *l, uint16_t idx)
             l->heap_n--;
             if (k < l->heap_n) {
                 heap_ent moved = l->heap[l->heap_n];
-                /* The moved entry may violate either invariant. */
-                heap_sift_down(l, k);
-                heap_sift_up(l, k, moved);
+                size_t pos = k;
+                for (;;) {
+                    size_t left = (2 * pos) + 1;
+                    size_t right = left + 1;
+                    size_t small = pos;
+                    if ((left < l->heap_n) &&
+                        (l->heap[left].deadline_ms < moved.deadline_ms)) {
+                        small = left;
+                    }
+                    if ((right < l->heap_n) &&
+                        (l->heap[right].deadline_ms < moved.deadline_ms)) {
+                        small = right;
+                    }
+                    if (small == pos) {
+                        break;
+                    }
+                    l->heap[pos] = l->heap[small];
+                    pos = small;
+                }
+                heap_sift_up(l, pos, moved);
             }
             return;
         }

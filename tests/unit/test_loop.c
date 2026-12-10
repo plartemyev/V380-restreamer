@@ -26,6 +26,8 @@
 static v380_loop *stub_loop = NULL;
 static int stub_count = 0;
 static int stub_abort_rc = 0;
+/* Number of TIMER dispatches after which the stub stops the loop. */
+static int stub_stop_after_timers = 1;
 static v380_loop_kind stub_kind[MAX_EVENTS];
 static uint32_t stub_id[MAX_EVENTS];
 static uint32_t stub_events[MAX_EVENTS];
@@ -38,12 +40,14 @@ void v380_service_dispatch(v380_loop_kind kind, uint32_t id, uint32_t events)
         stub_events[stub_count] = events;
         stub_count++;
     }
-    /* Bounded test runs: the first routed timer stops the loop. */
+    /* Bounded test runs: after N routed timers, stop the loop. */
     if ((stub_loop != NULL) && (kind == V380_LK_TIMER)) {
-        if (stub_abort_rc != 0) {
-            v380_loop_abort(stub_loop, stub_abort_rc);
-        } else {
-            v380_loop_stop(stub_loop);
+        if (stub_count >= stub_stop_after_timers) {
+            if (stub_abort_rc != 0) {
+                v380_loop_abort(stub_loop, stub_abort_rc);
+            } else {
+                v380_loop_stop(stub_loop);
+            }
         }
     }
 }
@@ -53,6 +57,7 @@ static void reset_stub(v380_loop *l)
     stub_loop = l;
     stub_count = 0;
     stub_abort_rc = 0;
+    stub_stop_after_timers = 1;
     (void)memset(stub_kind, 0, sizeof(stub_kind));
     (void)memset(stub_id, 0, sizeof(stub_id));
     (void)memset(stub_events, 0, sizeof(stub_events));
@@ -297,6 +302,33 @@ static int timer_capacity(void)
     return 0;
 }
 
+/* Cancelling a timer whose heap entry sits above entries with later
+ * deadlines must keep the min-heap ordered: the remaining timers fire in
+ * deadline order. Regression for the heap_remove_idx ordering bug, where
+ * the entry moved into the hole was never sifted down past smaller
+ * children, the earliest remaining timer fired late, and a later timer
+ * dispatched first. */
+static int timer_cancel_order(void)
+{
+    v380_loop *l = v380_loop_new();
+    CHECK(l != NULL);
+    reset_stub(l);
+    stub_stop_after_timers = 2;
+    int h1 = v380_loop_timer(l, TIMER_DELAY_MS, V380_LK_TIMER, 1u, 0);
+    int h2 = v380_loop_timer(l, TIMER_DELAY_MS * 2, V380_LK_TIMER, 2u, 0);
+    int h3 = v380_loop_timer(l, TIMER_DELAY_MS * 3, V380_LK_TIMER, 3u, 0);
+    CHECK((h1 >= 0) && (h2 >= 0) && (h3 >= 0));
+    v380_loop_timer_cancel(l, h1);
+    CHECK(alarm(1) == 0);
+    CHECK(v380_loop_run(l) == 0);
+    CHECK(alarm(0) == 1); /* cancel the hard bound */
+    CHECK(stub_count == 2);
+    CHECK(stub_id[0] == 2u); /* earliest remaining deadline first */
+    CHECK(stub_id[1] == 3u);
+    v380_loop_free(l);
+    return 0;
+}
+
 int main(void)
 {
     RUN(fresh_loop_state);
@@ -307,6 +339,7 @@ int main(void)
     RUN(watcher_socket_event);
     RUN(timer_fires);
     RUN(timer_cancel);
+    RUN(timer_cancel_order);
     RUN(timer_periodic);
     RUN(timer_abort);
     RUN(abort_before_run);

@@ -39,9 +39,12 @@ MJPEG, a web UI, and full ONVIF conformance.
 ## Building
 
 Requirements: Linux, GCC >= 14 or Clang >= 18, Meson >= 1.4, Ninja, and a
-C23-capable libc (glibc >= 2.39 or equivalent) providing `memset_explicit`.
+C23-capable libc providing `memset_explicit` (glibc >= 2.43; Arch currently
+ships 2.44).
 
-`-Werror` is on by default; CI passes it explicitly as well.
+`-Werror` is on by default. CI runs every job inside an `archlinux:latest`
+container because GitHub-hosted runners only provide Ubuntu VMs; the build
+environment, compiler, libc, Meson, and analyzers are Arch's.
 
 ```bash
 meson setup build

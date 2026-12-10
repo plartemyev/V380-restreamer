@@ -1,5 +1,8 @@
 name: ci
 
+# GitHub-hosted runners are Ubuntu-only. Every job therefore executes inside
+# an Arch Linux container: the VM host is unavoidable, but the compiler,
+# libc (glibc 2.43 for C23 memset_explicit), Meson and analyzers are Arch's.
 on: [push, pull_request]
 
 permissions:
@@ -9,20 +12,20 @@ jobs:
   build:
     name: build (${{ matrix.cc }})
     runs-on: ubuntu-24.04
+    container: archlinux:latest
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        cc: [gcc-14, clang-18]
+        cc: [gcc, clang]
     env:
       CC: ${{ matrix.cc }}
     steps:
+      - name: Bootstrap container
+        run: pacman -Syu --noconfirm --needed git ca-certificates
       - uses: actions/checkout@v7
       - name: Install toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ninja-build
-          pip install --break-system-packages 'meson>=1.4'
+        run: pacman -S --noconfirm --needed meson ninja gcc clang
       - name: Setup
         run: meson setup build -Dwerror=true
       - name: Compile
@@ -33,14 +36,16 @@ jobs:
   analyze:
     name: static analysis (cppcheck + clang-tidy)
     runs-on: ubuntu-24.04
+    container: archlinux:latest
     timeout-minutes: 20
     steps:
+      - name: Bootstrap container
+        run: pacman -Syu --noconfirm --needed git ca-certificates
       - uses: actions/checkout@v7
       - name: Install toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ninja-build cppcheck clang-tidy
-          pip install --break-system-packages 'meson>=1.4'
+        # Arch ships clang-tidy in the clang package (there is no
+        # clang-tools-extra package).
+        run: pacman -S --noconfirm --needed meson ninja gcc cppcheck clang
       - name: Setup
         run: meson setup build -Dwerror=true
       - name: Compile
@@ -56,14 +61,16 @@ jobs:
   sanitize:
     name: sanitize (asan + ubsan)
     runs-on: ubuntu-24.04
+    container: archlinux:latest
     timeout-minutes: 20
+    env:
+      CC: gcc
     steps:
+      - name: Bootstrap container
+        run: pacman -Syu --noconfirm --needed git ca-certificates
       - uses: actions/checkout@v7
       - name: Install toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ninja-build
-          pip install --break-system-packages 'meson>=1.4'
+        run: pacman -S --noconfirm --needed meson ninja gcc
       - name: Setup
         run: >
           meson setup build-asan --buildtype=debug

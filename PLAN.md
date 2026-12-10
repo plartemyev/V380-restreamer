@@ -73,6 +73,7 @@ License: GPL-2.0-only. See `LICENSE`.
 | Language | C23 (`-std=c23`), ISO C plus POSIX.1-2008 |
 | OS | Linux (aarch64 and x86_64), kernel 5.10+ |
 | Compilers | GCC >= 14 or Clang >= 18, `-Werror` in CI |
+| libc | glibc >= 2.43 for C23 `memset_explicit` (Arch ships 2.44) |
 | Build | Meson >= 1.4 + Ninja |
 | Crypto | OpenSSL libcrypto >= 3.0 (`EVP_*`, `RAND_bytes`) |
 | Event loop | Linux `epoll`, `signalfd`, timer min-heap, nonblocking sockets; single static dispatch, no callbacks |
@@ -665,8 +666,11 @@ Checks:
 - `valgrind --leak-check=full` on unit/integration tests.
 - `clang -fsanitize=fuzzer,address` for frame/RTSP/XML parsers.
 - `gcov`/`lcov` coverage report; target >= 80% for protocol/crypto/RTSP.
-- CI matrix: GCC 14 and Clang 18 on x86_64; aarch64 cross-build (and QEMU tests
-  if practical).
+- CI runs inside `archlinux:latest` containers on GitHub-hosted runners
+  (GitHub only provides Ubuntu VMs, so the host is not the build environment).
+  The matrix is current Arch GCC and Clang; GCC 14/Clang 18 remain documented
+  minimums but are not CI-gated. An aarch64 cross-build (and QEMU tests, if
+  practical) is still pending.
 - Markdown lint for docs; SPDX license check.
 
 ### 16.1 Power-of-Ten coding rules

@@ -7,6 +7,7 @@ project(
   default_options: [
     'c_std=c23',
     'buildtype=release',
+    'warning_level=2', # -Wall -Wextra; the rest of the §16 set is added below
   ],
 )
 
@@ -14,7 +15,7 @@ project(
 add_project_arguments(
   [
     '-D_POSIX_C_SOURCE=200809L',
-    '-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow',
+    '-Wpedantic', '-Wconversion', '-Wshadow',
     '-Wformat=2', '-Wundef', '-Wcast-qual', '-Wwrite-strings',
   ],
   language: 'c',

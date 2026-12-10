@@ -2,10 +2,14 @@ name: ci
 
 on: [push, pull_request]
 
+permissions:
+  contents: read
+
 jobs:
   build:
     name: build (${{ matrix.cc }})
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -27,14 +31,15 @@ jobs:
         run: meson test -C build --print-errorlogs
 
   analyze:
-    name: static analysis (cppcheck)
+    name: static analysis (cppcheck + clang-tidy)
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: Install toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build cppcheck
+          sudo apt-get install -y ninja-build cppcheck clang-tidy
           pip install --break-system-packages 'meson>=1.4'
       - name: Setup
         run: meson setup build -Dwerror=true
@@ -45,10 +50,13 @@ jobs:
           cppcheck --enable=warning,performance,portability
           --error-exitcode=2 --inline-suppr --suppress=missingIncludeSystem
           -Iinclude src
+      - name: clang-tidy (zero findings required)
+        run: clang-tidy -p build src/*.c
 
   sanitize:
     name: sanitize (asan + ubsan)
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: Install toolchain
@@ -57,7 +65,9 @@ jobs:
           sudo apt-get install -y ninja-build
           pip install --break-system-packages 'meson>=1.4'
       - name: Setup
-        run: meson setup build-asan -Db_sanitize=address,undefined -Dwerror=true
+        run: >
+          meson setup build-asan --buildtype=debug
+          -Db_sanitize=address,undefined -Dwerror=true
       - name: Compile
         run: meson compile -C build-asan
       - name: Test

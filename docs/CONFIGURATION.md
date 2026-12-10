@@ -43,7 +43,7 @@ or digit; they appear in RTSP URLs and log fields.
 | Key | Values | Required |
 |---|---|---|
 | `id` | decimal, 1..4294967295 | yes |
-| `ip` | IPv4 literal (no DNS) | yes |
+| `ip` | IPv4 unicast literal (no DNS; `0.0.0.0` and broadcast rejected) | yes |
 | `username` | 1..32 printable ASCII, no spaces | no; defaults to `id` |
 | `password_file` | path, 1..1023 bytes | yes |
 | `streams` | unique subset of `sd,hd`, at least one | yes |
@@ -60,16 +60,20 @@ Duplicate camera names and duplicate device ids are errors.
   whitespace is kept.
 - Both LF and CRLF line endings are accepted.
 - Lines longer than 1024 bytes, embedded NUL bytes, and files with more than
-  4096 lines are rejected.
+  4096 lines are rejected. The config file itself must be a regular file;
+  FIFOs and device nodes are rejected without blocking.
 - Decimal fields accept digits only (no sign, no `+`); ports must be in
-  1..65535.
+  1..65535, and `rtsp_port` and `http_port` must differ.
 
 ## Password files
 
 - The file must be a regular file with no permissions for group or other
-  (modes `0600` or `0400`).
+  (for example modes `0600` or `0400`). FIFOs and other non-regular files are
+  rejected immediately, so validation never blocks.
 - It must contain exactly one line: the password after trimming CR/LF.
-  1..64 bytes, no NUL bytes; an empty password is an error.
+  1..48 bytes, no NUL bytes; an empty password is an error. The 48-byte cap is
+  the cmd 1167 password-envelope plaintext size; longer passwords are rejected
+  rather than truncated.
 - Multiple cameras may reference the same password file.
 - Passwords never appear on the command line or in the config file, and they
   are zeroized when the configuration is released.

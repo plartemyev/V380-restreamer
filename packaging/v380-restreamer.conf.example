@@ -1,0 +1,20 @@
+# V380 Restreamer example configuration.
+#
+# Copy to v380.conf and adjust. Passwords are never stored here: create the
+# password file named below with mode 0600 (or 0400) first. See
+# docs/CONFIGURATION.md and PLAN.md section 13.1 for the normative format.
+
+[server]
+bind = 0.0.0.0
+rtsp_port = 8554
+http_port = 8080
+log_level = info
+stream_mode = on_demand
+
+[camera front]
+# Synthetic device ID used by the documentation examples.
+id = 12345
+ip = 192.0.2.10
+# username defaults to the device ID when omitted
+password_file = /etc/v380-restreamer/front.password
+streams = sd,hd

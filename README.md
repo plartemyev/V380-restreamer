@@ -10,7 +10,8 @@ the vendor cloud.
 Under development. Milestone **M0** (repository and skeleton) is implemented:
 Meson build with `-Werror`, strict config parser with password-file
 validation, structured logging, the event-loop skeleton with signalfd
-shutdown handling, the CLI with `--check`/`--version`, unit tests, and CI.
+shutdown handling, the CLI with `--check`/`--version`, unit and CLI tests,
+and CI.
 No camera protocol code yet; M1 (authentication) is next. See `PLAN.md` for
 the milestone plan and section 16.1 for the coding rules.
 
@@ -37,12 +38,17 @@ MJPEG, a web UI, and full ONVIF conformance.
 
 ## Building
 
-Requirements: Linux, GCC >= 14 or Clang >= 18, Meson >= 1.4, Ninja.
+Requirements: Linux, GCC >= 14 or Clang >= 18, Meson >= 1.4, Ninja, and a
+C23-capable libc (glibc >= 2.39 or equivalent) providing `memset_explicit`.
+
+`-Werror` is on by default; CI passes it explicitly as well.
 
 ```bash
-meson setup build -Dwerror=true
+meson setup build
 meson compile -C build
 meson test -C build
+cp packaging/v380-restreamer.conf.example v380.conf
+# create the password file named in v380.conf with mode 0600
 ./build/src/v380-restreamer --config v380.conf --check
 ```
 

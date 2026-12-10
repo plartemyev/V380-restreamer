@@ -36,4 +36,16 @@ static inline void v380_wr_le32(uint8_t *p, uint32_t v)
     p[3] = (uint8_t)((v >> 24u) & 0xffu);
 }
 
+static inline void v380_wr_le64(uint8_t *p, uint64_t v)
+{
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8u) & 0xffu);
+    p[2] = (uint8_t)((v >> 16u) & 0xffu);
+    p[3] = (uint8_t)((v >> 24u) & 0xffu);
+    p[4] = (uint8_t)((v >> 32u) & 0xffu);
+    p[5] = (uint8_t)((v >> 40u) & 0xffu);
+    p[6] = (uint8_t)((v >> 48u) & 0xffu);
+    p[7] = (uint8_t)((v >> 56u) & 0xffu);
+}
+
 #endif /* V380_ENDIAN_H */

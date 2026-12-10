@@ -53,7 +53,7 @@ static int timer_enters_backoff(v380_cam_state state)
     v380_camera_config cfg;
     fill_camera_config(&cfg);
     v380_camera cam;
-    v380_camera_init(&cam, &cfg, 0u);
+    CHECK(v380_camera_init(&cam, &cfg, 0u) == 0);
     cam.streams[0].state = state;
     cam.streams[0].timer = -1; /* the fired handle is spent */
     v380_camera_on_timer(&cam, 0u, l);
@@ -105,7 +105,7 @@ static int unconfigured_stream_stays_idle(void)
     v380_camera_config cfg;
     fill_camera_config(&cfg); /* only SD is configured */
     v380_camera cam;
-    v380_camera_init(&cam, &cfg, 3u);
+    CHECK(v380_camera_init(&cam, &cfg, 3u) == 0);
     CHECK(cam.streams[0].configured);
     CHECK(!cam.streams[1].configured);
     v380_camera_start(&cam, l);
@@ -133,7 +133,7 @@ static int timer_exhaustion_aborts(void)
     v380_camera_config cfg;
     fill_camera_config(&cfg);
     v380_camera cam;
-    v380_camera_init(&cam, &cfg, 0u);
+    CHECK(v380_camera_init(&cam, &cfg, 0u) == 0);
     v380_camera_start(&cam, l); /* aborts the loop on timer exhaustion */
 
     CHECK(v380_loop_run(l) == -ENOSPC);

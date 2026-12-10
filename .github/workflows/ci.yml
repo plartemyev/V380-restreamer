@@ -110,3 +110,25 @@ jobs:
         run: meson compile -C build-asan
       - name: Test
         run: meson test -C build-asan --print-errorlogs
+
+  fuzz:
+    name: fuzz (frame parser, clang)
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    timeout-minutes: 20
+    env:
+      CC: clang
+    steps:
+      - name: Bootstrap container
+        run: pacman -Syu --noconfirm --needed git ca-certificates
+      - uses: actions/checkout@v7
+      - name: Install toolchain
+        run: pacman -S --noconfirm --needed meson ninja clang openssl
+      - name: Setup
+        run: meson setup build-fuzz -Dwerror=true
+      - name: Compile
+        run: meson compile -C build-fuzz fuzz_frame
+      - name: Fuzz the frame parser
+        env:
+          FUZZ_SECONDS: 600
+        run: meson test -C build-fuzz --suite fuzz --print-errorlogs

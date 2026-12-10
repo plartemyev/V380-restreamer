@@ -26,8 +26,11 @@
 #include "v380/media_login.h"
 #include "v380/prelogin.h"
 
+#include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define V380_CAM_COMPONENT "camera"
 /* Jitter window for every backoff delay: 80%..120% of the base value. */
@@ -137,12 +140,30 @@ static const char *timeout_reason(v380_cam_state state)
     }
 }
 
-void v380_camera_init(v380_camera *cam, const v380_camera_config *cfg,
-                      uint32_t index)
+/* Releases the frame pipeline allocations of one stream; safe when they are
+ * absent (unconfigured stream or a partially failed init). */
+static void free_frame_pipeline(v380_camera_stream *st)
+{
+    if (!V380_ASSERT(st != NULL)) {
+        return;
+    }
+    if (st->media_ecb != NULL) {
+        v380_crypto_ecb_free(st->media_ecb);
+        st->media_ecb = NULL;
+    }
+    if (st->frame_buf != NULL) {
+        free(st->frame_buf);
+        st->frame_buf = NULL;
+    }
+    (void)memset(&st->parser, 0, sizeof(st->parser));
+}
+
+int v380_camera_init(v380_camera *cam, const v380_camera_config *cfg,
+                     uint32_t index)
 {
     if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(cfg != NULL) ||
         !V380_ASSERT(cfg->name[0] != '\0')) {
-        return;
+        return -EINVAL;
     }
     (void)memset(cam, 0, sizeof(*cam));
     cam->cfg = cfg;
@@ -155,7 +176,23 @@ void v380_camera_init(v380_camera *cam, const v380_camera_config *cfg,
         st->watch_slot = -1;
         st->timer = -1;
         st->state = V380_CAM_IDLE;
+        if (!st->configured) {
+            continue;
+        }
+        /* Startup-only allocation (rule 3): the assembly buffer and the
+         * AES context live for the whole process. */
+        st->frame_buf = calloc((size_t)V380_FRAME_MAX_SIZE, 1);
+        st->media_ecb = v380_crypto_ecb_new();
+        if ((st->frame_buf == NULL) || (st->media_ecb == NULL)) {
+            for (size_t k = 0; k < V380_STREAM_COUNT; k++) {
+                free_frame_pipeline(&cam->streams[k]);
+            }
+            return -ENOMEM;
+        }
+        v380_frame_parser_init(&st->parser, st->frame_buf,
+                               (size_t)V380_FRAME_MAX_SIZE);
     }
+    return 0;
 }
 
 /* Base exponential backoff for consecutive network failures, capped at
@@ -215,6 +252,9 @@ static void close_socket(v380_camera *cam, v380_camera_stream *st,
      * behind. */
     (void)memset_explicit(st->rx, 0, sizeof(st->rx));
     st->rx_len = 0;
+    if (st->frame_buf != NULL) {
+        v380_frame_parser_reset(&st->parser);
+    }
 }
 
 /* Arms the backoff timer for the next attempt and logs the failure. A timer
@@ -252,6 +292,17 @@ static void enter_backoff(v380_camera *cam, v380_camera_stream *st,
     if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(st != NULL) ||
         !V380_ASSERT(loop != NULL) || !V380_ASSERT(reason != NULL)) {
         return;
+    }
+    if (st->state == V380_CAM_STREAMING) {
+        v380_log(V380_LOG_INFO, V380_CAM_COMPONENT, "stream_down",
+                 "camera=%s stream=%s frames=%llu other=%llu malformed=%llu "
+                 "oversize=%llu timed_out=%llu",
+                 cam->cfg->name, quality_name(st),
+                 (unsigned long long)st->frames,
+                 (unsigned long long)st->other_frames,
+                 (unsigned long long)st->parser.malformed,
+                 (unsigned long long)st->parser.oversize,
+                 (unsigned long long)st->parser.timed_out);
     }
     st->failures++;
     uint32_t delay = jitter_delay(v380_camera_backoff_base_ms(st->failures));
@@ -552,12 +603,26 @@ static void start_media(v380_camera *cam, v380_camera_stream *st,
     connect_next(cam, st, loop, V380_CAM_MEDIA_CONNECTING);
 }
 
-/* MEDIA_RX success path: remember the negotiated parameters and send cmd
- * 303 immediately (no "go" wait on the LAN path, docs/PROTOCOL.md
- * section 5). */
+/* MEDIA_RX success path: re-key the media decryptor, remember the negotiated
+ * parameters, and send cmd 303 immediately (no "go" wait on the LAN path,
+ * docs/PROTOCOL.md section 5). */
 static void handle_media_ok(v380_camera *cam, v380_camera_stream *st,
                             v380_loop *loop, const v380_media_response *resp)
 {
+    if (!V380_ASSERT(st->media_ecb != NULL)) {
+        enter_backoff(cam, st, loop, "media_key");
+        return;
+    }
+    uint8_t key[V380_CRYPTO_MEDIA_KEY_LEN];
+    v380_crypto_err krc = v380_crypto_media_key(st->ticket, key);
+    if (krc == V380_CRYPTO_OK) {
+        krc = v380_crypto_ecb_set_key(st->media_ecb, key);
+    }
+    v380_crypto_zero(key, sizeof(key));
+    if (krc != V380_CRYPTO_OK) {
+        enter_backoff(cam, st, loop, "media_key");
+        return;
+    }
     st->fps = resp->fps;
     st->width = resp->width;
     st->height = resp->height;
@@ -580,13 +645,16 @@ static void handle_media_ok(v380_camera *cam, v380_camera_stream *st,
     rearm_timer(cam, st, loop, V380_CAM_MEDIA_TIMEOUT_MS);
 }
 
-/* STREAM_TX done: the camera now sends media. Arm the idle watchdog and
- * log the negotiated parameters. M2 drains the bytes; M3 parses frames. */
+/* STREAM_TX done: the camera now sends media. Reset the frame parser for
+ * the new session, arm the idle watchdog, and log the negotiated
+ * parameters. */
 static void enter_streaming(v380_camera *cam, v380_camera_stream *st,
                             v380_loop *loop)
 {
     st->failures = 0;
     st->state = V380_CAM_STREAMING;
+    v380_frame_parser_reset(&st->parser);
+    st->frame_error_logged = false;
     if (v380_loop_watch_set(loop, st->watch_slot, V380_LO_IN) != 0) {
         enter_backoff(cam, st, loop, "watch_failed");
         return;
@@ -762,14 +830,118 @@ static void drain_media(v380_camera *cam, v380_camera_stream *st,
     }
 }
 
-/* STREAMING (M2): the camera sends media; drain and discard the bytes and
- * refresh the idle watchdog on progress. Frame assembly and decryption
- * replace this sink in M3. */
+/* Monotonic milliseconds for the 2 s incomplete-frame timeout. */
+static uint64_t monotonic_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0; /* monotonic clock cannot realistically fail once booted */
+    }
+    if (!V380_ASSERT(ts.tv_sec >= 0)) {
+        return 0;
+    }
+    return ((uint64_t)ts.tv_sec * 1000u) + ((uint64_t)ts.tv_nsec / 1000000u);
+}
+
+/* Logs the first frame drop of a streaming session; further drops are
+ * counted only, to keep a broken camera from flooding the log (PLAN.md
+ * section 15). */
+static void frame_dropped(v380_camera *cam, v380_camera_stream *st,
+                          const char *reason)
+{
+    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(st != NULL) ||
+        !V380_ASSERT(reason != NULL) || st->frame_error_logged) {
+        return;
+    }
+    st->frame_error_logged = true;
+    v380_log(V380_LOG_WARN, V380_CAM_COMPONENT, "frame_dropped",
+             "camera=%s stream=%s reason=%s", cam->cfg->name,
+             quality_name(st), reason);
+}
+
+/* Processes one assembled fragment set: skip non-video types, decrypt the
+ * media payload, validate H.264 Annex-B, and update the SPS/PPS cache. */
+static void handle_stream_frame(v380_camera *cam, v380_camera_stream *st,
+                                const v380_frame *fr, uint64_t now_ms)
+{
+    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(st != NULL) ||
+        !V380_ASSERT(fr != NULL)) {
+        return;
+    }
+    if ((fr->type != V380_FRAME_TYPE_I) && (fr->type != V380_FRAME_TYPE_P)) {
+        st->other_frames++; /* audio and other media types (M5 audio) */
+        return;
+    }
+    v380_frame_err rc = v380_frame_decrypt(st->media_ecb, fr->data, fr->len);
+    if (rc != V380_FRAME_OK) {
+        frame_dropped(cam, st, (rc == V380_FRAME_E_CRYPTO) ? "decrypt"
+                                                           : "media_short");
+        return;
+    }
+    v380_h264_info info;
+    rc = v380_frame_h264_parse(fr->data, fr->len, &info);
+    if (rc != V380_FRAME_OK) {
+        frame_dropped(cam, st, "h264");
+        return;
+    }
+    bool was_valid = st->h264.valid;
+    v380_h264_cache_update(&st->h264, &info, fr->len, now_ms);
+    st->frames++;
+    if (!was_valid && st->h264.valid) {
+        v380_log(V380_LOG_INFO, V380_CAM_COMPONENT, "h264_ready",
+                 "camera=%s stream=%s profile_level_id=0x%06x sps_len=%zu "
+                 "pps_len=%zu",
+                 cam->cfg->name, quality_name(st),
+                 (unsigned)st->h264.profile_level_id, st->h264.sps_len,
+                 st->h264.pps_len);
+    }
+    if (st->frames == 1u) {
+        v380_log(V380_LOG_DEBUG, V380_CAM_COMPONENT, "frame_first",
+                 "camera=%s stream=%s type=%u bytes=%zu nals=%u",
+                 cam->cfg->name, quality_name(st), fr->type, fr->len,
+                 (unsigned)info.nal_count);
+    }
+}
+
+/* Feeds one socket read-batch through the incremental frame parser. The
+ * parser consumes at least one byte per iteration, so the loop is bounded
+ * by the read size. */
+static void parse_stream_rx(v380_camera *cam, v380_camera_stream *st,
+                            uint64_t now_ms)
+{
+    uint64_t drops_before = st->parser.malformed + st->parser.oversize +
+                            st->parser.timed_out;
+    size_t off = 0;
+    for (size_t step = 0; (off < st->rx_len) && (step < (size_t)V380_CAM_RX_SIZE);
+         step++) {
+        v380_frame fr;
+        size_t used = 0;
+        v380_frame_err rc = v380_frame_feed(
+            &st->parser, st->rx + off, st->rx_len - off, now_ms, &used, &fr);
+        off += used;
+        if (rc == V380_FRAME_OK) {
+            handle_stream_frame(cam, st, &fr, now_ms);
+        } else if (rc != V380_FRAME_NEED_MORE) {
+            break; /* E_PARAM is a programming error, already asserted */
+        }
+        if (used == 0u) {
+            break;
+        }
+    }
+    if ((st->parser.malformed + st->parser.oversize + st->parser.timed_out) !=
+        drops_before) {
+        frame_dropped(cam, st, "fragment");
+    }
+}
+
+/* STREAMING: drain the socket in bounded batches, assemble and decrypt
+ * frames, and refresh the idle watchdog on progress. */
 static void drain_stream(v380_camera *cam, v380_camera_stream *st,
                          v380_loop *loop)
 {
     bool progressed = false;
     for (int i = 0; i < V380_CAM_MAX_READS_PER_WAKE; i++) {
+        st->rx_len = 0;
         v380_net_err rc =
             v380_net_read(st->fd, st->rx, sizeof(st->rx), &st->rx_len);
         if (rc == V380_NET_WOULD_BLOCK) {
@@ -779,8 +951,8 @@ static void drain_stream(v380_camera *cam, v380_camera_stream *st,
             io_failed(cam, st, loop, rc);
             return;
         }
-        st->rx_len = 0; /* discard; M3 parses frames here */
         progressed = true;
+        parse_stream_rx(cam, st, monotonic_ms());
     }
     if (progressed) {
         rearm_timer(cam, st, loop, V380_CAM_STREAM_IDLE_MS);
@@ -894,5 +1066,6 @@ void v380_camera_shutdown(v380_camera *cam, v380_loop *loop)
         st->state = V380_CAM_IDLE;
         v380_crypto_zero(st->envelope, sizeof(st->envelope));
         v380_crypto_zero(st->tx, sizeof(st->tx));
+        free_frame_pipeline(st);
     }
 }

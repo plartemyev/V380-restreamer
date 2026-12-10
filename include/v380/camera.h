@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* Per-camera login session (PLAN.md sections 5.1, 6.1, 8; M2 scope). Each
+/* Per-camera login session (PLAN.md sections 5.1, 6.1, 8, 10). Each
  * configured quality (SD/HD) is an independent camera_stream state machine:
  *
  *   IDLE -> CONNECTING -> AUTH_TX -> AUTH_RX -> PRELOGIN_CONNECTING
@@ -12,14 +12,20 @@
  * on their own TCP connection (docs/PROTOCOL.md sections 1, 4, 5). The
  * state machine is driven by the service dispatcher; each stream owns one
  * socket watcher and at most one outstanding loop timer, keyed by the
- * stream slot id = camera index * 2 + quality. STREAMING is a byte sink in
- * M2; frame parsing lands in M3. */
+ * stream slot id = camera index * 2 + quality.
+ *
+ * STREAMING assembles and decrypts video frames (src/frame.c): each stream
+ * owns one fixed assembly buffer and one reusable AES-128-ECB context,
+ * both created by v380_camera_init() and released by v380_camera_shutdown().
+ * Non-video fragment types are counted but not decoded (audio lands later). */
 
 #ifndef V380_CAMERA_H
 #define V380_CAMERA_H
 
 #include "v380/auth.h"
 #include "v380/config.h"
+#include "v380/crypto.h"
+#include "v380/frame.h"
 #include "v380/loop.h"
 #include "v380/net.h"
 
@@ -40,6 +46,8 @@
 #define V380_CAM_BACKOFF_BASE_MS 1000u
 #define V380_CAM_BACKOFF_MAX_MS 30000u
 #define V380_CAM_AUTH_REJECT_BACKOFF_MS 60000u
+/* Streaming read buffer (PLAN.md section 7: camera read buffer 64 KiB). */
+#define V380_CAM_RX_SIZE 65536u
 
 typedef enum {
     V380_CAM_IDLE = 0,
@@ -75,8 +83,10 @@ typedef struct {
     /* Outgoing request; cmd 1167 (520 bytes) is the largest layout. */
     uint8_t tx[V380_AUTH_REQ_SIZE];
     size_t tx_left;
-    /* Incoming response; cmd 1168 (256 bytes) is the largest layout. */
-    uint8_t rx[V380_AUTH_RESP_SIZE];
+    /* Incoming bytes: handshake responses and streaming reads share this
+     * buffer; cmd 1168 (256 bytes) is the largest fixed response and the
+     * media stream is drained in 64 KiB reads. */
+    uint8_t rx[V380_CAM_RX_SIZE];
     size_t rx_len;
     /* Negotiated media parameters from cmd 401. */
     uint16_t fps;
@@ -86,6 +96,15 @@ typedef struct {
     uint8_t audio_freq_code;
     uint8_t audio_bits;
     uint8_t audio_channels;
+    /* Streaming frame pipeline (M3). frame_buf and media_ecb are allocated
+     * once for configured streams by v380_camera_init(). */
+    uint8_t *frame_buf;
+    v380_frame_parser parser;
+    v380_crypto_ecb *media_ecb;
+    v380_h264_cache h264;
+    bool frame_error_logged; /* first drop of this streaming session logged */
+    uint64_t frames;         /* decrypted and validated video frames */
+    uint64_t other_frames;   /* non-video fragment types (audio and others) */
 } v380_camera_stream;
 
 typedef struct {
@@ -100,10 +119,14 @@ typedef struct {
  * programming error and recovers to the cap. */
 [[nodiscard]] uint32_t v380_camera_backoff_base_ms(uint32_t failures);
 
-/* Binds the camera to its config and service index; no I/O. Streams whose
- * quality is not listed in the config stay in IDLE. */
-void v380_camera_init(v380_camera *cam, const v380_camera_config *cfg,
-                      uint32_t index);
+/* Binds the camera to its config and service index and allocates the frame
+ * pipeline for configured streams (one 8 MiB assembly buffer and one AES
+ * context per stream; startup allocation, rule 3). Returns 0 on success or
+ * -ENOMEM when the buffers cannot be allocated (nothing is left behind;
+ * the camera is ready for no further calls). */
+[[nodiscard]] int v380_camera_init(v380_camera *cam,
+                                   const v380_camera_config *cfg,
+                                   uint32_t index);
 
 /* Starts every configured stream (CONNECTING). Failures enter the bounded
  * backoff path internally. If a retry timer cannot be armed (loop timer
@@ -118,7 +141,8 @@ void v380_camera_on_event(v380_camera *cam, size_t qi, v380_loop *loop,
 /* Handles the expiry of the outstanding timer of stream quality qi. */
 void v380_camera_on_timer(v380_camera *cam, size_t qi, v380_loop *loop);
 
-/* Closes sockets, cancels timers, and zeroizes secret material. */
+/* Closes sockets, cancels timers, frees the frame buffers and AES contexts,
+ * and zeroizes secret material. Safe to call after a failed init. */
 void v380_camera_shutdown(v380_camera *cam, v380_loop *loop);
 
 #endif /* V380_CAMERA_H */

@@ -2,10 +2,13 @@
 
 Status: M0 (repository and skeleton), M1 (authentication: cmd 1167/1168,
 password envelope, capability decode, result classification, connect/
-timeout/backoff, mock camera), and M2 (prelogin cmd 377/477 on its own
+timeout/backoff, mock camera), M2 (prelogin cmd 377/477 on its own
 connection, media login cmd 301/401 with the optional 6-byte ack, cmd 303
 stream start, and an independent per-quality state machine reaching
-STREAMING) are implemented; M3 (frames and decryption) is next. This
+STREAMING), and M3 (12-byte fragment parser and assembly, 16-byte media
+header skip, strided AES-128-ECB media decryption with one reused EVP
+context per stream, H.264 Annex-B validation, SPS/PPS/keyframe cache, and
+the libFuzzer frame harness) are implemented; M4 (RTSP H.264) is next. This
 document defines the clean-room implementation plan for a pure
 C23 Linux service that talks to V380 cameras over the LAN and republishes
 their streams over RTSP/ONVIF without any cloud dependency.
@@ -390,10 +393,11 @@ mock camera and unit tests are built from the spec, not from copied code.
   - `key[12..16] = 0x82800df0` (LE32).
 - Media payload: skip the 16-byte media header, then AES-128-ECB decrypt 64
   bytes of every 80-byte block; the 16 bytes between blocks are not decrypted.
-- The EVP context is currently allocated per call, which is acceptable for
-  the one-shot password envelope. The M3 media path must own and reuse one
-  context per stream (rule 3) and use a strided 64/80-byte API instead of
-  calling the 4 KiB-capped helper per block.
+- The one-shot password envelope still allocates an EVP context per call (the
+  reviewed rule 3 exception). The media path owns one context per configured
+  stream: it is created at startup, re-keyed after each media login without
+  reallocating, and decrypts with a strided 64/80-byte API in bounded batches
+  instead of calling the 4 KiB-capped helper per block.
 - Zeroize passwords, random keys, and media keys with `memset_explicit` after
   use. Do not log keys, tickets, or passwords.
 - `RAND_bytes` for random key/session/SSRC; rejection sampling for the ASCII
@@ -411,9 +415,19 @@ mock camera and unit tests are built from the spec, not from copied code.
   payload length u16, 3 reserved bytes.
 - Validate `total` in 1..4096, `current < total`, payload length <= 64 KiB,
   assembled size <= 8 MiB.
-- Drop incomplete frames after 2 s; resync on the next `0x7f` header.
+- Fragments of one frame arrive in TCP order; `current` must equal the next
+  expected index. A mismatch, a duplicate, or bytes that are not a header drop
+  the partial frame and resynchronize on the next `0x7f`.
+- Drop incomplete frames after 2 s (from the first fragment) and resynchronize.
 - Assemble into a frame object; skip the 16-byte media header; decrypt; validate
   H.264 Annex-B start codes.
+- Decryption covers complete 80-byte groups only (64 encrypted bytes then 16
+  plaintext bytes); a trailing partial group is plaintext and is left as is.
+  The stride starts after the 16-byte media header.
+- Fragment types other than 0x00/0x01 are assembled and counted but not
+  decoded in v1 (audio arrives in M5); they never block video.
+- Each configured stream owns one 8 MiB assembly buffer (allocated at startup,
+  lazily committed) and one reusable AES context.
 - Cache the latest SPS/PPS and keyframe metadata for late RTSP clients.
 
 ### 10.2 H.264 handling
@@ -683,6 +697,9 @@ Checks:
   ASan/LSan.
 - `clang -fsanitize=fuzzer,address` for frame/RTSP/XML parsers; the harnesses
   land with the parsers they cover (frame in M3, RTSP in M4, HTTP/XML in M7).
+  `tests/fuzz/fuzz_frame.c` compiles the service sources into the harness and
+  runs as the `fuzz` Meson suite (15 s smoke; `FUZZ_SECONDS` tunes it) with a
+  dedicated ten-minute CI job; synthetic seeds live in `tests/fuzz/corpus`.
 - `gcov`/`lcov` coverage report; target >= 80% for protocol/crypto/RTSP. The
   report is not yet a CI gate: auth/crypto have unit vectors, while the
   frame/RTSP/XML parsers that dominate the target land in M3/M4/M7.
@@ -796,7 +813,9 @@ Conditional-compilation allowlist:
 - Frame parser: fragment assembly, missing/duplicate/out-of-order, max sizes,
   resync, timeout.
 - Media decryption: synthetic 80-byte blocks; known AES vector; 16-byte header
-  skip; corrupted block handling.
+  skip; trailing partial-group behavior; damaged-frame behavior (ECB has no
+  integrity check, so corruption surfaces as H.264 validation failures when it
+  breaks framing, or as decoder artifacts otherwise).
 - H.264 validation: start codes, NAL types, SPS/PPS, keyframe detection.
 - RTSP parser: methods, headers, CSeq, Session, Transport, interleaved frames,
   malformed/oversized requests.

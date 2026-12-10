@@ -3,14 +3,16 @@
 /* AES-128-ECB and random primitives through libcrypto EVP (PLAN.md section
  * 9). Every loop is bounded by an explicit draw cap (rule 2); buffers are
  * small fixed constants, so there is no dynamic allocation anywhere
- * (rule 3). */
+ * (rule 3) except the startup-created media contexts. */
 
 #include "v380/crypto.h"
 #include "v380/assert.h"
+#include "v380/endian.h"
 
 #include <limits.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define V380_CRYPTO_LEN_MAX 4096
@@ -19,6 +21,25 @@
  * alphabet (worst case), so 1024 draws can only fail if the RNG is broken. */
 #define V380_CRYPTO_MAX_DRAWS 1024
 #define V380_CRYPTO_ALPHABET_LEN 62
+/* Media payload cap: the assembled-frame limit from PLAN.md section 13.3. */
+#define V380_CRYPTO_MEDIA_MAX ((size_t)8u * 1024u * 1024u)
+/* Strided decryption batches: 64 groups of 64 encrypted bytes are gathered
+ * into a 4 KiB scratch buffer per EVP_CipherUpdate call. */
+#define V380_CRYPTO_MEDIA_BATCH 64u
+#define V380_CRYPTO_MEDIA_BATCH_BYTES \
+    ((size_t)V380_CRYPTO_MEDIA_BATCH * (size_t)V380_CRYPTO_MEDIA_BLOCK)
+#define V380_CRYPTO_MEDIA_MAX_BATCHES                                    \
+    (((size_t)V380_CRYPTO_MEDIA_MAX / (size_t)V380_CRYPTO_MEDIA_STRIDE / \
+      (size_t)V380_CRYPTO_MEDIA_BATCH) +                                 \
+     1u)
+
+/* One reused EVP context and its strided-decryption scratch buffer per
+ * configured stream (PLAN.md section 9). */
+struct v380_crypto_ecb {
+    EVP_CIPHER_CTX *ctx;
+    uint8_t scratch[V380_CRYPTO_MEDIA_BATCH_BYTES];
+    bool keyed;
+};
 
 static const char v380_crypto_alphabet[V380_CRYPTO_ALPHABET_LEN + 1] =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -96,8 +117,8 @@ v380_crypto_err v380_crypto_rand_alnum(char *out, size_t len)
 /* Shared EVP path for both directions; padding is disabled because the
  * protocol operates on fixed 16-byte-aligned blocks (48-byte password
  * envelope, 64-byte media blocks). The per-call EVP context allocation is a
- * documented rule 3 exception for the one-shot envelope; the M3 media path
- * must own and reuse a context (PLAN.md sections 9 and 10.1). */
+ * documented rule 3 exception for the one-shot envelope; the media path owns
+ * one context per stream (v380_crypto_ecb, PLAN.md sections 9 and 10.1). */
 static v380_crypto_err aes128_ecb(const uint8_t key[16], const uint8_t *in,
                                   size_t len, uint8_t *out, bool encrypt)
 {
@@ -138,4 +159,136 @@ v380_crypto_err v380_crypto_aes128_ecb_decrypt(const uint8_t key[16],
                                                uint8_t *out)
 {
     return aes128_ecb(key, in, len, out, false);
+}
+
+v380_crypto_err v380_crypto_media_key(uint32_t ticket, uint8_t out[16])
+{
+    if (!V380_ASSERT(out != NULL)) {
+        return V380_CRYPTO_E_PARAM;
+    }
+    /* docs/PROTOCOL.md section 7: LE32 ticket, LE64 constant, LE32
+     * constant. */
+    v380_wr_le32(out, ticket);
+    v380_wr_le64(out + 4u, UINT64_C(0x618123462c14795c));
+    v380_wr_le32(out + 12u, UINT32_C(0x82800df0));
+    return V380_CRYPTO_OK;
+}
+
+v380_crypto_ecb *v380_crypto_ecb_new(void)
+{
+    v380_crypto_ecb *ecb = calloc(1, sizeof(*ecb));
+    if (ecb == NULL) {
+        return NULL;
+    }
+    ecb->ctx = EVP_CIPHER_CTX_new();
+    if (ecb->ctx == NULL) {
+        free(ecb);
+        return NULL;
+    }
+    if ((EVP_CipherInit_ex(ecb->ctx, EVP_aes_128_ecb(), NULL, NULL, NULL, 0) !=
+         1) ||
+        (EVP_CIPHER_CTX_set_padding(ecb->ctx, 0) != 1)) {
+        EVP_CIPHER_CTX_free(ecb->ctx);
+        free(ecb);
+        return NULL;
+    }
+    return ecb;
+}
+
+void v380_crypto_ecb_free(v380_crypto_ecb *ecb)
+{
+    if (ecb == NULL) {
+        return;
+    }
+    if (ecb->ctx != NULL) {
+        EVP_CIPHER_CTX_free(ecb->ctx);
+    }
+    (void)memset_explicit(ecb, 0, sizeof(*ecb));
+    free(ecb);
+}
+
+v380_crypto_err v380_crypto_ecb_set_key(v380_crypto_ecb *ecb,
+                                        const uint8_t key[16])
+{
+    if (!V380_ASSERT(ecb != NULL) || !V380_ASSERT(key != NULL)) {
+        return V380_CRYPTO_E_PARAM;
+    }
+    if (!V380_ASSERT(ecb->ctx != NULL)) {
+        return V380_CRYPTO_E_LIB;
+    }
+    /* Re-initializing with cipher NULL keeps the EVP context allocated
+     * (rule 3) and only replaces the key. */
+    if (EVP_CipherInit_ex(ecb->ctx, NULL, NULL, key, NULL, 0) != 1) {
+        ecb->keyed = false;
+        return V380_CRYPTO_E_LIB;
+    }
+    ecb->keyed = true;
+    return V380_CRYPTO_OK;
+}
+
+/* Decrypts one contiguous run of complete 16-byte blocks in place (at most
+ * one batch, so the int length conversion is bounded). */
+static v380_crypto_err decrypt_blocks(v380_crypto_ecb *ecb, uint8_t *buf,
+                                      size_t len)
+{
+    if (!V380_ASSERT(ecb != NULL) || !V380_ASSERT(buf != NULL) ||
+        !V380_ASSERT(len > 0)) {
+        return V380_CRYPTO_E_PARAM;
+    }
+    if (((len % (size_t)V380_CRYPTO_BLOCK) != 0u) ||
+        (len > V380_CRYPTO_MEDIA_BATCH_BYTES)) {
+        return V380_CRYPTO_E_PARAM;
+    }
+    int out_len = 0;
+    if (EVP_CipherUpdate(ecb->ctx, buf, &out_len, buf, (int)len) != 1) {
+        return V380_CRYPTO_E_LIB;
+    }
+    if (!V380_ASSERT(out_len == (int)len)) {
+        return V380_CRYPTO_E_LIB;
+    }
+    return V380_CRYPTO_OK;
+}
+
+v380_crypto_err v380_crypto_ecb_decrypt_strided(v380_crypto_ecb *ecb,
+                                                uint8_t *buf, size_t len)
+{
+    if (!V380_ASSERT(ecb != NULL) || !V380_ASSERT(buf != NULL) ||
+        !V380_ASSERT(len <= V380_CRYPTO_MEDIA_MAX)) {
+        return V380_CRYPTO_E_PARAM;
+    }
+    if (!ecb->keyed) {
+        return V380_CRYPTO_E_STATE;
+    }
+    size_t groups = len / (size_t)V380_CRYPTO_MEDIA_STRIDE;
+    size_t done = 0;
+    /* Each iteration handles at least one complete 80-byte group, so the
+     * explicit cap makes the loop statically bounded (rule 2). */
+    for (size_t iter = 0; groups > 0; iter++) {
+        if (!V380_ASSERT(iter < V380_CRYPTO_MEDIA_MAX_BATCHES)) {
+            return V380_CRYPTO_E_LIB;
+        }
+        size_t batch = (groups < (size_t)V380_CRYPTO_MEDIA_BATCH)
+                           ? groups
+                           : (size_t)V380_CRYPTO_MEDIA_BATCH;
+        for (size_t i = 0; i < batch; i++) {
+            (void)memcpy(ecb->scratch + (i * (size_t)V380_CRYPTO_MEDIA_BLOCK),
+                         buf + ((done + i) *
+                                (size_t)V380_CRYPTO_MEDIA_STRIDE),
+                         (size_t)V380_CRYPTO_MEDIA_BLOCK);
+        }
+        v380_crypto_err rc = decrypt_blocks(
+            ecb, ecb->scratch, batch * (size_t)V380_CRYPTO_MEDIA_BLOCK);
+        if (rc != V380_CRYPTO_OK) {
+            return rc;
+        }
+        for (size_t i = 0; i < batch; i++) {
+            (void)memcpy(buf + ((done + i) *
+                                (size_t)V380_CRYPTO_MEDIA_STRIDE),
+                         ecb->scratch + (i * (size_t)V380_CRYPTO_MEDIA_BLOCK),
+                         (size_t)V380_CRYPTO_MEDIA_BLOCK);
+        }
+        done += batch;
+        groups -= batch;
+    }
+    return V380_CRYPTO_OK;
 }

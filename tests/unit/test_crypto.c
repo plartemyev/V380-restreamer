@@ -208,6 +208,86 @@ static int zero_wipes(void)
     return 0;
 }
 
+/* Media key derivation (docs/PROTOCOL.md section 7): LE32 ticket followed by
+ * the two fixed constants. */
+static int media_key_layout(void)
+{
+    static const uint8_t expected[16] = {
+        0x44, 0x33, 0x22, 0x11, 0x5c, 0x79, 0x14, 0x2c,
+        0x46, 0x23, 0x81, 0x61, 0xf0, 0x0d, 0x80, 0x82,
+    };
+    uint8_t key[16];
+    CHECK(v380_crypto_media_key(UINT32_C(0x11223344), key) ==
+          V380_CRYPTO_OK);
+    CHECK(memcmp(key, expected, sizeof(expected)) == 0);
+    CHECK(v380_crypto_media_key(0u, NULL) == V380_CRYPTO_E_PARAM);
+    return 0;
+}
+
+/* The reused media context decrypts 64 of every 80 bytes in place, leaves
+ * the 16 plaintext bytes and a trailing partial group untouched, and can be
+ * re-keyed without reallocation. */
+static int media_decrypt_strided(void)
+{
+    enum { GROUPS = 3, TAIL = 40, SPAN = (GROUPS * 80) + TAIL };
+    uint8_t key[16];
+    uint8_t key2[16];
+    uint8_t buf[SPAN];
+    uint8_t plain[SPAN];
+    uint8_t enc[64];
+    CHECK(v380_crypto_media_key(0x01020304u, key) == V380_CRYPTO_OK);
+    CHECK(v380_crypto_media_key(0x55667788u, key2) == V380_CRYPTO_OK);
+    for (size_t g = 0; g < (size_t)GROUPS; g++) {
+        for (size_t i = 0; i < 64u; i++) {
+            buf[(g * 80u) + i] = (uint8_t)((g * 64u) + i + 1u);
+        }
+        (void)memset(buf + (g * 80u) + 64u, 0xee, 16u);
+    }
+    for (size_t i = 0; i < (size_t)TAIL; i++) {
+        buf[((size_t)GROUPS * 80u) + i] = (uint8_t)(0x40u + i);
+    }
+    (void)memcpy(plain, buf, sizeof(plain));
+    for (size_t g = 0; g < (size_t)GROUPS; g++) {
+        CHECK(v380_crypto_aes128_ecb_encrypt(key, plain + (g * 80u), 64u,
+                                             enc) == V380_CRYPTO_OK);
+        (void)memcpy(buf + (g * 80u), enc, sizeof(enc));
+    }
+
+    v380_crypto_ecb *ecb = v380_crypto_ecb_new();
+    CHECK(ecb != NULL);
+    CHECK(v380_crypto_ecb_decrypt_strided(ecb, buf, sizeof(buf)) ==
+          V380_CRYPTO_E_STATE);
+    CHECK(v380_crypto_ecb_set_key(ecb, key) == V380_CRYPTO_OK);
+    CHECK(v380_crypto_ecb_decrypt_strided(ecb, buf, sizeof(buf)) ==
+          V380_CRYPTO_OK);
+    CHECK(memcmp(buf, plain, sizeof(plain)) == 0);
+
+    /* Re-key with a second ticket's key; the context is reused. */
+    for (size_t g = 0; g < (size_t)GROUPS; g++) {
+        CHECK(v380_crypto_aes128_ecb_encrypt(key2, plain + (g * 80u), 64u,
+                                             enc) == V380_CRYPTO_OK);
+        (void)memcpy(buf + (g * 80u), enc, sizeof(enc));
+    }
+    CHECK(v380_crypto_ecb_set_key(ecb, key2) == V380_CRYPTO_OK);
+    CHECK(v380_crypto_ecb_decrypt_strided(ecb, buf, sizeof(buf)) ==
+          V380_CRYPTO_OK);
+    CHECK(memcmp(buf, plain, sizeof(plain)) == 0);
+
+    CHECK(v380_crypto_ecb_decrypt_strided(ecb, buf, 0u) == V380_CRYPTO_OK);
+    CHECK(v380_crypto_ecb_decrypt_strided(NULL, buf, 80u) ==
+          V380_CRYPTO_E_PARAM);
+    CHECK(v380_crypto_ecb_decrypt_strided(ecb, NULL, 80u) ==
+          V380_CRYPTO_E_PARAM);
+    CHECK(v380_crypto_ecb_decrypt_strided(
+              ecb, buf, ((size_t)8u * 1024u * 1024u) + 1u) ==
+          V380_CRYPTO_E_PARAM);
+    CHECK(v380_crypto_ecb_set_key(NULL, key) == V380_CRYPTO_E_PARAM);
+    CHECK(v380_crypto_ecb_set_key(ecb, NULL) == V380_CRYPTO_E_PARAM);
+    v380_crypto_ecb_free(ecb);
+    v380_crypto_ecb_free(NULL); /* tolerated */
+    return 0;
+}
+
 int main(void)
 {
     RUN(aes_kat);
@@ -217,5 +297,7 @@ int main(void)
     RUN(rand_below_bounds);
     RUN(rand_below_divisors);
     RUN(zero_wipes);
+    RUN(media_key_layout);
+    RUN(media_decrypt_strided);
     return test_report();
 }

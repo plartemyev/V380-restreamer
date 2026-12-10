@@ -7,15 +7,19 @@ the vendor cloud.
 
 ## Status
 
-Under development. Milestone **M2** (prelogin and media login) is implemented
-on top of M0/M1: the full per-quality login handshake — auth (cmd 1167/1168),
-prelogin (cmd 377/477 on its own TCP connection), media login (cmd 301/401
-with the optional 6-byte zero ack), and the cmd 303 stream start — with SD
-and HD running as independent state machines that reach STREAMING against a
-mock camera, bounded reconnect/backoff at every stage, 5 s stage timeouts, a
-10 s idle-stream watchdog, and actionable logs for camera-specific failures.
+Under development. Milestones **M0** through **M3** are implemented: config,
+logging, the epoll reactor, authentication (cmd 1167/1168), prelogin (cmd
+377/477), media login (cmd 301/401 with the optional 6-byte zero ack), the
+cmd 303 stream start, and the frame layer. Each quality reaches STREAMING
+against a mock camera; media bytes are assembled from 12-byte fragments,
+stripped of the 16-byte media header, decrypted with AES-128-ECB over 64 of
+every 80 bytes (one reused EVP context per stream), validated as H.264
+Annex-B, and reduced to an SPS/PPS/keyframe cache for late RTSP clients.
+Malformed fragments are dropped and resynchronized on the next header; a
+clang libFuzzer harness in `tests/fuzz` covers the parser.
 
-Next: M3 (frame assembly, AES-128-ECB media decryption, H.264 validation).
+Next: M4 (RTSP H.264: SDP, TCP interleaved and UDP, RTP FU-A, keyframe
+gating, multiple clients).
 See `PLAN.md` for the milestone plan and section 16.1 for the coding rules.
 
 ## Planned capabilities
@@ -75,6 +79,15 @@ On Arch, valgrind needs the distribution's debuginfo for the stripped
 `ld.so`; interactive shells get it from `/etc/profile.d/debuginfod.sh`. In a
 non-login shell set `DEBUGINFOD_URLS=https://debuginfod.archlinux.org` (or the
 contents of `/etc/debuginfod/archlinux.urls`) before running the suite.
+
+The frame fuzzer is built when the compiler is clang (GCC has no libFuzzer
+runtime) and runs as the `fuzz` suite for 15 seconds; `FUZZ_SECONDS` lengthens
+the run, and CI uses a dedicated ten-minute job.
+
+```bash
+CC=clang meson setup build-clang
+meson test -C build-clang --suite fuzz
+```
 
 ## License
 

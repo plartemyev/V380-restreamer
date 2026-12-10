@@ -10,8 +10,9 @@
 #include "v380/config.h"
 #include "v380/loop.h"
 
-/* Starts every configured camera auth session. Returns 0 on success or
- * -EINVAL when the service was already initialized or called with invalid
+/* Starts every configured camera auth session. Returns 0 on success,
+ * -ENOMEM when a per-stream frame buffer or AES context cannot be allocated,
+ * or -EINVAL when the service was already initialized or called with invalid
  * parameters. Camera connect/auth failures are handled by the per-camera
  * state machines (bounded backoff) and never fail initialization. */
 [[nodiscard]] int v380_service_init(v380_loop *loop, const v380_config *cfg);

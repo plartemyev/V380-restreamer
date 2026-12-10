@@ -9,16 +9,21 @@
  *   - cmd 377: validates the ticket, replies 16 bytes (477).
  *   - cmd 301: optionally sends the 6-byte zero ack, replies 32 bytes
  *     (401) with synthetic negotiated values, then validates cmd 303 and
- *     sends a few synthetic frames.
+ *     sends synthetic H.264 frames: a 16-byte media header, Annex-B
+ *     SPS/PPS/IDR (I fragment) and P slices, encrypted with the derived
+ *     media key over 64 of every 80 bytes and split into fragments.
  *
  * Modes: normal | ack | close | truncate | early | noprelogin |
- * badprelogin | badmedia | delay:<ms> | mediadelay:<ms>. Prints "ready
- * <port>" once bound (port 0 picks an ephemeral port), "media_done
- * quality=<n>" after each validated cmd 303, and "bad<what>" lines on
- * protocol violations. Serves connections sequentially until SIGTERM.
+ * badprelogin | badmedia | badframe | delay:<ms> | mediadelay:<ms>. Prints
+ * "ready <port>" once bound (port 0 picks an ephemeral port), "media_done
+ * quality=<n>" after each validated cmd 303, "frames_done quality=<n>"
+ * after the synthetic frames, and "bad<what>" lines on protocol
+ * violations. Serves connections sequentially until SIGTERM.
  *
  * Harness code: follows the Power-of-Ten rules where practical and uses
  * plain assert(). No real device data; synthetic fields only. */
+
+#include "v380/crypto.h"
 
 #include <arpa/inet.h>
 #include <assert.h>
@@ -43,6 +48,10 @@
 #define MAX_CONNECTIONS 256
 #define RECV_TIMEOUT_SEC 5
 #define FRAMES_SENT 3
+#define MEDIA_HEADER_SIZE 16
+#define FRAGMENT_HEADER_SIZE 12
+#define FRAGMENT_PAYLOAD 100
+#define FRAME_SCRATCH 512
 /* The ticket every 1168 response carries; 377/301 must echo it. */
 #define MOCK_TICKET 0x5a5a5a5au
 
@@ -55,6 +64,7 @@ typedef enum {
     MODE_NOPRELOGIN, /* close the prelogin connection without a response */
     MODE_BAD_PRELOGIN,  /* 477 with a failure result */
     MODE_BAD_MEDIA,     /* 401 with a failure result */
+    MODE_BAD_FRAME,     /* one invalid fragment header before the frames */
 } mock_mode;
 
 static mock_mode mode = MODE_NORMAL;
@@ -223,13 +233,105 @@ static void handle_prelogin(int fd, const uint8_t *cmd)
     (void)write_all(fd, resp, n);
 }
 
+/* Synthetic Annex-B parameter sets; the SPS makes profile_level_id 0x42001e
+ * and is not intended to decode. */
+static const uint8_t mock_sps[] = { 0x67, 0x42, 0x00, 0x1e, 0x95, 0xa8, 0x28 };
+static const uint8_t mock_pps[] = { 0x68, 0xce, 0x3c, 0x80 };
+
+static size_t put_nal_copy(uint8_t *out, const uint8_t *nal, size_t len)
+{
+    out[0] = 0u;
+    out[1] = 0u;
+    out[2] = 0u;
+    out[3] = 1u;
+    memcpy(out + 4u, nal, len);
+    return 4u + len;
+}
+
+/* Appends 00 00 00 01 <header> <payload_len bytes of 0x55 filler>. The
+ * filler never contains a start code. */
+static size_t put_nal_filler(uint8_t *out, uint8_t header, size_t payload_len)
+{
+    out[0] = 0u;
+    out[1] = 0u;
+    out[2] = 0u;
+    out[3] = 1u;
+    out[4] = header;
+    memset(out + 5u, 0x55, payload_len);
+    return 5u + payload_len;
+}
+
+/* First access unit: SPS + PPS + IDR; later ones: a non-IDR slice. */
+static size_t build_access_unit(uint8_t *out, uint32_t index)
+{
+    size_t n = 0u;
+    if (index == 0u) {
+        n += put_nal_copy(out + n, mock_sps, sizeof(mock_sps));
+        n += put_nal_copy(out + n, mock_pps, sizeof(mock_pps));
+        n += put_nal_filler(out + n, 0x65u, 140u);
+    } else {
+        n += put_nal_filler(out + n, 0x41u, 80u);
+    }
+    return n;
+}
+
+/* Encrypts 64 of every 80 payload bytes (PROTOCOL.md section 7); a trailing
+ * partial group stays in the clear, matching the decoder. */
+static int encrypt_frame_payload(uint8_t *payload, size_t len,
+                                 const uint8_t key[V380_CRYPTO_MEDIA_KEY_LEN])
+{
+    uint8_t enc[V380_CRYPTO_MEDIA_BLOCK];
+    for (size_t off = 0; (off + V380_CRYPTO_MEDIA_STRIDE) <= len;
+         off += V380_CRYPTO_MEDIA_STRIDE) {
+        if (v380_crypto_aes128_ecb_encrypt(key, payload + off,
+                                           V380_CRYPTO_MEDIA_BLOCK, enc) !=
+            V380_CRYPTO_OK) {
+            return -1;
+        }
+        memcpy(payload + off, enc, sizeof(enc));
+    }
+    return 0;
+}
+
+/* Splits one frame into ordered 12-byte-header fragments. */
+static int send_fragmented(int fd, uint8_t type, const uint8_t *frame,
+                           size_t len)
+{
+    size_t total = (len + FRAGMENT_PAYLOAD - 1u) / FRAGMENT_PAYLOAD;
+    if ((total == 0u) || (total > 4096u)) {
+        return -1;
+    }
+    for (size_t i = 0; i < total; i++) {
+        size_t off = i * FRAGMENT_PAYLOAD;
+        size_t n = len - off;
+        if (n > FRAGMENT_PAYLOAD) {
+            n = FRAGMENT_PAYLOAD;
+        }
+        uint8_t hdr[FRAGMENT_HEADER_SIZE];
+        hdr[0] = 0x7fu;
+        hdr[1] = type;
+        hdr[2] = 0u;
+        wr_le16(hdr + 3, (uint16_t)total);
+        wr_le16(hdr + 5, (uint16_t)i);
+        wr_le16(hdr + 7, (uint16_t)n);
+        hdr[9] = 0u;
+        hdr[10] = 0u;
+        hdr[11] = 0u;
+        if ((write_all(fd, hdr, sizeof(hdr)) != 0) ||
+            (write_all(fd, frame + off, n) != 0)) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
 /* Media phase: cmd 303 arrived after resp401; validate the token and send
- * a few synthetic video fragments. Unlike the other phases the accept loop
- * has not pre-read the command, so the full 256-byte request is read
- * here. */
+ * synthetic encrypted frames. */
 static void serve_stream(int fd, uint32_t quality)
 {
     uint8_t req[LOGIN_REQ_SIZE];
+    uint8_t key[V380_CRYPTO_MEDIA_KEY_LEN];
+    uint8_t frame[MEDIA_HEADER_SIZE + FRAME_SCRATCH];
     if (read_exact(fd, req, sizeof(req)) != 0) {
         return;
     }
@@ -241,22 +343,33 @@ static void serve_stream(int fd, uint32_t quality)
     }
     printf("media_done quality=%u\n", (unsigned)quality);
     fflush(stdout);
-    /* One-fragment synthetic frames: 12-byte header + payload (I-frame,
-     * then P-frames). Not decodable H.264; M2 only drains bytes. */
-    uint8_t frame[12 + 16];
-    memset(frame, 0, sizeof(frame));
-    frame[0] = 0x7fu;
-    frame[3] = 1u; /* total fragments */
-    frame[5] = 0u; /* current fragment */
-    wr_le16(frame + 7, 16u); /* payload length */
-    memset(frame + 12, 0xaa, 16);
+    assert(v380_crypto_media_key(MOCK_TICKET, key) == V380_CRYPTO_OK);
+    if (mode == MODE_BAD_FRAME) {
+        uint8_t bad[FRAGMENT_HEADER_SIZE + 4u];
+        memset(bad, 0, sizeof(bad));
+        bad[0] = 0x7fu;
+        wr_le16(bad + 3, 0u); /* total 0 is invalid */
+        wr_le16(bad + 7, 4u);
+        memset(bad + FRAGMENT_HEADER_SIZE, 0x11, 4u);
+        if (write_all(fd, bad, sizeof(bad)) != 0) {
+            return;
+        }
+    }
     for (int i = 0; i < FRAMES_SENT; i++) {
-        frame[1] = (i == 0) ? (uint8_t)0x00u : (uint8_t)0x01u;
-        if (write_all(fd, frame, sizeof(frame)) != 0) {
+        memset(frame, 0, MEDIA_HEADER_SIZE);
+        size_t au = build_access_unit(frame + MEDIA_HEADER_SIZE,
+                                      (uint32_t)i);
+        if (encrypt_frame_payload(frame + MEDIA_HEADER_SIZE, au, key) != 0) {
+            return;
+        }
+        uint8_t type = (i == 0) ? (uint8_t)0x00u : (uint8_t)0x01u;
+        if (send_fragmented(fd, type, frame, MEDIA_HEADER_SIZE + au) != 0) {
             return;
         }
         sleep_ms(100);
     }
+    printf("frames_done quality=%u\n", (unsigned)quality);
+    fflush(stdout);
     /* Keep the media connection open briefly, then close: the service
      * sees an orderly shutdown and reconnects through its backoff. */
     sleep_ms(500);
@@ -317,8 +430,8 @@ int main(int argc, char **argv)
     if ((argc < 3) || (argc > 4)) {
         fprintf(stderr,
                 "usage: mock_camera <port> <auth-result> [normal|ack|close|"
-                "truncate|early|noprelogin|badprelogin|badmedia|delay:<ms>|"
-                "mediadelay:<ms>]\n");
+                "truncate|early|noprelogin|badprelogin|badmedia|badframe|"
+                "delay:<ms>|mediadelay:<ms>]\n");
         return 2;
     }
     int port = atoi(argv[1]);
@@ -340,6 +453,8 @@ int main(int argc, char **argv)
             mode = MODE_BAD_PRELOGIN;
         } else if (strcmp(m, "badmedia") == 0) {
             mode = MODE_BAD_MEDIA;
+        } else if (strcmp(m, "badframe") == 0) {
+            mode = MODE_BAD_FRAME;
         } else if (strncmp(m, "delay:", 6) == 0) {
             extra_delay_ms = atoi(m + 6);
             assert(extra_delay_ms >= 0 && extra_delay_ms <= 30000);

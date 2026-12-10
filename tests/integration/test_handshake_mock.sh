@@ -1,14 +1,16 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 #
-# Integration test: full login handshake against the mock camera (PLAN.md
-# sections 17 and 19, M2 acceptance). Scenarios: per-quality success with
-# negotiated parameters, the optional 6-byte ack, parallel SD+HD on one
-# camera, two cameras in parallel, a prelogin failure result, a missing
-# prelogin response, a media failure result, the media-login timeout, the
-# cmd 303 token check, and recovery when the camera starts serving a valid
-# handshake after failures. Every scenario asserts that no secret material
-# appears in the logs. args: <service binary> <mock camera binary>
+# Integration test: full login handshake and frame pipeline against the mock
+# camera (PLAN.md sections 17 and 19, M2/M3 acceptance). Scenarios:
+# per-quality success with negotiated parameters and decrypted H.264 ready,
+# the optional 6-byte ack, parallel SD+HD on one camera, two cameras in
+# parallel, a prelogin failure result, a missing prelogin response, a media
+# failure result, the media-login timeout, invalid fragment headers with
+# resynchronization, the cmd 303 token check, and recovery when the camera
+# starts serving a valid handshake after failures. Every scenario asserts
+# that no secret material appears in the logs.
+# args: <service binary> <mock camera binary>
 
 set -eu
 
@@ -99,6 +101,18 @@ wait_log() { # $1=extended regex; bounded to ~15 s
     fail "timeout waiting for log pattern: $1"
 }
 
+wait_mock() { # $1=extended regex; bounded to ~15 s
+    i=0
+    while [ $i -lt 150 ]; do
+        if grep -qE -- "$1" "$base/mock.out"; then
+            return 0
+        fi
+        i=$((i + 1))
+        sleep 0.1
+    done
+    fail "timeout waiting for mock output: $1"
+}
+
 check_no_secrets() {
     if grep -qF -- "$pwtext" "$base/svc.log"; then
         fail "password text leaked into the log"
@@ -115,15 +129,24 @@ check_mock_protocol() { # fails when the mock saw a protocol violation
     fi
 }
 
-# --- scenario: SD success with negotiated parameters ------------------------
+check_no_frame_errors() {
+    if grep -qE 'event=frame_dropped' "$base/svc.log"; then
+        fail "service dropped a frame from a well-formed mock stream"
+    fi
+}
+
+# --- scenario: SD success with negotiated parameters and H.264 ready --------
 
 start_mock 0 normal
 write_conf "$mock_port" sd
 start_svc
 wait_log 'event=stream_up camera=front stream=sd width=640 height=360 fps=20'
+wait_log 'event=h264_ready camera=front stream=sd profile_level_id=0x42001e'
+check_no_frame_errors
 check_mock_protocol
 grep -q '^media_done quality=0' "$base/mock.out" ||
     fail "mock did not validate the cmd 303 stream start"
+wait_mock '^frames_done quality=0'
 check_no_secrets
 stop_svc
 stop_mock
@@ -134,6 +157,8 @@ start_mock 0 ack
 write_conf "$mock_port" hd
 start_svc
 wait_log 'event=stream_up camera=front stream=hd width=1280 height=720 fps=20'
+wait_log 'event=h264_ready camera=front stream=hd profile_level_id=0x42001e'
+check_no_frame_errors
 check_mock_protocol
 grep -q '^media_done quality=1' "$base/mock.out" ||
     fail "mock did not validate the cmd 303 stream start"
@@ -207,6 +232,18 @@ start_mock 0 mediadelay:8000
 write_conf "$mock_port" sd
 start_svc
 wait_log 'event=reconnect.*reason=media_timeout'
+check_no_secrets
+stop_svc
+stop_mock
+
+# --- scenario: invalid fragment header, then resynchronization --------------
+
+start_mock 0 badframe
+write_conf "$mock_port" sd
+start_svc
+wait_log 'event=frame_dropped camera=front stream=sd reason=fragment'
+wait_log 'event=h264_ready camera=front stream=sd profile_level_id=0x42001e'
+check_mock_protocol
 check_no_secrets
 stop_svc
 stop_mock

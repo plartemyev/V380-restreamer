@@ -232,10 +232,17 @@ Assemble fragments by `total`/`current` until `current == total - 1`. Validate:
 - assembled frame <= 8 MiB;
 - fragment timeout <= 2 s.
 
+Fragments of one frame arrive in TCP order; `current` must equal the next
+expected index. A missing, duplicate, or out-of-order fragment means a damaged
+frame: drop the partial frame and resynchronize on the next `0x7f` header. The
+type byte is a hint (`0x00` I-frame, `0x01` P-frame); fragment types other than
+these are not decoded in v1 (audio, section 8) and must never block video.
+
 The assembled frame starts with a **16-byte media header**. Skip it before
 decryption. The remaining bytes are decrypted with AES-128-ECB over 64 bytes of
 each 80-byte block: decrypt the first 64 bytes, leave the following 16 bytes
-untouched, advance by 80.
+untouched, advance by 80. Only complete 80-byte groups are encrypted; a
+trailing partial group is left in the clear and must not be decrypted.
 
 Media key derivation:
 
@@ -245,8 +252,11 @@ key[4..12]  = 0x618123462c14795c (LE64)
 key[12..16] = 0x82800df0 (LE32)
 ```
 
-The decrypted payload is H.264 Annex-B. Validate start codes and NAL types. Do
-not transcode. Cache SPS/PPS and the last keyframe for late RTSP clients.
+The decrypted payload is H.264 Annex-B. Accept three- and four-byte start
+codes, require at least one non-empty NAL unit, and reject a NAL unit whose
+forbidden bit is set or whose type is 0. Detect SPS (type 7), PPS (type 8),
+IDR (type 5), and non-IDR (type 1) slices. Do not transcode. Cache the last
+SPS/PPS and keyframe metadata for late RTSP clients. H.265 is not supported.
 
 The 64/80-byte pattern must start at the beginning of the payload after the
 16-byte media header. Decrypting the media header as payload, or starting at

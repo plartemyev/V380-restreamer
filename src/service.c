@@ -40,7 +40,16 @@ int v380_service_init(v380_loop *loop, const v380_config *cfg)
     v380_svc.started = true;
     for (size_t i = 0; i < cfg->camera_count; i++) {
         v380_camera *cam = &v380_svc.cameras[i];
-        v380_camera_init(cam, &cfg->cameras[i], (uint32_t)i);
+        int rc = v380_camera_init(cam, &cfg->cameras[i], (uint32_t)i);
+        if (rc != 0) {
+            for (size_t k = 0; k < i; k++) {
+                v380_camera_shutdown(&v380_svc.cameras[k], loop);
+            }
+            (void)memset(&v380_svc, 0, sizeof(v380_svc));
+            v380_log(V380_LOG_ERROR, "service", "camera_init_failed",
+                     "index=%zu rc=%d", i, rc);
+            return rc;
+        }
         v380_camera_start(cam, loop);
     }
     v380_log(V380_LOG_INFO, "service", "started", "cameras=%zu",

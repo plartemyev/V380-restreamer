@@ -22,8 +22,9 @@ first.
   the tables of PLAN.md section 16.1: add a row with a justification rather
   than touching the checker, and extend `tests/rules/fixtures` when a check
   changes.
-- Something on the development host listens on RTSP port 8554. The tests
-  never bind it: each one takes a free port from
+- Binding the default RTSP port 8554 failed with EADDRINUSE during M4
+  testing, and nothing listens on it at other times: do not rely on it. The
+  tests never bind it; each one takes a free port from
   `rtsp_probe --free-port`. Do the same in a manual run.
 
 ## Helper processes

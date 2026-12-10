@@ -571,7 +571,19 @@ v1 keeps the explicit path.
   on the last packet of an access unit. STAP-A is not used: parameter
   sets that a keyframe lacks are sent as two single-NAL packets before it.
 - Timestamp 90 kHz, read from a monotonic microsecond clock when the
-  access unit is published; wraps naturally at 32 bits.
+  access unit is published; wraps naturally at 32 bits. Arrival time is
+  kept on purpose: it is right for any camera cadence, never drifts from
+  the wall clock, and gives audio the same clock in M5. FFmpeg's CLI may
+  print `non monotonically increasing dts to muxer` on such a stream: it
+  guesses the output frame rate from the first twenty timestamps, on a
+  grid of multiples of 1/12 fps, and two frames closer than the guessed
+  tick round to one output timestamp. The message is cosmetic (the frame
+  is written; `-c:v copy`, `-fps_mode vfr` or `-enc_time_base demux` avoid
+  it), and neither the SPS timing, nor the SDP, nor the clip causes it.
+  Forcing a constant cadence or a nominal frame grid removes the message
+  only while the camera really runs at the negotiated frame rate, and
+  drifts or judders otherwise (measured 2026-12-11 against the mock); see
+  M9 for the decision.
 - Sequence numbers per client, random initial value; SSRC random. Both
   are drawn at SETUP so that the answer can name the SSRC.
 - RTCP SR every 5 s while playing; RTCP from the client (interleaved or
@@ -1126,6 +1138,13 @@ clean neighbours are not.
 ### M9 - Real-camera acceptance and v1.0
 
 - Short real-camera tests, reconnect, parallel, PTZ if supported.
+- Timestamp decision: measure the camera's RTP interval distribution
+  against `90000 / fps`. If the cadence is regular at the negotiated rate,
+  snap RTP timestamps to the frame grid, which is jitter-free and silent in
+  FFmpeg; if not, keep arrival time. Either way consider a
+  strictly-increasing guard on published timestamps (never one at or below
+  the stream's previous timestamp): it matters only for frames completed
+  within one 90 kHz tick of their predecessor, as after a catch-up burst.
 - Exit: 1 h session stable; reconnect after camera reset; no leaks; tag
   `v1.0.0`.
 
@@ -1150,6 +1169,8 @@ clean neighbours are not.
 Open questions to resolve before M9 (real-camera acceptance):
 
 - Exact password envelope across firmware versions; add more device captures.
+- Frame cadence and jitter against the negotiated frame rate; it decides
+  the RTP timestamping mode (M9).
 - Whether all models use the 16-byte media header and 64/80 pattern.
 - Audio frame header variants and whether PCMA is always available.
 - Camera maximum parallel sessions and long-term behavior.

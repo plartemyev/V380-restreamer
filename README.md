@@ -134,6 +134,14 @@ CC=clang meson setup build-clang
 meson test -C build-clang --suite fuzz
 ```
 
+## Troubleshooting
+
+- FFmpeg prints `non monotonically increasing dts to muxer` a few times a
+  minute on this stream. It is a client heuristic: ffmpeg guesses an output
+  frame rate that does not divide the camera's real cadence, so two frames
+  can round to one output timestamp. No frame is lost; `-c:v copy`,
+  `-fps_mode vfr` or `-enc_time_base demux` avoid it.
+
 ## License
 
 **GPL-2.0-only**. This project is not "or later". See [LICENSE](LICENSE).

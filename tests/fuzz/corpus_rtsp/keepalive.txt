@@ -1,0 +1,6 @@
+SET_PARAMETER rtsp://192.0.2.1:8554/cam/front/sd RTSP/1.0
+CSeq: 7
+Session: 0123456789abcdef
+Content-Type: text/parameters
+Content-Length: 0
+

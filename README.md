@@ -7,20 +7,49 @@ the vendor cloud.
 
 ## Status
 
-Under development. Milestones **M0** through **M3** are implemented: config,
+Under development. Milestones **M0** through **M4** are implemented: config,
 logging, the epoll reactor, authentication (cmd 1167/1168), prelogin (cmd
 377/477), media login (cmd 301/401 with the optional 6-byte zero ack), the
-cmd 303 stream start, and the frame layer. Each quality reaches STREAMING
-against a mock camera; media bytes are assembled from 12-byte fragments,
-stripped of the 16-byte media header, decrypted with AES-128-ECB over 64 of
-every 80 bytes (one reused EVP context per stream), validated as H.264
-Annex-B, and reduced to an SPS/PPS/keyframe cache for late RTSP clients.
-Malformed fragments are dropped and resynchronized on the next header; a
-clang libFuzzer harness in `tests/fuzz` covers the parser.
+cmd 303 stream start, the frame layer, and the RTSP server. Each quality
+reaches STREAMING against a mock camera; media bytes are assembled from
+12-byte fragments, stripped of the 16-byte media header, decrypted with
+AES-128-ECB over 64 of every 80 bytes (one reused EVP context per stream),
+validated as H.264 Annex-B, and reduced to an SPS/PPS/keyframe cache.
+RTSP clients (TCP interleaved or unicast UDP) receive the H.264 stream
+over RTP: every client starts from the next keyframe with the parameter
+sets ahead of it, sender reports go out every five seconds, and a client
+that stops reading is dropped without affecting the camera or the other
+clients. Malformed fragments and requests are dropped and resynchronized;
+clang libFuzzer harnesses in `tests/fuzz` cover the frame and RTSP
+parsers.
 
-Next: M4 (RTSP H.264: SDP, TCP interleaved and UDP, RTP FU-A, keyframe
-gating, multiple clients).
+Next: M5 (audio: PCMA extraction, RTP payload 8, SDP, timestamps).
 See `PLAN.md` for the milestone plan and section 16.1 for the coding rules.
+
+## Streams
+
+Every configured camera quality is published as
+
+```
+rtsp://<host>:<rtsp_port>/cam/<camera-name>/<sd|hd>
+```
+
+for example `rtsp://192.0.2.1:8554/cam/front/hd`. There is no RTSP
+authentication in v1: bind to a trusted interface, a VPN, or a firewall
+(see `docs/CONFIGURATION.md`).
+
+The mock camera streams a synthetic 160x90 H.264 clip that standard
+players accept, so the service can be tried without a camera:
+
+```bash
+build/tests/mock/mock_camera 0 1001 stream:2000   # prints "ready <port>"
+# write a config with ip = 127.0.0.1 and port = <port>, then:
+ffprobe -rtsp_transport tcp rtsp://127.0.0.1:8554/cam/front/sd
+```
+
+`stream:2000` plays the clip for 100 s before the mock closes the media
+connection and the service reconnects; see the header of
+`tests/mock/mock_camera.c` for the other modes.
 
 ## Planned capabilities
 
@@ -62,6 +91,13 @@ cp packaging/v380-restreamer.conf.example v380.conf
 ./build/src/v380-restreamer --config v380.conf --check
 ```
 
+The unit tests include an RTSP server suite that runs the server on a
+loopback event loop, and the integration tests play the mock stream with
+an in-tree RTSP client (`tests/integration/rtsp_probe.c`) over TCP and
+UDP. When `ffprobe` and `ffmpeg` are installed, an additional test has a
+real FFmpeg client play the mock stream over both transports, and when
+`cvlc` is installed another does the same with VLC.
+
 Sanitizer build:
 
 ```bash
@@ -80,9 +116,11 @@ On Arch, valgrind needs the distribution's debuginfo for the stripped
 non-login shell set `DEBUGINFOD_URLS=https://debuginfod.archlinux.org` (or the
 contents of `/etc/debuginfod/archlinux.urls`) before running the suite.
 
-The frame fuzzer is built when the compiler is clang (GCC has no libFuzzer
-runtime) and runs as the `fuzz` suite for 15 seconds; `FUZZ_SECONDS` lengthens
-the run, and CI uses a dedicated ten-minute job.
+The fuzzers are built when the compiler is clang (GCC has no libFuzzer
+runtime): `fuzz_frame` for the fragment parser and `fuzz_rtsp` for the
+RTSP request, URL, SDP, and RTP packetization code. They run as the `fuzz`
+suite for 15 seconds each; `FUZZ_SECONDS` lengthens the run, and CI uses a
+dedicated job that fuzzes each parser for ten minutes.
 
 ```bash
 CC=clang meson setup build-clang

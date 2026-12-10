@@ -1,0 +1,5 @@
+SETUP rtsp://192.0.2.1:8554/cam/front/hd/trackID=0 RTSP/1.0
+CSeq: 3
+Session: 0123456789abcdef;timeout=60
+Transport: RTP/AVP/TCP;unicast;interleaved=0-1
+

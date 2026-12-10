@@ -1,0 +1,4 @@
+SETUP /cam/drive/sd RTSP/1.0
+CSeq: 4
+Transport: RTP/AVP;unicast;client_port=5000-5001;mode=PLAY
+

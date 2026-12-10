@@ -1,0 +1,5 @@
+PLAY rtsp://192.0.2.1:8554/cam/front/sd RTSP/1.0
+CSeq: 6
+Session: 0123456789abcdef
+Range: npt=0.000-
+

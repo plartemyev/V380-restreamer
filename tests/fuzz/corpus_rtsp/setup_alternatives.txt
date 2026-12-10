@@ -1,0 +1,4 @@
+SETUP rtsp://192.0.2.1/cam/a-1_b/sd RTSP/1.0
+CSeq: 5
+Transport: RTP/AVP;multicast, RTP/AVP/TCP;unicast;interleaved=2-3, RTP/AVP;unicast;client_port=6000-6001
+

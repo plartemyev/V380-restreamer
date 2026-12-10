@@ -68,6 +68,20 @@ Every behavioral change needs tests:
   those areas;
 - ASan/UBSan/LSan clean; valgrind clean for normal tests.
 
+Integration tests never bind the default ports: each one writes a
+`[server]` section bound to `127.0.0.1` with
+`rtsp_port = $("$probe" --free-port)` (the `rtsp_probe` binary is the
+third argument of every integration script), so the suites run in
+parallel and pass on machines that already run a restreamer.
+
+Text protocols are also verified with real clients: wherever `ffprobe` is
+installed, `meson test` runs `rtsp-ffprobe` (ffprobe and ffmpeg over both
+transports), and wherever `cvlc` is installed it runs `rtsp-vlc`. Keep
+the VLC test: its client (live555) sends RTCP receiver reports behind its
+requests on the control connection, an interleaving neither the in-tree
+client nor FFmpeg produces, and it is what catches the class of bug
+listed under PLAN.md section 19 (M4).
+
 Real-camera tests are manual and must respect the camera's fragility: no port
 scans, no packet bursts, and short sessions only.
 

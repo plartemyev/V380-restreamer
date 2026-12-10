@@ -1,0 +1,1295 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+
+/* RTSP server unit tests (PLAN.md sections 6.2, 10.4, 11, and 17). The
+ * server runs on a real loop on loopback against one synthetic camera
+ * stream; the test supplies the dispatch the service module performs.
+ * Covered: the request flow and its error answers, TCP interleaved and
+ * UDP transports, keyframe gating, fan-out, backpressure, RTCP, request
+ * framing, and liveness. */
+
+#include "test_util.h"
+#include "v380/camera.h"
+#include "v380/log.h"
+#include "v380/rtsp.h"
+#include "v380/sdp.h"
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+
+#define PUMP_MS 40u
+/* Upper bound for anything that needs the server loop to get work done:
+ * the loop runs in PUMP_MS slices until a condition holds, so a loaded
+ * machine (valgrind, parallel test runs) only slows a test down. */
+#define WAIT_MS 5000u
+#define WAIT_SLICES (WAIT_MS / PUMP_MS)
+/* Blocking reads of UDP datagrams. */
+#define UDP_TIMEOUT_US 5000000u
+#define TEST_CLIENTS 2
+#define RESP_MAX 8192u
+
+static v380_loop *g_loop;
+static v380_rtsp_server *g_rs;
+static v380_rtsp_server g_server;
+static v380_camera_config g_cam_cfg;
+static v380_camera g_cam;
+static uint8_t g_au[256u * 1024u]; /* holds the 200 KB backlog frame */
+static size_t g_au_len;
+
+static const uint8_t sps[] = {0x67, 0x42, 0xc0, 0x0c, 0xa6};
+static const uint8_t pps[] = {0x68, 0xc8, 0x42};
+
+/* The service module is not linked here: route the RTSP events as its
+ * dispatch does, and let a V380_LK_TIMER timer end a bounded run. */
+void v380_service_dispatch(v380_loop_kind kind, uint32_t id, uint32_t events)
+{
+    switch (kind) {
+    case V380_LK_RTSP_LISTENER:
+        v380_rtsp_accept(g_rs, g_loop);
+        break;
+    case V380_LK_RTSP_CLIENT:
+        v380_rtsp_on_event(g_rs, id, g_loop, events);
+        break;
+    case V380_LK_RTSP_RTCP:
+        v380_rtsp_on_rtcp(g_rs, id);
+        break;
+    case V380_LK_RTSP_TIMER:
+        v380_rtsp_on_timer(g_rs, id, g_loop);
+        break;
+    case V380_LK_TIMER:
+        v380_loop_stop(g_loop);
+        break;
+    default:
+        break;
+    }
+}
+
+/* --- server and stream fixture -------------------------------------------- */
+
+/* Runs the loop for about ms: pending events are served at once, the
+ * timer only ends the run. */
+static void pump(uint32_t ms)
+{
+    CHECKV(v380_loop_timer(g_loop, ms, V380_LK_TIMER, 0u, 0u) >= 0);
+    CHECKV(v380_loop_run(g_loop) == 0);
+}
+
+/* One camera whose SD stream is live; with_params decides whether its
+ * SPS/PPS cache is already valid. */
+static void server_start(bool with_params)
+{
+    v380_server_config srv;
+    v380_camera_stream *st = NULL;
+    g_loop = v380_loop_new();
+    CHECKV(g_loop != NULL);
+    g_rs = &g_server;
+    (void)memset(&srv, 0, sizeof(srv));
+    srv.bind_net = htonl(INADDR_LOOPBACK);
+    srv.rtsp_port = 0u; /* ephemeral listener port */
+    (void)memset(&g_cam_cfg, 0, sizeof(g_cam_cfg));
+    (void)memcpy(g_cam_cfg.name, "front", sizeof("front"));
+    (void)memset(&g_cam, 0, sizeof(g_cam));
+    g_cam.cfg = &g_cam_cfg;
+    st = &g_cam.streams[V380_STREAM_SD];
+    st->configured = true;
+    st->state = V380_CAM_STREAMING;
+    st->h264.valid = with_params;
+    (void)memcpy(st->h264.sps, sps, sizeof(sps));
+    st->h264.sps_len = sizeof(sps);
+    (void)memcpy(st->h264.pps, pps, sizeof(pps));
+    st->h264.pps_len = sizeof(pps);
+    st->h264.profile_level_id = 0x42c00cu;
+    CHECKV(v380_rtsp_init(g_rs, g_loop, &srv, &g_cam, 1u) == 0);
+    CHECKV(g_rs->port != 0u);
+}
+
+static void server_stop(void)
+{
+    v380_rtsp_shutdown(g_rs, g_loop);
+    v380_loop_free(g_loop);
+    g_rs = NULL;
+    g_loop = NULL;
+}
+
+/* Number of client slots in use. */
+static unsigned active_slots(void)
+{
+    unsigned n = 0;
+    for (uint32_t i = 0; i < V380_RTSP_MAX_CLIENTS; i++) {
+        n += g_rs->clients[i].active ? 1u : 0u;
+    }
+    return n;
+}
+
+/* The one active client slot. */
+static uint32_t active_slot(void)
+{
+    uint32_t found = V380_RTSP_MAX_CLIENTS;
+    for (uint32_t i = 0; i < V380_RTSP_MAX_CLIENTS; i++) {
+        if (g_rs->clients[i].active) {
+            CHECK(found == V380_RTSP_MAX_CLIENTS);
+            found = i;
+        }
+    }
+    CHECK(found < V380_RTSP_MAX_CLIENTS);
+    return found;
+}
+
+/* Fires the timer of a client slot by hand, as the loop would. */
+static void fire_timer(uint32_t slot)
+{
+    v380_rtsp_client *c = &g_rs->clients[slot];
+    if (c->timer >= 0) {
+        v380_loop_timer_cancel(g_loop, c->timer);
+        c->timer = -1;
+    }
+    v380_rtsp_on_timer(g_rs, slot, g_loop);
+}
+
+/* Runs the loop until the server holds exactly count clients. */
+static void wait_active_count(unsigned count)
+{
+    for (uint32_t i = 0; (i < WAIT_SLICES) && (active_slots() != count); i++) {
+        pump(PUMP_MS);
+    }
+    CHECKV(active_slots() == count);
+}
+
+/* Waits until the server has at least one client, and returns its slot. */
+static uint32_t wait_active_slot(void)
+{
+    wait_active_count(1u);
+    return active_slot();
+}
+
+/* Runs the loop until the client's DESCRIBE is waiting for SPS/PPS. */
+static void wait_sdp_flag(uint32_t slot)
+{
+    for (uint32_t i = 0; (i < WAIT_SLICES) && !g_rs->clients[slot].wait_sdp;
+         i++) {
+        pump(PUMP_MS);
+    }
+}
+
+/* Runs the loop until an interleaved frame from the client arrived. */
+static void wait_interleaved(uint32_t slot)
+{
+    for (uint32_t i = 0;
+         (i < WAIT_SLICES) && (g_rs->clients[slot].rtcp_rx == 0u); i++) {
+        pump(PUMP_MS);
+    }
+}
+
+/* Every chunk is back in the pool and no session is left once the server
+ * has seen the connection ends. */
+static void table_is_idle(void)
+{
+    wait_active_count(0u);
+    CHECKV(g_rs->free_count == V380_RTSP_POOL_CHUNKS);
+}
+
+static size_t put_nal(uint8_t *out, const uint8_t *nal, size_t n)
+{
+    out[0] = 0;
+    out[1] = 0;
+    out[2] = 1;
+    (void)memcpy(out + 3, nal, n);
+    return 3 + n;
+}
+
+/* Builds an access unit: SPS and PPS when params is set, then an IDR or a
+ * non-IDR slice of payload_len filler bytes. */
+static void build_au(bool params, bool idr, size_t payload_len)
+{
+    size_t n = 0;
+    if (params) {
+        n += put_nal(g_au + n, sps, sizeof(sps));
+        n += put_nal(g_au + n, pps, sizeof(pps));
+    }
+    g_au[n++] = 0;
+    g_au[n++] = 0;
+    g_au[n++] = 1;
+    g_au[n++] = idr ? 0x65u : 0x41u;
+    (void)memset(g_au + n, 0x55, payload_len);
+    g_au_len = n + payload_len;
+}
+
+/* Publishes g_au as the camera layer does: parsed, cached, then fanned
+ * out to the subscribers. */
+static void publish(void)
+{
+    v380_h264_info info;
+    CHECKV(v380_frame_h264_parse(g_au, g_au_len, &info) == V380_FRAME_OK);
+    v380_h264_cache_update(&g_cam.streams[V380_STREAM_SD].h264, &info, g_au_len,
+                           1u);
+    v380_rtsp_publish(g_rs, g_loop, 0u, V380_STREAM_SD, g_au, g_au_len, &info,
+                      false);
+}
+
+/* --- test client -----------------------------------------------------------
+ */
+
+typedef struct {
+    int fd;
+    int rtp;  /* client RTP socket of the UDP transport, or -1 */
+    int rtcp; /* client RTCP socket of the UDP transport, or -1 */
+    char session[V380_RTSP_SESSION_ID_LEN + 1];
+    unsigned ssrc;
+    uint8_t buf[262144];
+    size_t len;
+    char resp[RESP_MAX];
+} tclient;
+
+static tclient g_tc[TEST_CLIENTS];
+
+/* One parsed interleaved RTP frame. */
+typedef struct {
+    uint8_t channel;
+    bool marker;
+    uint16_t seq;
+    uint32_t ts;
+    uint32_t ssrc;
+    const uint8_t *payload; /* RTP payload, after the 12-byte header */
+    size_t len;
+} rtp_pkt;
+
+static uint32_t be32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24u) | ((uint32_t)p[1] << 16u) |
+           ((uint32_t)p[2] << 8u) | (uint32_t)p[3];
+}
+
+static uint16_t be16(const uint8_t *p)
+{
+    return (uint16_t)(((uint32_t)p[0] << 8u) | (uint32_t)p[1]);
+}
+
+static uint64_t now_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0u;
+    }
+    return ((uint64_t)ts.tv_sec * 1000u) + ((uint64_t)ts.tv_nsec / 1000000u);
+}
+
+static void set_timeout(int fd)
+{
+    struct timeval tv = {.tv_sec = UDP_TIMEOUT_US / 1000000u, .tv_usec = 0};
+    CHECKV(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0);
+}
+
+/* Opens a control connection; rcvbuf > 0 shrinks the receive buffer
+ * beforehand (the smallest value Linux allows), for clients that must not
+ * be able to read everything the server sends. */
+static void tc_open_with_rcvbuf(tclient *tc, int rcvbuf)
+{
+    struct sockaddr_in sa;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    CHECKV(fd >= 0);
+    if (rcvbuf > 0) {
+        CHECKV(setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf)) ==
+               0);
+    }
+    (void)memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(g_rs->port);
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECKV(connect(fd, (const struct sockaddr *)&sa, sizeof(sa)) == 0);
+    set_timeout(fd);
+    tc->fd = fd;
+    tc->rtp = -1;
+    tc->rtcp = -1;
+    tc->len = 0;
+    tc->session[0] = '\0';
+    tc->ssrc = 0u;
+}
+
+static void tc_open(tclient *tc)
+{
+    tc_open_with_rcvbuf(tc, 0);
+}
+
+static void tc_close(tclient *tc)
+{
+    CHECKV(close(tc->fd) == 0);
+    tc->fd = -1;
+    if (tc->rtp >= 0) {
+        CHECKV(close(tc->rtp) == 0);
+        CHECKV(close(tc->rtcp) == 0);
+        tc->rtp = -1;
+        tc->rtcp = -1;
+    }
+    pump(PUMP_MS); /* the server observes the EOF */
+}
+
+/* True once the server closed the connection and nothing is pending. */
+static bool tc_at_eof(tclient *tc)
+{
+    char byte;
+    for (uint32_t i = 0; i < WAIT_SLICES; i++) {
+        ssize_t n = recv(tc->fd, &byte, 1u, MSG_DONTWAIT);
+        if (n > 0) {
+            return false; /* data is still pending */
+        }
+        if (n == 0) {
+            return true;
+        }
+        pump(PUMP_MS);
+    }
+    return false;
+}
+
+/* True when no response bytes arrived. */
+static bool tc_nothing_pending(tclient *tc)
+{
+    char byte;
+    errno = 0;
+    return (recv(tc->fd, &byte, 1u, MSG_DONTWAIT) < 0) && (errno == EAGAIN);
+}
+
+/* Collects what the server sent on the control connection. */
+static void tc_collect(tclient *tc)
+{
+    for (;;) {
+        ssize_t n;
+        if (tc->len == sizeof(tc->buf)) {
+            return;
+        }
+        n = recv(tc->fd, tc->buf + tc->len, sizeof(tc->buf) - tc->len,
+                 MSG_DONTWAIT);
+        if (n <= 0) {
+            return;
+        }
+        tc->len += (size_t)n;
+    }
+}
+
+/* Drops every complete interleaved frame from the client buffer. */
+static void tc_drop_frames(tclient *tc)
+{
+    size_t off = 0;
+    tc_collect(tc);
+    while ((tc->len - off) >= V380_RTP_INTERLEAVED_HEADER) {
+        size_t total = V380_RTP_INTERLEAVED_HEADER +
+                       (size_t)v380_rtp_frame_len(tc->buf + off);
+        if (total > (tc->len - off)) {
+            break;
+        }
+        off += total;
+    }
+    (void)memmove(tc->buf, tc->buf + off, tc->len - off);
+    tc->len -= off;
+}
+
+/* Reads one response into tc->resp; returns the status code or -1 when
+ * none arrives. Bytes that follow the response stay in tc->buf. */
+/* Reads one response into tc->resp, running the server in slices while
+ * nothing arrives; returns the status code, or -1 when nothing complete
+ * came within timeout_ms. Bytes that follow the response stay in
+ * tc->buf. */
+static int read_response(tclient *tc, uint32_t timeout_ms)
+{
+    char *out = tc->resp;
+    size_t have = 0;
+    size_t head_len = 0;
+    unsigned long body_len = 0;
+    uint64_t deadline = now_ms() + timeout_ms;
+    for (;;) {
+        while ((tc->len > 0u) && (have < sizeof(tc->resp) - 1u)) {
+            size_t take = sizeof(tc->resp) - 1u - have;
+            if (take > tc->len) {
+                take = tc->len;
+            }
+            (void)memcpy(out + have, tc->buf, take);
+            have += take;
+            (void)memmove(tc->buf, tc->buf + take, tc->len - take);
+            tc->len -= take;
+        }
+        out[have] = '\0';
+        if (head_len == 0u) {
+            const char *end = strstr(out, "\r\n\r\n");
+            const char *cl = strstr(out, "\r\nContent-Length: ");
+            if (end != NULL) {
+                head_len = (size_t)(end - out) + 4u;
+                if (cl != NULL) {
+                    body_len = strtoul(cl + 18, NULL, 10);
+                }
+            }
+        }
+        if ((head_len > 0u) && (have >= head_len + body_len)) {
+            size_t extra = have - head_len - body_len;
+            (void)memmove(tc->buf, out + head_len + body_len, extra);
+            tc->len = extra;
+            out[head_len + body_len] = '\0';
+            return atoi(out + 9);
+        }
+        if (have == sizeof(tc->resp) - 1u) {
+            return -1;
+        }
+        {
+            ssize_t n = recv(tc->fd, out + have, sizeof(tc->resp) - 1u - have,
+                             MSG_DONTWAIT);
+            if (n > 0) {
+                have += (size_t)n;
+                continue;
+            }
+            if (n == 0) {
+                return -1; /* the server closed the connection */
+            }
+        }
+        if (now_ms() >= deadline) {
+            return -1;
+        }
+        pump(PUMP_MS);
+    }
+}
+
+/* Sends raw bytes without waiting for anything. */
+static void tc_send(tclient *tc, const void *data, size_t len)
+{
+    const uint8_t *bytes = data;
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(tc->fd, bytes + sent, len - sent, 0);
+        CHECKV(n > 0);
+        sent += (size_t)n;
+    }
+}
+
+/* Sends raw bytes and waits for one response (its status code). */
+static int tc_exchange(tclient *tc, const void *data, size_t len)
+{
+    tc_send(tc, data, len);
+    return read_response(tc, WAIT_MS);
+}
+
+static int tc_request(tclient *tc, const char *req)
+{
+    return tc_exchange(tc, req, strlen(req));
+}
+
+/* Value of a response header line into out, or NULL when absent. */
+static const char *header_value(const tclient *tc, const char *name, char *out,
+                                size_t cap)
+{
+    const char *p = strstr(tc->resp, name);
+    size_t n;
+    if (p == NULL) {
+        return NULL;
+    }
+    p += strlen(name);
+    n = strcspn(p, "\r\n");
+    if (n >= cap) {
+        return NULL;
+    }
+    (void)memcpy(out, p, n);
+    out[n] = '\0';
+    return out;
+}
+
+/* Saves the session id of the response's Session header ("<id>;timeout="). */
+static void remember_session(tclient *tc)
+{
+    char line[64];
+    const char *value = header_value(tc, "Session: ", line, sizeof(line));
+    size_t n;
+    CHECKV(value != NULL);
+    n = strcspn(value, ";");
+    CHECKV(n == V380_RTSP_SESSION_ID_LEN);
+    (void)memcpy(tc->session, value, n);
+    tc->session[n] = '\0';
+    CHECKV(strstr(value, ";timeout=60") == value + n);
+}
+
+/* Parses the interleaved RTP frame at *off and advances past it. */
+static void get_frame(const tclient *tc, size_t *off, rtp_pkt *p)
+{
+    const uint8_t *f = tc->buf + *off;
+    size_t len = (size_t)v380_rtp_frame_len(f);
+    CHECKV(tc->len - *off >= V380_RTP_INTERLEAVED_HEADER + len);
+    CHECKV((f[0] == V380_RTP_MAGIC) && (len >= V380_RTP_HEADER_LEN));
+    CHECKV((f[4] == 0x80u) && ((f[5] & 0x7fu) == V380_RTP_PT_H264));
+    p->channel = v380_rtp_frame_channel(f);
+    p->marker = (f[5] & 0x80u) != 0u;
+    p->seq = be16(f + 6);
+    p->ts = be32(f + 8);
+    p->ssrc = be32(f + 12);
+    p->payload = f + V380_RTP_INTERLEAVED_HEADER + V380_RTP_HEADER_LEN;
+    p->len = len - V380_RTP_HEADER_LEN;
+    *off += V380_RTP_INTERLEAVED_HEADER + len;
+}
+
+/* DESCRIBE, SETUP over TCP on channels a-b, and PLAY. Returns the
+ * sequence number that RTP-Info announces for the first packet. */
+static unsigned play_tcp(tclient *tc, unsigned a, unsigned b)
+{
+    char req[512];
+    char transport[96];
+    const char *ri;
+    snprintf(
+        req, sizeof(req),
+        "DESCRIBE rtsp://127.0.0.1:%u/cam/front/sd RTSP/1.0\r\nCSeq: 1\r\n\r\n",
+        (unsigned)g_rs->port);
+    CHECK(tc_request(tc, req) == 200);
+    snprintf(
+        req, sizeof(req),
+        "SETUP rtsp://127.0.0.1:%u/cam/front/sd/trackID=0 RTSP/1.0\r\n"
+        "CSeq: 2\r\nTransport: RTP/AVP/TCP;unicast;interleaved=%u-%u\r\n\r\n",
+        (unsigned)g_rs->port, a, b);
+    CHECK(tc_request(tc, req) == 200);
+    remember_session(tc);
+    CHECK(header_value(tc, "Transport: ", transport, sizeof(transport)) !=
+          NULL);
+    snprintf(req, sizeof(req), "RTP/AVP/TCP;unicast;interleaved=%u-%u;", a, b);
+    CHECK(strstr(transport, req) == transport);
+    CHECK(sscanf(transport + strlen(req), "ssrc=%x", &tc->ssrc) == 1);
+    snprintf(req, sizeof(req),
+             "PLAY rtsp://127.0.0.1:%u/cam/front/sd RTSP/1.0\r\nCSeq: 3\r\n"
+             "Session: %s\r\n\r\n",
+             (unsigned)g_rs->port, tc->session);
+    CHECK(tc_request(tc, req) == 200);
+    snprintf(req, sizeof(req),
+             "RTP-Info: url=rtsp://127.0.0.1:%u/cam/front/"
+             "sd/trackID=0;seq=",
+             (unsigned)g_rs->port);
+    CHECK(strstr(tc->resp, req) != NULL);
+    CHECK(strstr(tc->resp, "\r\nRange: npt=now-\r\n") != NULL);
+    ri = strstr(tc->resp, ";seq=");
+    return (unsigned)strtoul(ri + 5, NULL, 10);
+}
+
+/* Drops any interleaved frames still buffered, then TEARDOWN. */
+static void teardown(tclient *tc, unsigned cseq)
+{
+    char req[512];
+    tc_drop_frames(tc);
+    snprintf(
+        req, sizeof(req),
+        "TEARDOWN rtsp://127.0.0.1:%u/cam/front/sd RTSP/1.0\r\nCSeq: %u\r\n"
+        "Session: %s\r\n\r\n",
+        (unsigned)g_rs->port, cseq, tc->session);
+    CHECKV(tc_request(tc, req) == 200);
+}
+
+/* Binds the client's UDP port pair on loopback: even RTP, odd RTCP. */
+static void tc_open_udp(tclient *tc, uint16_t *port)
+{
+    struct sockaddr_in sa;
+    struct sockaddr_in actual;
+    socklen_t alen;
+    for (int attempt = 0; attempt < 64; attempt++) {
+        int a = socket(AF_INET, SOCK_DGRAM, 0);
+        int b = -1;
+        CHECKV(a >= 0);
+        (void)memset(&sa, 0, sizeof(sa));
+        sa.sin_family = AF_INET;
+        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        CHECKV(bind(a, (const struct sockaddr *)&sa, sizeof(sa)) == 0);
+        alen = sizeof(actual);
+        CHECKV(getsockname(a, (struct sockaddr *)&actual, &alen) == 0);
+        *port = ntohs(actual.sin_port);
+        if ((*port & 1u) != 0u) {
+            CHECKV(close(a) == 0);
+            continue;
+        }
+        sa.sin_port = htons((uint16_t)(*port + 1u));
+        b = socket(AF_INET, SOCK_DGRAM, 0);
+        CHECKV(b >= 0);
+        if (bind(b, (const struct sockaddr *)&sa, sizeof(sa)) != 0) {
+            CHECKV(close(a) == 0);
+            CHECKV(close(b) == 0);
+            continue;
+        }
+        set_timeout(a);
+        set_timeout(b);
+        tc->rtp = a;
+        tc->rtcp = b;
+        return;
+    }
+    CHECKV(0 && "no even UDP port pair");
+}
+
+/* SETUP over UDP and PLAY. Returns the RTP-Info sequence; *server_port
+ * receives the server's RTP port. */
+static unsigned play_udp(tclient *tc, unsigned *server_port)
+{
+    char req[512];
+    char transport[160];
+    unsigned lo = 0;
+    unsigned hi = 0;
+    unsigned slo = 0;
+    unsigned shi = 0;
+    uint16_t port = 0;
+    const char *ri;
+    tc_open_udp(tc, &port);
+    snprintf(req, sizeof(req),
+             "SETUP rtsp://127.0.0.1:%u/cam/front/sd RTSP/1.0\r\nCSeq: 2\r\n"
+             "Transport: RTP/AVP;unicast;client_port=%u-%u\r\n\r\n",
+             (unsigned)g_rs->port, (unsigned)port, (unsigned)port + 1u);
+    CHECK(tc_request(tc, req) == 200);
+    remember_session(tc);
+    CHECK(header_value(tc, "Transport: ", transport, sizeof(transport)) !=
+          NULL);
+    CHECK(sscanf(transport,
+                 "RTP/AVP;unicast;client_port=%u-%u;server_port=%u-%u;ssrc=%x",
+                 &lo, &hi, &slo, &shi, &tc->ssrc) == 5);
+    CHECK((lo == (unsigned)port) && (hi == (unsigned)port + 1u));
+    CHECK((shi == slo + 1u) && (slo != 0u) && ((slo & 1u) == 0u));
+    *server_port = slo;
+    snprintf(req, sizeof(req),
+             "PLAY rtsp://127.0.0.1:%u/cam/front/sd RTSP/1.0\r\nCSeq: 3\r\n"
+             "Session: %s\r\n\r\n",
+             (unsigned)g_rs->port, tc->session);
+    CHECK(tc_request(tc, req) == 200);
+    ri = strstr(tc->resp, ";seq=");
+    return (unsigned)strtoul(ri + 5, NULL, 10);
+}
+
+/* Reads one UDP datagram into buf; false on timeout. */
+static bool udp_read(int fd, uint8_t *buf, size_t cap, size_t *len)
+{
+    ssize_t n = recv(fd, buf, cap, 0);
+    if (n <= 0) {
+        return false;
+    }
+    *len = (size_t)n;
+    return true;
+}
+
+/* --- tests ------------------------------------------------------------------
+ */
+
+static int request_flow(void)
+{
+    tclient *tc = &g_tc[0];
+    char req[512];
+    server_start(true);
+    tc_open(tc);
+    CHECK(tc_request(tc, "OPTIONS * RTSP/1.0\r\nCSeq: 7\r\n\r\n") == 200);
+    CHECK(strstr(tc->resp, "CSeq: 7\r\n") != NULL);
+    CHECK(strstr(tc->resp, "Public: OPTIONS, DESCRIBE, SETUP, PLAY") != NULL);
+    snprintf(
+        req, sizeof(req),
+        "DESCRIBE rtsp://127.0.0.1:%u/cam/front/sd RTSP/1.0\r\nCSeq: 8\r\n\r\n",
+        (unsigned)g_rs->port);
+    CHECK(tc_request(tc, req) == 200);
+    CHECK(strstr(tc->resp, "Content-Type: application/sdp\r\n") != NULL);
+    snprintf(req, sizeof(req),
+             "Content-Base: rtsp://127.0.0.1:%u/cam/front/sd/\r\n",
+             (unsigned)g_rs->port);
+    CHECK(strstr(tc->resp, req) != NULL);
+    CHECK(strstr(tc->resp, "sprop-parameter-sets=Z0LADKY=,aMhC") != NULL);
+    CHECK(strstr(tc->resp, "profile-level-id=42c00c") != NULL);
+    CHECK(strstr(tc->resp, "a=control:trackID=0\r\n") != NULL);
+    /* A path-only target gets the server side of the connection. */
+    CHECK(tc_request(
+              tc, "DESCRIBE /cam/front/sd RTSP/1.0\r\nCSeq: 9\r\n\r\n") == 200);
+    snprintf(req, sizeof(req),
+             "Content-Base: rtsp://127.0.0.1:%u/cam/front/sd/",
+             (unsigned)g_rs->port);
+    CHECK(strstr(tc->resp, req) != NULL);
+    /* Streams this server does not have. */
+    CHECK(
+        tc_request(tc, "DESCRIBE /cam/front/hd RTSP/1.0\r\nCSeq: 10\r\n\r\n") ==
+        404);
+    CHECK(tc_request(
+              tc, "DESCRIBE /cam/nope/sd RTSP/1.0\r\nCSeq: 11\r\n\r\n") == 404);
+    /* Keepalives need no session of their own. */
+    CHECK(tc_request(tc, "GET_PARAMETER * RTSP/1.0\r\nCSeq: 12\r\n\r\n") ==
+          200);
+    CHECK(tc_request(tc, "SET_PARAMETER * RTSP/1.0\r\nCSeq: 13\r\n\r\n") ==
+          200);
+    /* TEARDOWN without a session still ends the connection. */
+    CHECK(tc_request(tc, "TEARDOWN * RTSP/1.0\r\nCSeq: 14\r\n\r\n") == 200);
+    CHECK(tc_at_eof(tc));
+    tc_close(tc);
+    table_is_idle();
+    server_stop();
+    return 0;
+}
+
+static int error_answers(void)
+{
+    tclient *tc = &g_tc[0];
+    server_start(true);
+    tc_open(tc);
+    CHECK(tc_request(tc, "FOO * RTSP/1.0\r\nCSeq: 1\r\n\r\n") == 405);
+    CHECK(strstr(tc->resp, "Allow: OPTIONS, DESCRIBE, SETUP, PLAY") != NULL);
+    CHECK(tc_request(tc, "PAUSE * RTSP/1.0\r\nCSeq: 2\r\n\r\n") == 405);
+    CHECK(tc_request(tc, "PLAY * RTSP/1.0\r\nCSeq: 3\r\n\r\n") == 455);
+    /* The audio track (M5) is not offered yet. */
+    CHECK(tc_request(
+              tc,
+              "SETUP /cam/front/sd/trackID=1 RTSP/1.0\r\nCSeq: 4\r\n"
+              "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n") == 404);
+    /* A session id that is not this connection's. */
+    CHECK(tc_request(
+              tc,
+              "SETUP /cam/front/sd RTSP/1.0\r\nCSeq: 5\r\n"
+              "Session: nope\r\n"
+              "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n") == 454);
+    /* Multicast is not served, and the connection survives the answer. */
+    CHECK(tc_request(tc, "SETUP /cam/front/sd RTSP/1.0\r\nCSeq: 6\r\n"
+                         "Transport: RTP/AVP;multicast\r\n\r\n") == 461);
+    CHECK(tc_request(
+              tc,
+              "SETUP /cam/front/sd RTSP/1.0\r\nCSeq: 7\r\n"
+              "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n") == 200);
+    remember_session(tc);
+    CHECK(
+        tc_request(tc, "PLAY * RTSP/1.0\r\nCSeq: 8\r\nSession: nope\r\n\r\n") ==
+        454);
+    teardown(tc, 9u);
+    CHECK(tc_at_eof(tc));
+    tc_close(tc);
+    /* Malformed input gets a 400 and the connection is dropped. */
+    tc_open(tc);
+    CHECK(tc_request(tc, "OPTIONS * RTSP/1.0\r\n\r\n") == 400); /* no CSeq */
+    CHECK(tc_at_eof(tc));
+    tc_close(tc);
+    tc_open(tc);
+    CHECK(tc_request(tc, "garbage\r\n\r\n") == 400);
+    CHECK(tc_at_eof(tc));
+    tc_close(tc);
+    table_is_idle();
+    server_stop();
+    return 0;
+}
+
+static int tcp_play_and_rtcp(void)
+{
+    tclient *tc = &g_tc[0];
+    unsigned first = 0;
+    rtp_pkt p;
+    size_t off = 0;
+    uint32_t slot;
+    size_t octets;
+    server_start(true);
+    tc_open(tc);
+    first = play_tcp(tc, 2u, 3u); /* not the default channels */
+    slot = active_slot();
+    CHECK(g_rs->clients[slot].state == V380_RTSP_CS_PLAYING);
+    /* Keyframe gating: nothing is sent before a keyframe. */
+    build_au(false, false, 40u);
+    publish();
+    tc_collect(tc);
+    CHECK(tc->len == 0u);
+    CHECK(g_rs->clients[slot].dropped == 0u); /* waiting is not a drop */
+    /* A keyframe with its own parameter sets: three packets on the RTP
+     * channel sharing one timestamp, the marker on the last of them. */
+    build_au(true, true, 140u);
+    octets = g_au_len;
+    publish();
+    tc_collect(tc);
+    get_frame(tc, &off, &p);
+    CHECK((p.channel == 2u) && (p.seq == (uint16_t)first) &&
+          (p.ssrc == tc->ssrc) && (p.ts != 0u) && !p.marker);
+    CHECK((p.len == sizeof(sps)) && (memcmp(p.payload, sps, sizeof(sps)) == 0));
+    get_frame(tc, &off, &p);
+    CHECK((p.len == sizeof(pps)) && (p.seq == (uint16_t)(first + 1u)) &&
+          (memcmp(p.payload, pps, sizeof(pps)) == 0) && !p.marker);
+    get_frame(tc, &off, &p);
+    CHECK((p.len == 141u) && (p.seq == (uint16_t)(first + 2u)) && p.marker &&
+          (p.payload[0] == 0x65u));
+    CHECK(off == tc->len);
+    tc_drop_frames(tc);
+    /* A non-keyframe continues the sequence. */
+    build_au(false, false, 80u);
+    octets += g_au_len;
+    publish();
+    tc_collect(tc);
+    off = 0;
+    get_frame(tc, &off, &p);
+    CHECK((p.channel == 2u) && (p.seq == (uint16_t)(first + 3u)) &&
+          (p.len == 81u) && p.marker && (off == tc->len));
+    tc_drop_frames(tc);
+    /* The sender report is due five seconds after PLAY: RTCP on channel 3
+     * with the session's SSRC and the queue counters. */
+    g_rs->clients[slot].last_sr_ms -= V380_RTSP_SR_INTERVAL_MS;
+    fire_timer(slot);
+    tc_collect(tc);
+    off = 0;
+    CHECK(tc->len == V380_RTP_INTERLEAVED_HEADER + V380_RTCP_SR_BYTES);
+    CHECK((tc->buf[0] == V380_RTP_MAGIC) &&
+          (v380_rtp_frame_channel(tc->buf) == 3u));
+    CHECK((tc->buf[4] == 0x80u) && (tc->buf[5] == V380_RTCP_PT_SR) &&
+          (be16(tc->buf + 6) == V380_RTCP_SR_WORDS));
+    CHECK(be32(tc->buf + 8) == tc->ssrc);
+    CHECK(be32(tc->buf + 24) == 4u); /* four RTP packets were queued */
+    CHECK(be32(tc->buf + 28) == octets);
+    teardown(tc, 40u);
+    /* A playing client gets its RTCP BYE, then the end of the connection. */
+    tc_collect(tc);
+    CHECK(tc->len == V380_RTP_INTERLEAVED_HEADER + V380_RTCP_BYE_BYTES);
+    CHECK((tc->buf[0] == V380_RTP_MAGIC) &&
+          (v380_rtp_frame_channel(tc->buf) == 3u) &&
+          (tc->buf[5] == V380_RTCP_PT_BYE) && (be32(tc->buf + 8) == tc->ssrc));
+    tc->len = 0u;
+    CHECK(tc_at_eof(tc));
+    tc_close(tc);
+    table_is_idle();
+    server_stop();
+    return 0;
+}
+
+/* A keyframe without parameter sets of its own is preceded by the cached
+ * SPS and PPS. */
+static int keyframe_gets_cached_params(void)
+{
+    tclient *tc = &g_tc[0];
+    unsigned first = 0;
+    rtp_pkt p;
+    size_t off = 0;
+    server_start(true);
+    tc_open(tc);
+    first = play_tcp(tc, 0u, 1u);
+    build_au(false, true, 10u); /* an IDR only */
+    publish();
+    tc_collect(tc);
+    CHECK(tc->len > 0u);
+    get_frame(tc, &off, &p);
+    CHECK((p.seq == (uint16_t)first) && (p.channel == 0u) &&
+          (p.len == sizeof(sps)) && (p.payload[0] == 0x67u));
+    get_frame(tc, &off, &p);
+    CHECK((p.len == sizeof(pps)) && (p.payload[0] == 0x68u));
+    get_frame(tc, &off, &p);
+    CHECK((p.payload[0] == 0x65u) && p.marker);
+    CHECK(off == tc->len);
+    teardown(tc, 20u);
+    tc_close(tc);
+    table_is_idle();
+    server_stop();
+    return 0;
+}
+
+/* Two clients receive the same access unit with sequence numbers and
+ * SSRCs of their own, and one leaving does not disturb the other. */
+static int two_clients(void)
+{
+    tclient *a = &g_tc[0];
+    tclient *b = &g_tc[1];
+    unsigned seq_a = 0;
+    unsigned seq_b = 0;
+    size_t fa = 0;
+    size_t fb = 0;
+    unsigned packets = 0;
+    server_start(true);
+    tc_open(a);
+    tc_open(b);
+    seq_a = play_tcp(a, 0u, 1u);
+    seq_b = play_tcp(b, 0u, 1u);
+    CHECK(a->ssrc != b->ssrc);
+    build_au(true, true, 3000u); /* the IDR needs three FU-A fragments */
+    publish();
+    tc_collect(a);
+    tc_collect(b);
+    CHECK((a->len > 0u) && (a->len == b->len));
+    while ((fa < a->len) && (fb < b->len)) {
+        rtp_pkt pa;
+        rtp_pkt pb;
+        get_frame(a, &fa, &pa);
+        get_frame(b, &fb, &pb);
+        CHECK((pa.seq == (uint16_t)(seq_a + packets)) &&
+              (pb.seq == (uint16_t)(seq_b + packets)));
+        CHECK((pa.ssrc == a->ssrc) && (pb.ssrc == b->ssrc));
+        CHECK((pa.ts == pb.ts) && (pa.channel == pb.channel) &&
+              (pa.marker == pb.marker) && (pa.len == pb.len) &&
+              (memcmp(pa.payload, pb.payload, pa.len) == 0));
+        packets++;
+    }
+    CHECK((packets == 5u) && (fa == a->len) && (fb == b->len));
+    CHECK(g_rs->free_count == V380_RTSP_POOL_CHUNKS);
+    teardown(a, 30u);
+    CHECK(tc_at_eof(a));
+    tc_close(a);
+    build_au(false, false, 30u);
+    publish();
+    tc_collect(b);
+    CHECK(b->len > 0u);
+    teardown(b, 31u);
+    tc_close(b);
+    table_is_idle();
+    server_stop();
+    return 0;
+}
+
+static int udp_transport(void)
+{
+    tclient *tc = &g_tc[0];
+    unsigned first = 0;
+    unsigned server_port = 0;
+    uint32_t slot;
+    static uint8_t datagram[2048];
+    size_t len = 0;
+    struct sockaddr_in sa;
+    static const uint8_t rr[8] = {0x80, 201, 0, 1, 0, 0, 0, 0};
+    server_start(true);
+    tc_open(tc);
+    first = play_udp(tc, &server_port);
+    slot = active_slot();
+    CHECK(g_rs->clients[slot].transport == V380_RTSP_TR_UDP);
+    build_au(true, true, 120u);
+    publish();
+    CHECK(udp_read(tc->rtp, datagram, sizeof(datagram), &len));
+    CHECK((datagram[0] == 0x80u) && (datagram[1] == V380_RTP_PT_H264));
+    CHECK(be16(datagram + 2) == (uint16_t)first);
+    CHECK(be32(datagram + 8) == tc->ssrc);
+    CHECK((len == V380_RTP_HEADER_LEN + sizeof(sps)) &&
+          (memcmp(datagram + V380_RTP_HEADER_LEN, sps, sizeof(sps)) == 0));
+    tc_collect(tc);
+    CHECK(tc->len == 0u); /* media does not use the control connection */
+    /* A receiver report reaches the server's RTCP socket and is counted. */
+    (void)memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((uint16_t)(server_port + 1u));
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(sendto(tc->rtcp, rr, sizeof(rr), 0, (const struct sockaddr *)&sa,
+                 sizeof(sa)) == (ssize_t)sizeof(rr));
+    wait_interleaved(slot);
+    CHECK(g_rs->clients[slot].rtcp_rx == 1u);
+    /* The sender report travels over the client's RTCP socket. */
+    g_rs->clients[slot].last_sr_ms -= V380_RTSP_SR_INTERVAL_MS;
+    fire_timer(slot);
+    CHECK(udp_read(tc->rtcp, datagram, sizeof(datagram), &len));
+    CHECK((len == V380_RTCP_SR_BYTES) && (datagram[1] == V380_RTCP_PT_SR) &&
+          (be32(datagram + 4) == tc->ssrc));
+    teardown(tc, 50u);
+    CHECK(tc_at_eof(tc));
+    tc_close(tc);
+    table_is_idle();
+    server_stop();
+    return 0;
+}
+
+/* PLAN.md section 11.3: a DESCRIBE waits for SPS/PPS, is answered as soon
+ * as they arrive, and goes without sprop when the wait runs out. */
+static int describe_waits_for_params(void)
+{
+    tclient *tc = &g_tc[0];
+    uint32_t slot;
+    static const char describe5[] =
+        "DESCRIBE /cam/front/sd RTSP/1.0\r\nCSeq: 5\r\n\r\n";
+    static const char describe8[] =
+        "DESCRIBE /cam/front/sd RTSP/1.0\r\nCSeq: 8\r\n\r\n";
+    server_start(false); /* the stream has not delivered SPS/PPS yet */
+    tc_open(tc);
+    tc_send(tc, describe5, strlen(describe5));
+    slot = wait_active_slot();
+    wait_sdp_flag(slot);
+    CHECK(tc_nothing_pending(tc)); /* the answer is deferred */
+    CHECK(tc_request(tc, "OPTIONS * RTSP/1.0\r\nCSeq: 6\r\n\r\n") == 200);
+    CHECK(tc_request(
+              tc,
+              "SETUP /cam/front/sd RTSP/1.0\r\nCSeq: 7\r\n"
+              "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n") == 503);
+    CHECK(g_rs->clients[slot].wait_sdp);
+    build_au(true, true, 10u); /* the parameter sets arrive */
+    publish();
+    CHECK(read_response(tc, WAIT_MS) == 200);
+    CHECK(strstr(tc->resp, "CSeq: 5\r\n") != NULL);
+    CHECK(strstr(tc->resp, "sprop-parameter-sets=Z0LADKY=,aMhC") != NULL);
+    CHECK(!g_rs->clients[slot].wait_sdp);
+    /* No parameter sets within the wait: the answer omits sprop. */
+    g_cam.streams[V380_STREAM_SD].h264.valid = false;
+    tc_send(tc, describe8, strlen(describe8));
+    wait_sdp_flag(slot);
+    CHECK(tc_nothing_pending(tc));
+    g_rs->clients[slot].sdp_deadline_ms = 0u; /* the wait is over */
+    fire_timer(slot);
+    CHECK(read_response(tc, WAIT_MS) == 200);
+    CHECK(strstr(tc->resp, "CSeq: 8\r\n") != NULL);
+    CHECK(strstr(tc->resp, "sprop-parameter-sets") == NULL);
+    CHECK(tc_request(tc, "TEARDOWN * RTSP/1.0\r\nCSeq: 9\r\n\r\n") == 200);
+    CHECK(tc_at_eof(tc));
+    tc_close(tc);
+    table_is_idle();
+    server_stop();
+    return 0;
+}
+
+/* PLAN.md section 10.4: a queue busy for more than two seconds loses
+ * non-keyframes but still gets keyframes, and a client that cannot drain
+ * for ten seconds is disconnected. */
+static int backpressure(void)
+{
+    v380_rtsp_client *c = NULL;
+    tclient *tc = &g_tc[0];
+    uint32_t slot;
+    uint64_t queued = 0;
+    size_t received = 0;
+    int sndbuf = 4096;
+    CHECK(v380_rtsp_queue_decision(0u, false) == V380_RTSP_Q_SEND);
+    CHECK(v380_rtsp_queue_decision(2000u, true) == V380_RTSP_Q_SEND);
+    CHECK(v380_rtsp_queue_decision(2000u, false) == V380_RTSP_Q_SEND);
+    CHECK(v380_rtsp_queue_decision(2001u, false) == V380_RTSP_Q_DROP);
+    CHECK(v380_rtsp_queue_decision(3000u, true) == V380_RTSP_Q_SEND);
+    CHECK(v380_rtsp_queue_decision(10000u, true) == V380_RTSP_Q_SEND);
+    CHECK(v380_rtsp_queue_decision(10001u, true) == V380_RTSP_Q_SLOW);
+    CHECK(v380_rtsp_queue_decision(10001u, false) == V380_RTSP_Q_SLOW);
+    server_start(true);
+    /* A client that stops reading, with tiny socket buffers on both sides
+     * (the server's is shrunk from the test): one large keyframe overflows
+     * them and stays genuinely queued. */
+    tc_open_with_rcvbuf(tc, 4096);
+    (void)play_tcp(tc, 0u, 1u);
+    slot = active_slot();
+    CHECK(setsockopt(g_rs->clients[slot].fd, SOL_SOCKET, SO_SNDBUF, &sndbuf,
+                     sizeof(sndbuf)) == 0);
+    build_au(true, true, 200000u);
+    publish();
+    c = &g_rs->clients[slot];
+    CHECK(c->keyed);
+    CHECK((c->q_bytes > 0u) && (c->q_count > 0u));
+    queued = c->packets;
+    /* Only the age of the backlog is simulated: three seconds. */
+    c->queued_since_ms -= 3000u;
+    build_au(false, false, 30u);
+    publish();
+    CHECK((c->packets == queued) && (c->dropped == 1u));
+    build_au(false, true, 30u);
+    publish();
+    CHECK(c->packets == queued + 1u); /* a keyframe is still queued */
+    /* Eleven seconds without draining: the client is disconnected. */
+    c->queued_since_ms -= 8000u;
+    build_au(false, false, 30u);
+    publish();
+    CHECK(active_slots() == 0u);
+    /* What the socket took is still readable; then the connection ends. */
+    received = 0u;
+    for (;;) {
+        ssize_t n = recv(tc->fd, tc->buf, 1u, 0);
+        if (n == 0) {
+            break;
+        }
+        CHECK(n > 0);
+        received += (size_t)n;
+    }
+    CHECK(received > 0u);
+    tc_close(tc);
+    table_is_idle();
+    server_stop();
+    return 0;
+}
+
+static int liveness_and_limits(void)
+{
+    tclient *tc = &g_tc[0];
+    uint32_t slot;
+    static char flood[(V380_RTSP_RATE_LIMIT + 6u) * 40u];
+    size_t used = 0;
+    server_start(true);
+    /* A client that never sends anything is dropped at the timeout. */
+    tc_open(tc);
+    slot = wait_active_slot();
+    g_rs->clients[slot].last_activity_ms -= V380_RTSP_SESSION_TIMEOUT_MS;
+    fire_timer(slot);
+    CHECK(active_slots() == 0u);
+    CHECK(tc_at_eof(tc));
+    tc_close(tc);
+    /* More requests than one window allows: the client is dropped. */
+    tc_open(tc);
+    for (unsigned i = 0; i <= V380_RTSP_RATE_LIMIT + 4u; i++) {
+        used += (size_t)snprintf(flood + used, sizeof(flood) - used,
+                                 "OPTIONS * RTSP/1.0\r\nCSeq: %u\r\n\r\n", i);
+    }
+    CHECK(tc_exchange(tc, flood, used) == 200); /* answers come until then */
+    wait_active_count(0u); /* ...and then the client is dropped */
+    tc_close(tc);
+    /* At most V380_RTSP_MAX_PER_IP sessions from one address. They are
+     * opened in one burst, the way an NVR connects, so the listener's
+     * accept backlog must hold them all. */
+    {
+        int fds[V380_RTSP_MAX_PER_IP];
+        int extra = -1;
+        struct sockaddr_in sa;
+        char byte;
+        for (int i = 0; i < V380_RTSP_MAX_PER_IP; i++) {
+            fds[i] = socket(AF_INET, SOCK_STREAM, 0);
+            CHECK(fds[i] >= 0);
+            (void)memset(&sa, 0, sizeof(sa));
+            sa.sin_family = AF_INET;
+            sa.sin_port = htons(g_rs->port);
+            sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            CHECK(connect(fds[i], (const struct sockaddr *)&sa, sizeof(sa)) ==
+                  0);
+        }
+        extra = socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(extra >= 0);
+        CHECK(connect(extra, (const struct sockaddr *)&sa, sizeof(sa)) == 0);
+        set_timeout(extra);
+        wait_active_count(V380_RTSP_MAX_PER_IP);
+        CHECK(recv(extra, &byte, 1u, 0) == 0); /* refused and closed */
+        for (int i = 0; i < V380_RTSP_MAX_PER_IP; i++) {
+            CHECK(close(fds[i]) == 0);
+        }
+        CHECK(close(extra) == 0);
+    }
+    table_is_idle();
+    server_stop();
+    return 0;
+}
+
+/* Request bodies and oversized interleaved frames are skipped in the
+ * stream; what follows them is still served. */
+static int framing(void)
+{
+    tclient *tc = &g_tc[0];
+    uint32_t slot;
+    static uint8_t big[V380_RTP_INTERLEAVED_HEADER + 20000u];
+    static const uint8_t rr[8] = {0x80, 201, 0, 1, 0, 0, 0, 0};
+    server_start(true);
+    tc_open(tc);
+    CHECK(tc_request(tc, "SET_PARAMETER * RTSP/1.0\r\nCSeq: 1\r\n"
+                         "Content-Length: 5\r\n\r\nabcde"
+                         "OPTIONS * RTSP/1.0\r\nCSeq: 2\r\n\r\n") == 200);
+    CHECK(strstr(tc->resp, "CSeq: 1\r\n") != NULL);
+    CHECK(read_response(tc, WAIT_MS) == 200);
+    CHECK(strstr(tc->resp, "CSeq: 2\r\n") != NULL);
+    /* An interleaved RTCP frame from the client refreshes the session. */
+    slot = active_slot();
+    {
+        uint8_t frame[V380_RTP_INTERLEAVED_HEADER + sizeof(rr)];
+        frame[0] = V380_RTP_MAGIC;
+        frame[1] = 1u;
+        frame[2] = 0;
+        frame[3] = (uint8_t)sizeof(rr);
+        (void)memcpy(frame + 4, rr, sizeof(rr));
+        g_rs->clients[slot].last_activity_ms = 0u;
+        tc_send(tc, frame, sizeof(frame));
+        wait_interleaved(slot);
+    }
+    CHECK(tc_nothing_pending(tc)); /* interleaved input gets no RTSP answer */
+    CHECK((g_rs->clients[slot].rtcp_rx == 1u) &&
+          (g_rs->clients[slot].last_activity_ms > 0u));
+    /* A frame larger than the receive buffer is dropped as it arrives. */
+    (void)memset(big, 0, sizeof(big));
+    big[0] = V380_RTP_MAGIC;
+    big[1] = 1u;
+    big[2] = (uint8_t)((20000u >> 8) & 0xffu);
+    big[3] = (uint8_t)(20000u & 0xffu);
+    tc_send(tc, big, sizeof(big));
+    CHECK(tc_request(tc, "OPTIONS * RTSP/1.0\r\nCSeq: 3\r\n\r\n") == 200);
+    /* A receiver report glued behind a request in one segment, the way a
+     * live555 client sends it: the request is served, the frame counted. */
+    {
+        static const char options[] = "OPTIONS * RTSP/1.0\r\nCSeq: 4\r\n\r\n";
+        static const uint8_t report[12] = {'$', 1, 0, 8, 0x80, 201,
+                                           0,   1, 0, 0, 0,    1};
+        uint8_t segment[sizeof(options) - 1u + sizeof(report)];
+        (void)memcpy(segment, options, sizeof(options) - 1u);
+        (void)memcpy(segment + sizeof(options) - 1u, report, sizeof(report));
+        CHECK(tc_exchange(tc, segment, sizeof(segment)) == 200);
+    }
+    wait_interleaved(slot);
+    CHECK(g_rs->clients[slot].rtcp_rx == 2u);
+    CHECK(tc_request(tc, "TEARDOWN * RTSP/1.0\r\nCSeq: 5\r\n\r\n") == 200);
+    CHECK(tc_at_eof(tc));
+    tc_close(tc);
+    table_is_idle();
+    server_stop();
+    return 0;
+}
+
+/* Request limits (PLAN.md section 11.5) as the receive loop applies them:
+ * a head of exactly the limit is served and one byte more is refused,
+ * and a body of the largest size is skipped in the stream. */
+static int request_limits(void)
+{
+    tclient *tc = &g_tc[0];
+    static char head[V380_RTSP_HEAD_MAX + 64];
+    static char big[V380_RTSP_BODY_MAX + 128];
+    size_t pad;
+    size_t used;
+    int n;
+    server_start(true);
+    tc_open(tc);
+    n = snprintf(head, sizeof(head),
+                 "OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nX-Pad: ");
+    pad = (size_t)V380_RTSP_HEAD_MAX - (size_t)n - 4u;
+    (void)memset(head + n, 'A', pad);
+    (void)memcpy(head + n + pad, "\r\n\r\n", 4u);
+    CHECK(tc_exchange(tc, head, (size_t)V380_RTSP_HEAD_MAX) == 200);
+    head[(size_t)n + pad] = 'A'; /* one byte over the limit */
+    CHECK(tc_exchange(tc, head, (size_t)V380_RTSP_HEAD_MAX + 1u) == 400);
+    CHECK(tc_at_eof(tc));
+    tc_close(tc);
+    tc_open(tc);
+    used = (size_t)snprintf(big, sizeof(big),
+                            "SET_PARAMETER * RTSP/1.0\r\nCSeq: 1\r\n"
+                            "Content-Length: %u\r\n\r\n",
+                            (unsigned)V380_RTSP_BODY_MAX);
+    (void)memset(big + used, 0x55, (size_t)V380_RTSP_BODY_MAX);
+    used += (size_t)V380_RTSP_BODY_MAX;
+    used += (size_t)snprintf(big + used, sizeof(big) - used,
+                             "OPTIONS * RTSP/1.0\r\nCSeq: 2\r\n\r\n");
+    CHECK(tc_exchange(tc, big, used) == 200);
+    CHECK(strstr(tc->resp, "CSeq: 1\r\n") != NULL);
+    CHECK(read_response(tc, WAIT_MS) ==
+          200); /* served after the skipped body */
+    CHECK(strstr(tc->resp, "CSeq: 2\r\n") != NULL);
+    CHECK(tc_request(tc, "TEARDOWN * RTSP/1.0\r\nCSeq: 3\r\n\r\n") == 200);
+    CHECK(tc_at_eof(tc));
+    tc_close(tc);
+    table_is_idle();
+    server_stop();
+    return 0;
+}
+
+/* The server suite never passes invalid arguments on purpose, so an
+ * assertion that fires in the service code is a defect in this change:
+ * the log is captured and any assertion failure fails the run. */
+static FILE *g_assert_log;
+
+static void assert_log_open(void)
+{
+    g_assert_log = tmpfile(); /* anonymous: removed when closed */
+    CHECKV(g_assert_log != NULL);
+    v380_log_set_sink(g_assert_log);
+    v380_log_set_level(V380_LOG_DEBUG);
+}
+
+static void assert_log_check(void)
+{
+    char line[512];
+    unsigned failures = 0;
+    rewind(g_assert_log);
+    while (fgets(line, sizeof(line), g_assert_log) != NULL) {
+        if (strstr(line, "event=assert_failed") != NULL) {
+            if (failures == 0u) {
+                fprintf(stderr, "assertion failures in the service code:\n");
+            }
+            fprintf(stderr, "  %s", line);
+            failures++;
+        }
+    }
+    (void)fclose(g_assert_log);
+    v380_log_set_sink(NULL);
+    t_failed += (failures > 0u) ? 1 : 0;
+}
+
+int main(void)
+{
+    assert_log_open();
+
+    RUN(request_flow);
+    RUN(error_answers);
+    RUN(tcp_play_and_rtcp);
+    RUN(keyframe_gets_cached_params);
+    RUN(two_clients);
+    RUN(udp_transport);
+    RUN(describe_waits_for_params);
+    RUN(backpressure);
+    RUN(liveness_and_limits);
+    RUN(framing);
+    RUN(request_limits);
+    assert_log_check();
+    return test_report();
+}

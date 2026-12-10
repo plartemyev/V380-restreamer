@@ -52,6 +52,22 @@ or digit; they appear in RTSP URLs and log fields.
 
 Duplicate camera names and duplicate device ids are errors.
 
+## Streams
+
+Each configured camera quality is published over RTSP (M4, video only;
+audio follows with M5):
+
+```
+rtsp://<bind>:<rtsp_port>/cam/<camera-name>/<sd|hd>
+```
+
+For the example above: `rtsp://192.0.2.1:8554/cam/front/sd` and
+`rtsp://192.0.2.1:8554/cam/front/hd`. Both TCP interleaved and unicast UDP
+transport are accepted. There is no RTSP authentication in v1: bind to a
+trusted interface, a VPN, or a firewall, and allow `rtsp_port`/tcp (and,
+for UDP clients, the ephemeral server port pair they negotiate) only from
+trusted hosts. `http_port` is reserved for the M7 health/metrics endpoint.
+
 ## Syntax rules
 
 - `key = value`, one per line; whitespace around keys and values is trimmed.

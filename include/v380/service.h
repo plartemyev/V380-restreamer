@@ -1,23 +1,42 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
 /* Service instance and event routing (PLAN.md sections 5.2, 5.3): owns the
- * camera table and routes every loop event through one bounded switch —
- * the single static dispatch required by rule 9 (section 16.1). */
+ * camera table and the RTSP server and routes every loop event through one
+ * bounded switch — the single static dispatch required by rule 9
+ * (section 16.1). */
 
 #ifndef V380_SERVICE_H
 #define V380_SERVICE_H
 
 #include "v380/config.h"
+#include "v380/frame.h"
 #include "v380/loop.h"
 
-/* Starts every configured camera auth session. Returns 0 on success,
- * -ENOMEM when a per-stream frame buffer or AES context cannot be allocated,
- * or -EINVAL when the service was already initialized or called with invalid
- * parameters. Camera connect/auth failures are handled by the per-camera
- * state machines (bounded backoff) and never fail initialization. */
+#include <stddef.h>
+#include <stdint.h>
+
+/* Starts every configured camera auth session and the RTSP listener.
+ * Returns 0 on success, -ENOMEM when a per-stream frame buffer, an AES
+ * context, or the RTSP queue pool cannot be allocated, a negative errno
+ * when the RTSP listener cannot be bound, or -EINVAL when the service was
+ * already initialized or called with invalid parameters. Camera
+ * connect/auth failures are handled by the per-camera state machines
+ * (bounded backoff) and never fail initialization. */
 [[nodiscard]] int v380_service_init(v380_loop *loop, const v380_config *cfg);
 
-/* Closes all camera sessions; safe to call once before loop teardown. */
+/* Closes all RTSP clients and camera sessions; safe to call once before
+ * loop teardown. */
 void v380_service_shutdown(void);
+
+/* Frame bus (PLAN.md section 5.1): hands one decrypted, validated video
+ * access unit of a camera stream to its RTSP subscribers. au is the
+ * Annex-B payload without the media header and key_hint the camera's own
+ * I-frame flag. Called by the camera module from its event dispatch;
+ * never blocks or allocates, and does nothing while the service is not
+ * running. */
+void v380_service_publish_frame(uint32_t camera_index,
+                                v380_stream_kind quality,
+                                const uint8_t *au, size_t len,
+                                const v380_h264_info *info, bool key_hint);
 
 #endif /* V380_SERVICE_H */

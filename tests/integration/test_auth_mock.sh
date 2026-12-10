@@ -8,12 +8,13 @@
 # the auth-response timeout, and connection refusal with bounded backoff
 # (including the documented 1 s first backoff). Every scenario asserts that
 # no secret material appears in the logs. args: <service binary> <mock camera
-# binary>
+# binary> <rtsp probe binary>
 
 set -eu
 
 svc=$1
 mock=$2
+probe=$3
 base=$(pwd)/auth-work
 pwtext='s3cr3t-PW!'
 svc_pid=0
@@ -57,20 +58,37 @@ start_mock() { # $1=result  $2=mode (optional)
     [ -n "$mock_port" ] || fail "mock port not reported"
 }
 
+server_section() { # listener on loopback, on a port nothing else holds
+    printf '[server]\nbind = 127.0.0.1\nrtsp_port = %s\n' \
+        "$("$probe" --free-port)"
+}
+
 write_conf() { # $1=camera port
+    server_section > "$base/v380.conf"
     printf '[camera front]\nid = 12345\nip = 127.0.0.1\nport = %s\nstreams = sd\npassword_file = %s\n' \
-        "$1" "$pw" > "$base/v380.conf"
+        "$1" "$pw" >> "$base/v380.conf"
 }
 
 write_conf_two() { # $1=camera port for both cameras
+    server_section > "$base/v380.conf"
     printf '[camera front]\nid = 12345\nip = 127.0.0.1\nport = %s\nstreams = sd\npassword_file = %s\n[camera drive]\nid = 67890\nip = 127.0.0.1\nport = %s\nstreams = hd\npassword_file = %s\n' \
-        "$1" "$pw" "$1" "$pw" > "$base/v380.conf"
+        "$1" "$pw" "$1" "$pw" >> "$base/v380.conf"
 }
 
 start_svc() {
     : > "$base/svc.log"
     "$svc" --config "$base/v380.conf" >> "$base/svc.log" 2>&1 &
     svc_pid=$!
+    i=0
+    while [ $i -lt 50 ]; do
+        if grep -q 'event=listening' "$base/svc.log" 2>/dev/null; then
+            return 0
+        fi
+        kill -0 "$svc_pid" 2>/dev/null || break
+        i=$((i + 1))
+        sleep 0.1
+    done
+    fail "service did not start listening: $(tail -n 3 "$base/svc.log")"
 }
 
 # Terminates the service with SIGTERM and asserts a clean exit.

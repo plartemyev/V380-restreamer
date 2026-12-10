@@ -1,0 +1,4 @@
+TEARDOWN rtsp://192.0.2.1:8554/cam/front/sd RTSP/1.0
+CSeq: 8
+Session: 0123456789abcdef
+

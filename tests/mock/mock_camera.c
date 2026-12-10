@@ -9,12 +9,18 @@
  *   - cmd 377: validates the ticket, replies 16 bytes (477).
  *   - cmd 301: optionally sends the 6-byte zero ack, replies 32 bytes
  *     (401) with synthetic negotiated values, then validates cmd 303 and
- *     sends synthetic H.264 frames: a 16-byte media header, Annex-B
- *     SPS/PPS/IDR (I fragment) and P slices, encrypted with the derived
- *     media key over 64 of every 80 bytes and split into fragments.
+ *     sends H.264 frames from the synthetic clip in mock_clip.h: a
+ *     non-zero 16-byte media header, then Annex-B access units (SPS/PPS
+ *     and IDR every tenth unit, non-IDR slices in between), encrypted
+ *     with the derived media key over 64 of every 80 bytes and split into
+ *     fragments.
  *
  * Modes: normal | ack | close | truncate | early | noprelogin |
- * badprelogin | badmedia | badframe | delay:<ms> | mediadelay:<ms>. Prints
+ * badprelogin | badmedia | badframe | delay:<ms> | mediadelay:<ms> |
+ * stream[:<frames>]. The default modes send three frames at 100 ms and
+ * close; "stream" plays the clip looped at 20 fps for 400 frames (or the
+ * given count, 1..2000) so RTSP clients can attach, then closes and the
+ * service reconnects. Prints
  * "ready <port>" once bound (port 0 picks an ephemeral port), "media_done
  * quality=<n>" after each validated cmd 303, "frames_done quality=<n>"
  * after the synthetic frames, and "bad<what>" lines on protocol
@@ -25,12 +31,15 @@
 
 #include "v380/crypto.h"
 
+#include "mock_clip.h"
+
 #include <arpa/inet.h>
 #include <assert.h>
 #include <errno.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -48,10 +57,13 @@
 #define MAX_CONNECTIONS 256
 #define RECV_TIMEOUT_SEC 5
 #define FRAMES_SENT 3
+#define STREAM_FRAMES 400 /* 20 s of clip at 20 fps */
+#define STREAM_MAX_FRAMES 2000
 #define MEDIA_HEADER_SIZE 16
 #define FRAGMENT_HEADER_SIZE 12
 #define FRAGMENT_PAYLOAD 100
-#define FRAME_SCRATCH 512
+/* The media header plus the largest access unit of the clip. */
+#define FRAME_SCRATCH (MEDIA_HEADER_SIZE + 2048)
 /* The ticket every 1168 response carries; 377/301 must echo it. */
 #define MOCK_TICKET 0x5a5a5a5au
 
@@ -65,11 +77,13 @@ typedef enum {
     MODE_BAD_PRELOGIN,  /* 477 with a failure result */
     MODE_BAD_MEDIA,     /* 401 with a failure result */
     MODE_BAD_FRAME,     /* one invalid fragment header before the frames */
+    MODE_STREAM,        /* play the clip looped at 20 fps, then close */
 } mock_mode;
 
 static mock_mode mode = MODE_NORMAL;
 static int extra_delay_ms = 0;      /* delay before every response */
 static int media_delay_ms = 0;      /* delay before the 401 response */
+static int stream_frames = STREAM_FRAMES;
 
 static uint32_t rd_le32(const uint8_t *p)
 {
@@ -233,46 +247,23 @@ static void handle_prelogin(int fd, const uint8_t *cmd)
     (void)write_all(fd, resp, n);
 }
 
-/* Synthetic Annex-B parameter sets; the SPS makes profile_level_id 0x42001e
- * and is not intended to decode. */
-static const uint8_t mock_sps[] = { 0x67, 0x42, 0x00, 0x1e, 0x95, 0xa8, 0x28 };
-static const uint8_t mock_pps[] = { 0x68, 0xce, 0x3c, 0x80 };
-
-static size_t put_nal_copy(uint8_t *out, const uint8_t *nal, size_t len)
+/* Loads clip access unit index (the clip is looped) behind the 16-byte
+ * media header; *key tells whether the unit carries an IDR slice. The
+ * header is deliberately non-zero: a decoder that parsed H.264 from the
+ * start of the frame instead of after the header would find no start
+ * code and drop every frame. Returns the unit length after the header. */
+static size_t load_frame(uint8_t *frame, uint32_t index, bool *key)
 {
-    out[0] = 0u;
-    out[1] = 0u;
-    out[2] = 0u;
-    out[3] = 1u;
-    memcpy(out + 4u, nal, len);
-    return 4u + len;
-}
-
-/* Appends 00 00 00 01 <header> <payload_len bytes of 0x55 filler>. The
- * filler never contains a start code. */
-static size_t put_nal_filler(uint8_t *out, uint8_t header, size_t payload_len)
-{
-    out[0] = 0u;
-    out[1] = 0u;
-    out[2] = 0u;
-    out[3] = 1u;
-    out[4] = header;
-    memset(out + 5u, 0x55, payload_len);
-    return 5u + payload_len;
-}
-
-/* First access unit: SPS + PPS + IDR; later ones: a non-IDR slice. */
-static size_t build_access_unit(uint8_t *out, uint32_t index)
-{
-    size_t n = 0u;
-    if (index == 0u) {
-        n += put_nal_copy(out + n, mock_sps, sizeof(mock_sps));
-        n += put_nal_copy(out + n, mock_pps, sizeof(mock_pps));
-        n += put_nal_filler(out + n, 0x65u, 140u);
-    } else {
-        n += put_nal_filler(out + n, 0x41u, 80u);
+    size_t i = index % MOCK_CLIP_FRAMES;
+    size_t begin = mock_clip_au_start[i];
+    size_t len = (size_t)mock_clip_au_start[i + 1u] - begin;
+    assert((MEDIA_HEADER_SIZE + len) <= FRAME_SCRATCH);
+    for (size_t k = 0; k < MEDIA_HEADER_SIZE; k++) {
+        frame[k] = (uint8_t)(0x11u + k);
     }
-    return n;
+    memcpy(frame + MEDIA_HEADER_SIZE, mock_clip + begin, len);
+    *key = (i % MOCK_CLIP_GOP) == 0u;
+    return len;
 }
 
 /* Encrypts 64 of every 80 payload bytes (PROTOCOL.md section 7); a trailing
@@ -331,7 +322,7 @@ static void serve_stream(int fd, uint32_t quality)
 {
     uint8_t req[LOGIN_REQ_SIZE];
     uint8_t key[V380_CRYPTO_MEDIA_KEY_LEN];
-    uint8_t frame[MEDIA_HEADER_SIZE + FRAME_SCRATCH];
+    uint8_t frame[FRAME_SCRATCH];
     if (read_exact(fd, req, sizeof(req)) != 0) {
         return;
     }
@@ -355,18 +346,18 @@ static void serve_stream(int fd, uint32_t quality)
             return;
         }
     }
-    for (int i = 0; i < FRAMES_SENT; i++) {
-        memset(frame, 0, MEDIA_HEADER_SIZE);
-        size_t au = build_access_unit(frame + MEDIA_HEADER_SIZE,
-                                      (uint32_t)i);
+    int frames = (mode == MODE_STREAM) ? stream_frames : FRAMES_SENT;
+    for (int i = 0; i < frames; i++) {
+        bool is_key = false;
+        size_t au = load_frame(frame, (uint32_t)i, &is_key);
         if (encrypt_frame_payload(frame + MEDIA_HEADER_SIZE, au, key) != 0) {
             return;
         }
-        uint8_t type = (i == 0) ? (uint8_t)0x00u : (uint8_t)0x01u;
+        uint8_t type = is_key ? (uint8_t)0x00u : (uint8_t)0x01u;
         if (send_fragmented(fd, type, frame, MEDIA_HEADER_SIZE + au) != 0) {
             return;
         }
-        sleep_ms(100);
+        sleep_ms((mode == MODE_STREAM) ? (1000 / MOCK_CLIP_FPS) : 100);
     }
     printf("frames_done quality=%u\n", (unsigned)quality);
     fflush(stdout);
@@ -431,7 +422,7 @@ int main(int argc, char **argv)
         fprintf(stderr,
                 "usage: mock_camera <port> <auth-result> [normal|ack|close|"
                 "truncate|early|noprelogin|badprelogin|badmedia|badframe|"
-                "delay:<ms>|mediadelay:<ms>]\n");
+                "delay:<ms>|mediadelay:<ms>|stream[:<frames>]]\n");
         return 2;
     }
     int port = atoi(argv[1]);
@@ -455,6 +446,12 @@ int main(int argc, char **argv)
             mode = MODE_BAD_MEDIA;
         } else if (strcmp(m, "badframe") == 0) {
             mode = MODE_BAD_FRAME;
+        } else if (strcmp(m, "stream") == 0) {
+            mode = MODE_STREAM;
+        } else if (strncmp(m, "stream:", 7) == 0) {
+            mode = MODE_STREAM;
+            stream_frames = atoi(m + 7);
+            assert(stream_frames >= 1 && stream_frames <= STREAM_MAX_FRAMES);
         } else if (strncmp(m, "delay:", 6) == 0) {
             extra_delay_ms = atoi(m + 6);
             assert(extra_delay_ms >= 0 && extra_delay_ms <= 30000);

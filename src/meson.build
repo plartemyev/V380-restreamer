@@ -11,7 +11,10 @@ v380_lib_sources = files(
   'camera.c',
   'prelogin.c',
   'service.c',
+  'util.c',
 )
+
+subdir('rtsp')
 
 v380_lib = static_library(
   'v380',

@@ -10,12 +10,13 @@
 # resynchronization, the cmd 303 token check, and recovery when the camera
 # starts serving a valid handshake after failures. Every scenario asserts
 # that no secret material appears in the logs.
-# args: <service binary> <mock camera binary>
+# args: <service binary> <mock camera binary> <rtsp probe binary>
 
 set -eu
 
 svc=$1
 mock=$2
+probe=$3
 base=$(pwd)/handshake-work
 pwtext='s3cr3t-PW!'
 svc_pid=0
@@ -59,20 +60,37 @@ start_mock() { # $1=port (0 = ephemeral)  $2=mode
     [ -n "$mock_port" ] || fail "mock port not reported"
 }
 
+server_section() { # listener on loopback, on a port nothing else holds
+    printf '[server]\nbind = 127.0.0.1\nrtsp_port = %s\n' \
+        "$("$probe" --free-port)"
+}
+
 write_conf() { # $1=port, $2=streams list
+    server_section > "$base/v380.conf"
     printf '[camera front]\nid = 12345\nip = 127.0.0.1\nport = %s\nstreams = %s\npassword_file = %s\n' \
-        "$1" "$2" "$pw" > "$base/v380.conf"
+        "$1" "$2" "$pw" >> "$base/v380.conf"
 }
 
 write_conf_two_cameras() { # $1=port
+    server_section > "$base/v380.conf"
     printf '[camera front]\nid = 12345\nip = 127.0.0.1\nport = %s\nstreams = sd\npassword_file = %s\n[camera drive]\nid = 67890\nip = 127.0.0.1\nport = %s\nstreams = hd\npassword_file = %s\n' \
-        "$1" "$pw" "$1" "$pw" > "$base/v380.conf"
+        "$1" "$pw" "$1" "$pw" >> "$base/v380.conf"
 }
 
 start_svc() {
     : > "$base/svc.log"
     "$svc" --config "$base/v380.conf" >> "$base/svc.log" 2>&1 &
     svc_pid=$!
+    i=0
+    while [ $i -lt 50 ]; do
+        if grep -q 'event=listening' "$base/svc.log" 2>/dev/null; then
+            return 0
+        fi
+        kill -0 "$svc_pid" 2>/dev/null || break
+        i=$((i + 1))
+        sleep 0.1
+    done
+    fail "service did not start listening: $(tail -n 3 "$base/svc.log")"
 }
 
 stop_svc() {
@@ -141,7 +159,7 @@ start_mock 0 normal
 write_conf "$mock_port" sd
 start_svc
 wait_log 'event=stream_up camera=front stream=sd width=640 height=360 fps=20'
-wait_log 'event=h264_ready camera=front stream=sd profile_level_id=0x42001e'
+wait_log 'event=h264_ready camera=front stream=sd profile_level_id=0x42c00c'
 check_no_frame_errors
 check_mock_protocol
 grep -q '^media_done quality=0' "$base/mock.out" ||
@@ -157,7 +175,7 @@ start_mock 0 ack
 write_conf "$mock_port" hd
 start_svc
 wait_log 'event=stream_up camera=front stream=hd width=1280 height=720 fps=20'
-wait_log 'event=h264_ready camera=front stream=hd profile_level_id=0x42001e'
+wait_log 'event=h264_ready camera=front stream=hd profile_level_id=0x42c00c'
 check_no_frame_errors
 check_mock_protocol
 grep -q '^media_done quality=1' "$base/mock.out" ||
@@ -242,7 +260,7 @@ start_mock 0 badframe
 write_conf "$mock_port" sd
 start_svc
 wait_log 'event=frame_dropped camera=front stream=sd reason=fragment'
-wait_log 'event=h264_ready camera=front stream=sd profile_level_id=0x42001e'
+wait_log 'event=h264_ready camera=front stream=sd profile_level_id=0x42c00c'
 check_mock_protocol
 check_no_secrets
 stop_svc

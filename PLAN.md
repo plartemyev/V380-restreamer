@@ -5,10 +5,14 @@ password envelope, capability decode, result classification, connect/
 timeout/backoff, mock camera), M2 (prelogin cmd 377/477 on its own
 connection, media login cmd 301/401 with the optional 6-byte ack, cmd 303
 stream start, and an independent per-quality state machine reaching
-STREAMING), and M3 (12-byte fragment parser and assembly, 16-byte media
+STREAMING), M3 (12-byte fragment parser and assembly, 16-byte media
 header skip, strided AES-128-ECB media decryption with one reused EVP
 context per stream, H.264 Annex-B validation, SPS/PPS/keyframe cache, and
-the libFuzzer frame harness) are implemented; M4 (RTSP H.264) is next. This
+the libFuzzer frame harness), and M4 (RTSP listener, request parsing, SDP,
+TCP interleaved and unicast UDP transports, RTP FU-A packetization,
+keyframe gating, per-client bounded queues over a shared chunk pool,
+keepalive and sender reports, an in-tree RTSP test client, and the
+libFuzzer RTSP harness) are implemented; M5 (audio) is next. This
 document defines the clean-room implementation plan for a pure
 C23 Linux service that talks to V380 cameras over the LAN and republishes
 their streams over RTSP/ONVIF without any cloud dependency.
@@ -130,6 +134,10 @@ Dependency policy:
 │   ├── stream.h
 │   ├── frame.h
 │   ├── crypto.h
+│   ├── rtsp.h
+│   ├── rtp.h
+│   ├── sdp.h
+│   ├── util.h
 │   └── ...
 ├── src/
 │   ├── main.c
@@ -145,8 +153,10 @@ Dependency policy:
 │   ├── media_login.c
 │   ├── frame.c
 │   ├── crypto.c
+│   ├── util.c
 │   ├── rtsp/
-│   │   ├── rtsp.c
+│   │   ├── rtsp.c        (server, sessions, transports, fan-out)
+│   │   ├── rtsp_msg.c    (request line, headers, Transport, URL parsing)
 │   │   ├── rtp.c
 │   │   └── sdp.c
 │   ├── http/
@@ -162,7 +172,7 @@ Dependency policy:
 ├── tests/
 │   ├── unit/
 │   ├── cli/
-│   ├── integration/
+│   ├── integration/      (including rtsp_probe, the in-tree RTSP client)
 │   ├── fuzz/
 │   └── mock/
 ├── packaging/
@@ -200,16 +210,19 @@ One process, one reactor thread, no blocking calls in the event loop:
                       │
               ┌───────▼────────┐
               │ frame bus      │
-              │ refcounted     │
-              │ keyframe cache │
+              │ per-client     │
+              │ bounded queues │
               └────────────────┘
 ```
 
 - `camera` is configuration plus per-camera state and PTZ queue.
 - `camera_stream` is one TCP session/quality (SD or HD); parallel qualities are
   independent state machines.
-- `frame_bus` fans frames out to RTSP clients and the keyframe cache.
-- A single frame is stored once; clients hold references, not copies.
+- `frame_bus` (the service's publish call into the RTSP server) hands each
+  validated access unit to the RTSP subscribers and keeps the SPS/PPS cache
+  current. As implemented in M4, every subscriber packetizes the unit into
+  its own bounded send queue (section 5.3); frames are not shared by
+  reference.
 
 ### 5.2 Main modules
 
@@ -226,25 +239,35 @@ One process, one reactor thread, no blocking calls in the event loop:
 | `media_login` | Cmd 301/401, optional 6-byte ack, media key selection |
 | `frame` | 12-byte fragment parser, assembly, validation, 16-byte header skip |
 | `crypto` | AES-128-ECB via libcrypto, key derivation/zeroization, random keys |
-| `rtsp` | RTSP/1.0 sessions, TCP interleaved and UDP RTP/RTCP |
+| `rtsp` | RTSP/1.0 sessions, TCP interleaved and UDP RTP/RTCP; `rtsp_msg.c` holds the text parsers (request line, headers, Transport, URL) |
 | `rtp` | H.264 FU-A/STAP-A packetization, PCMA packetization, pacing |
 | `sdp` | Dynamic SDP, SPS/PPS cache, profile-level-id |
 | `http` | HTTP/1.1 listener, health/metrics, ONVIF transport |
 | `onvif` | SOAP dispatch, device/media/PTZ services |
 | `xml` | Bounded XML tokenizer, no DTD/entities, depth limit |
-| `util` | Bounds-checked buffers, endian helpers, time, hex, random, assertion facility |
+| `util` | Checked length arithmetic (`util.h`, the single reviewed conditional), base64; endian helpers live in `endian.h`, random in `crypto`, assertions in `assert.h` |
 
 ### 5.3 Concurrency and ownership
 
 - All state is owned by the reactor thread. No locks in v1.
 - Camera sockets and RTSP/HTTP clients are nonblocking; every read/write path
   is a state machine.
-- Frame references are `struct frame { _Atomic uint32_t refs; ... }` so a future
-  worker pool can be added without changing clients.
+- Frames are handed to the RTSP server by one static call
+  (`v380_service_publish_frame`) from the camera dispatch; no callbacks
+  and no worker pool in v1.
 - No dynamic memory allocation after startup initialization (rule 3, §16.1):
-  frame buffers live in fixed-capacity size-class pools, connection objects in
-  fixed-capacity free lists, both sized from the §13.3 limits at init;
-  exhaustion drops data or refuses new work and never allocates.
+  the camera assembly buffers, the RTSP client table, and the RTSP media
+  chunk pool are fixed-capacity structures sized from the §13.3 limits at
+  init; exhaustion drops data or refuses new work and never allocates.
+- As implemented in M4, each RTSP client owns a bounded media queue (a ring
+  of 64 KiB chunks taken from a shared pool, capped at 8 MiB per client)
+  and a small control queue for responses. The camera's frame buffer is
+  only valid until its next frame, and holding shared, reference-counted
+  frames for up to two seconds per client (§10.4) would need a frame pool
+  with per-client cursors; copying packetized bytes into per-client
+  queues is simpler, isolates slow clients completely, and costs one
+  memcpy per client. One pool serves all clients so the 8 MiB per-client
+  ceiling costs 64 MiB once instead of 8 MiB per client slot.
 - Dispatch uses no function pointers (rule 9, §16.1): watchers are registered
   as `(kind, slot)` pairs; on readiness, timer expiry, or signal the loop makes
   exactly one static call `v380_service_dispatch(kind, id, events)`, which
@@ -295,18 +318,36 @@ Rules:
 ### 6.2 RTSP client
 
 ```
-NEW ─> OPTIONS/DESCRIBE ─> SETUP ─> PLAY ─> STREAMING ─> TEARDOWN/EOF
-                                    │
-                                    └─(no keyframe within 10 s)─> wait/keepalive
+NEW ─> OPTIONS/DESCRIBE ─> SETUP ─> READY ─> PLAY ─> STREAMING ─> TEARDOWN/EOF
+                                                             │
+                                                             └─(holds until the next keyframe)─>┘
 ```
 
-- A client is bound to one camera stream at PLAY.
-- On PLAY, wait for the next keyframe; send cached SPS/PPS before it.
-- Track session ID, transport, RTP sequence, SSRC, timestamp base, and last
-  RTCP/keepalive.
-- `GET_PARAMETER` and `SET_PARAMETER` are accepted as keepalives.
-- Session timeout default 60 s; remove clients that stop reading or stop
-  sending keepalives.
+- One TCP connection carries one session and, in M4, one video track; a
+  second track (audio, M5) will be added to the same session.
+- A client is bound to one camera stream at SETUP; the track must be
+  `trackID=0` and the camera quality must be configured, else 404.
+- On PLAY, the client waits for the next keyframe: non-keyframes are not
+  sent (and not counted as drops) until one arrives. A keyframe that
+  carries no SPS/PPS is preceded by the cached parameter sets.
+- A session is identified by a random 16-character id (`Session:
+  <id>;timeout=60`); a request that names another session gets 454.
+- Per session: transport, RTP sequence (random start), SSRC (random),
+  last access-unit timestamp, last activity, and last sender report.
+- `RTP-Info` in the PLAY answer names the client's next sequence number
+  and the RTP timestamp of the latest access unit published for the
+  stream.
+- `GET_PARAMETER` and `SET_PARAMETER` are accepted as keepalives in every
+  state.
+- Liveness: a session is closed after 60 s without an RTSP request or
+  RTCP packet from the client (interleaved or UDP). A streaming client is
+  sent an RTCP sender report every 5 s. Each client owns one loop timer
+  that is armed for the earliest of: the DESCRIBE wait, the next sender
+  report, and the session timeout.
+- A client that stops reading is handled by backpressure (section 10.4).
+- `TEARDOWN` drops the client's queued media, answers 200 best effort (a
+  client that closed right after sending it is already gone), and ends
+  the connection.
 
 ### 6.3 Shutdown and reload
 
@@ -327,32 +368,44 @@ NEW ─> OPTIONS/DESCRIBE ─> SETUP ─> PLAY ─> STREAMING ─> TEARDOWN/EOF
 
 - IPv4 only in v1; `bind` is an IPv4 literal (default `0.0.0.0`).
 - `socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)`.
-- `accept4` with `SOCK_NONBLOCK | SOCK_CLOEXEC`; per-IP connection caps.
+  Accepted sockets are made nonblocking and close-on-exec with `accept()`
+  plus `fcntl()`: `accept4()` is a GNU extension and would need
+  `_GNU_SOURCE`, which the rule 8 feature-macro allowlist does not admit.
+  At most 32 sessions per client IP (half the client table): an NVR
+  recording every camera of a 16-camera configuration stays under it,
+  while one host can never take all 64 slots. The listen backlog is the
+  client table (64), so such a burst of connections is queued rather than
+  dropped into SYN retries.
 - `TCP_NODELAY` on camera and RTSP sockets; `SO_KEEPALIVE` optional.
 - Level-triggered epoll for clarity; `EPOLLRDHUP` handled.
 - The epoll event cookie is the watcher slot index (an integer), never a pointer.
-- Per-wake drain caps: at most 64 fragments or RTP packets per source per
-  dispatch, so no source starves the loop and every loop is statically
-  bounded (rule 2, §16.1).
+- Per-wake drain caps so no source starves the loop and every loop is
+  statically bounded (rule 2, section 16.1): a camera or an RTSP client
+  reads at most eight batches per dispatch, a client writes at most
+  sixteen times (TCP) or sends 256 datagrams (UDP), and the listener
+  accepts at most sixteen connections.
 - Read/write helpers use deadlines and return `WOULD_BLOCK` rather than
   blocking; no `recv(..., MSG_WAITALL)`.
 - Timers: fixed-capacity min-heap of `{deadline, kind, id, period}` with
   iterative (non-recursive) heap operations; `epoll_wait` timeout is the next
   deadline; no per-connection timerfd.
 - `signalfd` for SIGTERM/SIGINT/SIGHUP; block signals in all threads.
-- `getrandom(2)` for session IDs, SSRC, random password key; fallback to
-  `/dev/urandom`.
+- Random material (session ids, SSRCs, sequence numbers, password keys) comes
+  from libcrypto `RAND_bytes` through the `crypto` module (section 9).
 - No DNS. Camera IP and bind addresses are literals. This avoids resolver
   stalls and accidental cloud lookups.
 - Per-connection output ring buffer with high/low watermarks. Never call
   `write` in a loop without checking `EAGAIN`.
 - Camera read buffer 64 KiB; auth 520/256; prelogin 256/16; media 256/32;
   frame payload capped at 1 MiB per fragment and 8 MiB per assembled frame.
-- All length arithmetic validated through the checked-arithmetic helpers in
-  `util` (C23 `stdckdint.h` or compiler builtins behind one flagged macro);
-  the `util` module lands with M4, and until then every length is bounded by
-  validated constants, so no helper call sites exist yet; no signed/unsigned
-  truncation.
+- All length arithmetic validated through the checked-arithmetic helper in
+  `util` (`v380_util_size_add`: C23 `stdckdint.h` or compiler builtins
+  behind the one reviewed conditional). It landed with M4 and the RTSP and
+  RTP code uses it; the earlier modules bound every length by validated
+  constants instead. No signed/unsigned truncation.
+- RTSP request limits (section 11.5): a request head is at most 8 KiB, a
+  body at most 64 KiB, and interleaved frames larger than 8 KiB are
+  skipped in the stream instead of being buffered.
 
 ---
 
@@ -451,10 +504,16 @@ mock camera and unit tests are built from the spec, not from copied code.
 
 ### 10.4 Backpressure
 
-- Per-client queue limits: 2 s of media or 8 MiB, whichever is smaller.
-- Drop P-frames first; never drop a keyframe unless the client is disconnected.
-- If a client cannot drain within 10 s, close it and log `client_slow`.
-- Camera stream continues for other clients.
+- Per-client media queue: at most 8 MiB (a ring of 64 KiB chunks from a
+  pool shared by all clients), and an access unit is only queued whole.
+- While a client's queue has stayed non-empty for more than 2 s,
+  non-keyframes are dropped and counted; keyframes are still queued.
+- If a client's queue has stayed non-empty for 10 s, it is closed and
+  `client_slow` is logged at warning level. A keyframe that cannot be
+  queued closes the client too (`queue_full`): keyframes are never
+  dropped silently.
+- The decision is the pure function `v380_rtsp_queue_decision()`; the
+  camera stream and the other clients are never delayed.
 
 ---
 
@@ -476,46 +535,66 @@ v1 keeps the explicit path.
 ### 11.2 Methods
 
 - `OPTIONS`: public methods, `CSeq`.
-- `DESCRIBE`: dynamic SDP; `Content-Base`.
-- `SETUP`: `RTP/AVP/TCP;interleaved=0-1` and `RTP/AVP;unicast`; allocate UDP
-  ports; return `Session`, `Transport`, `ssrc`.
-- `PLAY`: start stream subscription, `RTP-Info`, wait for keyframe.
-- `TEARDOWN`: release client, free UDP ports, optional BYE.
-- `GET_PARAMETER` / `SET_PARAMETER`: keepalive handling.
-- Unsupported methods return 405 with `Allow`.
+- `DESCRIBE`: dynamic SDP; `Content-Base`; the target is
+  `/cam/<name>/<quality>` with an optional trailing slash.
+- `SETUP`: `RTP/AVP/TCP;interleaved=a-b` or `RTP/AVP[;UDP];unicast;
+  client_port=a-b` (the first supported alternative of possibly several).
+  The UDP pair is an even server port with RTCP on the next one. Returns
+  `Session` and `Transport` with the random `ssrc` (hex). The target must
+  be the stream or its `trackID=0`, else 404; multicast and unknown
+  transports get 461.
+- `PLAY`: start the stream subscription, `RTP-Info`, `Range: npt=now-`,
+  then wait for the next keyframe. 455 before SETUP; a repeated PLAY is
+  answered again.
+- `TEARDOWN`: release the client, free UDP ports, send RTCP BYE.
+- `GET_PARAMETER` / `SET_PARAMETER`: keepalive handling (any state).
+- Malformed or oversized requests, and requests without `CSeq`, get 400
+  and the connection is dropped; a `Session` header naming another
+  session gets 454; unknown methods return 405 with `Allow`.
 
 ### 11.3 SDP
 
 - H.264: payload 96, `H264/90000`, `packetization-mode=1`; include
   `profile-level-id` and `sprop-parameter-sets` when SPS/PPS are cached.
 - PCMA: payload 8, `PCMA/8000`.
-- `a=control:trackID=0` / `trackID=1`.
+- `a=control:trackID=0` is the video track (`trackID=1` is reserved for
+  audio, M5); the session carries `a=control:*`.
 - `a=range:npt=0-`.
-- Dynamic SDP waits up to 2 s for SPS/PPS; otherwise omits sprop and sends
-  in-band.
+- When SPS/PPS are not cached yet, the DESCRIBE answer is deferred for up
+  to 2 s instead of blocking the loop: it is sent as soon as a frame with
+  parameter sets is published, or without sprop when the wait runs out.
 
 ### 11.4 RTP/RTCP
 
-- H.264: single NAL for small NALs; FU-A for NAL > MTU (default 1400 bytes);
-  STAP-A for SPS/PPS optional. Marker on last NAL of access unit.
-- Timestamp 90 kHz, derived from a monotonic microsecond clock plus frame
-  arrival; handle 32-bit wrap.
-- Sequence numbers per client, random initial value; SSRC random.
-- RTCP SR every 5 s; RR parsed for stats; BYE on teardown.
-- TCP interleaved: `$<channel><length:u16be><packet>`; client RTCP frames
-  accepted and ignored except for stats.
-- UDP: RTP and RTCP sockets per client; send to the address/port from SETUP;
-  no multicast.
-- Pacing: send complete access units; do not burst more than 100 ms of media;
-  rely on epoll writability and the client queue.
+- H.264: single NAL unit packets up to the MTU (1400 bytes, RTP header
+  included) and FU-A fragments beyond it (1386 payload bytes each). Marker
+  on the last packet of an access unit. STAP-A is not used: parameter
+  sets that a keyframe lacks are sent as two single-NAL packets before it.
+- Timestamp 90 kHz, read from a monotonic microsecond clock when the
+  access unit is published; wraps naturally at 32 bits.
+- Sequence numbers per client, random initial value; SSRC random. Both
+  are drawn at SETUP so that the answer can name the SSRC.
+- RTCP SR every 5 s while playing; RTCP from the client (interleaved or
+  UDP) is accepted, counted, and refreshes the session; BYE on teardown.
+- TCP interleaved: `$<channel><length:u16be><packet>`; client frames on
+  the data or RTCP channel are consumed and frames larger than 8 KiB are
+  skipped in the stream.
+- UDP: RTP and RTCP sockets per client; send to the address/port from
+  SETUP; no multicast. UDP sockets have no writability watcher: a full
+  socket buffer leaves the datagrams queued for the next access unit.
+- Pacing follows the camera's frame rate: each access unit is queued and
+  written as it is published, the kernel socket buffer and the bounded
+  client queue absorb bursts, and epoll writability resumes a TCP client
+  that blocked. There is no separate burst shaper in v1.
 
 ### 11.5 Security
 
 - v1 has no RTSP authentication. Bind to a trusted interface/firewall/WireGuard.
 - Optional Basic/Digest auth is a v1.1 item; the parser and config schema leave
   room for it.
-- Limit sessions per IP, header size (8 KiB), body size (64 KiB), and request
-  rate; close idle sessions after 60 s.
+- Limits: 32 sessions per IP, request head 8 KiB, body 64 KiB, at most
+  64 headers, and 200 requests per client per 10 s (the client is
+  dropped); idle sessions are closed after 60 s.
 
 ---
 
@@ -623,7 +702,8 @@ v380-restreamer --help
 - Max streams per camera: 2 (sd/hd).
 - Max RTSP clients: 64.
 - Max ONVIF/HTTP connections: 32.
-- Max queued bytes per client: 8 MiB.
+- Max queued bytes per client: 8 MiB (RTSP media chunks come from a
+  shared pool of 1024 x 64 KiB, 64 MiB in total).
 - Max frame: 8 MiB; max fragment: 64 KiB.
 
 ---
@@ -697,19 +777,25 @@ Checks:
 - `valgrind --leak-check=full` on the unit suite in CI
   (`meson test --setup=valgrind --suite=unit`); integration runs under
   ASan/LSan.
-- `clang -fsanitize=fuzzer,address` for frame/RTSP/XML parsers; the harnesses
-  land with the parsers they cover (frame in M3, RTSP in M4, HTTP/XML in M7).
-  `tests/fuzz/fuzz_frame.c` compiles the service sources into the harness and
-  runs as the `fuzz` Meson suite (15 s smoke; `FUZZ_SECONDS` tunes it) with a
-  dedicated ten-minute CI job; synthetic seeds live in `tests/fuzz/corpus`.
-- `gcov`/`lcov` coverage report; target >= 80% for protocol/crypto/RTSP. The
-  report is not yet a CI gate: auth/crypto have unit vectors, while the
-  frame/RTSP/XML parsers that dominate the target land in M3/M4/M7.
+- `clang -fsanitize=fuzzer,address` for the frame/RTSP/XML parsers; a
+  harness lands with the parser it covers (frame in M3, RTSP in M4,
+  HTTP/XML in M7). `tests/fuzz/fuzz_frame.c` and `tests/fuzz/fuzz_rtsp.c`
+  compile the service sources into the harness and run as the `fuzz`
+  Meson suite (a 15 s smoke run each; `FUZZ_SECONDS` tunes it) with a
+  dedicated CI job of ten minutes per parser. The Meson test timeout must
+  exceed `FUZZ_SECONDS` (it is 900 s): a longer run is killed and reported
+  as a timeout, which is how the original 600 s job failed. Synthetic
+  seeds live in `tests/fuzz/corpus_frame` and `tests/fuzz/corpus_rtsp`.
+- `gcov`/`lcov` coverage report; target >= 80% for protocol/crypto/RTSP.
+  The report is not yet a CI gate: auth/crypto have unit vectors and the
+  frame and RTSP parsers have unit tests, a loopback server suite, and
+  fuzz harnesses, while the HTTP/XML parsers land in M7.
 - CI runs inside `archlinux:latest` containers on GitHub-hosted runners
-  (GitHub only provides Ubuntu VMs, so the host is not the build environment).
-  The matrix is current Arch GCC and Clang; GCC 14/Clang 18 remain documented
-  minimums but are not CI-gated. An aarch64 cross-build (and QEMU tests, if
-  practical) is still pending.
+  (GitHub only provides Ubuntu VMs, so the host is not the build
+  environment). The matrix is current Arch GCC and Clang; GCC 14/Clang 18
+  remain documented minimums but are not CI-gated. clang-tidy covers
+  `src/*.c` and `src/*/*.c` (the RTSP sources live in a subdirectory). An
+  aarch64 cross-build (and QEMU tests, if practical) is still pending.
 - SPDX license headers are checked in CI. Markdown lint for docs is pending
   (no Markdown linter is packaged for the CI container yet).
 
@@ -744,11 +830,12 @@ where practical and may use standard `assert()` and callbacks.
    can return an error to its caller, giving every failure an explicit
    recovery action. Irrecoverable startup invariants abort with a logged
    message. Service code averages at least two assertions per function
-   (currently >2); `NDEBUG` does not disable them, and selective disabling on
-   a measured hot path requires review justification. The facility is
+   (currently 2.1); `NDEBUG` does not disable them, and selective disabling
+   on a measured hot path requires review justification. The facility is
    implemented with zero assertions of its own so it cannot re-enter itself
-   (rule 1), and pure character classifiers carry none because they have no
-   meaningful Boolean precondition.
+   (rule 1), and pure character classifiers and parameter-free arithmetic
+   helpers (the endian writers, the RTP clock and header accessors) carry
+   none because they have no meaningful Boolean precondition.
 6. **Scope.** Data objects are declared at the smallest scope that works; no
    object is reused for incompatible purposes. No global mutable state except
    the single service instance owned by `main` and the logging configuration
@@ -789,7 +876,7 @@ Conditional-compilation allowlist:
 | `#ifndef`/`#define`/`#endif` include guards | every header | standard boilerplate that prevents multiple inclusion |
 | `_POSIX_C_SOURCE=200809L` feature macro | global compile flag | exposes POSIX declarations under `-std=c23` |
 | `#if defined(__GNUC__)` around the printf-format attribute | `include/v380/log.h` | `format` checking is a compiler extension |
-| checked-arithmetic backend selection (one `#if`) | `include/v380/util.h` (planned; lands with M4) | C23 `<stdckdint.h>` vs compiler builtins for libc portability |
+| checked-arithmetic backend selection (one `#if`) | `include/v380/util.h` | C23 `<stdckdint.h>` vs compiler builtins for libc portability; landed with M4 |
 
 ---
 
@@ -919,6 +1006,18 @@ Conditional-compilation allowlist:
 - RTSP listener, SDP, TCP interleaved and UDP, RTP FU-A, keyframe gating,
   multiple clients, keepalive.
 - Exit: ffprobe/VLC play mock stream; two clients; teardown clean.
+- Done. The mock camera serves a synthetic, decodable 160x90 H.264 clip
+  (`tests/mock/mock_clip.h`) with a non-zero media header. Verified with
+  ffprobe and ffmpeg (the optional `rtsp-ffprobe` test decodes two seconds
+  over both transports with strict error detection), with VLC 3.0 over
+  TCP and UDP (headless decode and remux; the optional `rtsp-vlc` test
+  repeats it and fails on any request the service rejects), with two
+  clients where one
+  leaves early, and with 70 s ffmpeg and VLC sessions that outlive the
+  60 s session timeout. Testing with real players found two defects the
+  in-tree client had missed: a NUL check that rejected a request sharing
+  a read with a binary RTCP frame, and a sender-report timer that was
+  never armed after PLAY.
 
 ### M5 - Audio
 
@@ -1028,7 +1127,9 @@ WantedBy=multi-user.target
 - Password files mode 0600 v380:v380 (or systemd credentials under
   `/run/credentials/...`).
 - Firewall: allow 8554/tcp (RTSP) and 8080/tcp (ONVIF/HTTP) only from the NVR /
-  Frigate host or VPN.
+  Frigate host or VPN. TCP-interleaved clients need nothing else; UDP
+  clients make the server allocate an ephemeral RTP/RTCP port pair
+  (even/odd) per session, which must be reachable from the player.
 - RTSP URL: `rtsp://<host>:8554/cam/<name>/<sd|hd>`.
 
 ### Non-systemd

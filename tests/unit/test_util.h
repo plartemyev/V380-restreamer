@@ -32,6 +32,18 @@ static int t_failed = 0;
         }                                                                      \
     } while (0)
 
+/* The same check for helper functions that return void. It counts as a
+ * failure of the running test: the caller continues, but the run fails. */
+#define CHECKV(cond)                                                           \
+    do {                                                                       \
+        if (!(cond)) {                                                         \
+            fprintf(stderr, "  %s:%d: CHECK failed: %s\n", __FILE__, __LINE__, \
+                    #cond);                                                    \
+            t_failed++;                                                        \
+            return;                                                            \
+        }                                                                      \
+    } while (0)
+
 static int test_report(void)
 {
     printf("%d/%d test cases passed\n", t_cases - t_failed, t_cases);

@@ -1,0 +1,1971 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+
+/* RTSP server (PLAN.md sections 6.2, 10.4 and 11; RFC 2326). The service
+ * routes listener, control-socket, UDP-RTCP, and timer events here; this
+ * module owns the session table and the client send queues. The session,
+ * fan-out, and liveness model is summarized in include/v380/rtsp.h. */
+
+#include "v380/rtsp.h"
+
+#include "v380/assert.h"
+#include "v380/log.h"
+#include "v380/net.h"
+#include "v380/sdp.h"
+#include "v380/util.h"
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+#define V380_RTSP_COMPONENT "rtsp"
+#define V380_RTSP_MAX_ACCEPTS_PER_WAKE 16
+#define V380_RTSP_MAX_READS_PER_WAKE 8
+#define V380_RTSP_MAX_WRITES_PER_WAKE 16
+#define V380_RTSP_MAX_UDP_SENDS_PER_WAKE 256
+#define V380_RTSP_MAX_UDP_RX_PER_WAKE 16
+#define V380_RTSP_UDP_BIND_ATTEMPTS 64
+/* The whole client table, minus nothing: an NVR opening one session per
+ * camera connects in a burst, and every connection beyond the backlog
+ * would stall in a SYN retry instead of being accepted promptly. */
+#define V380_RTSP_LISTEN_BACKLOG 64
+/* Response buffer: status line, headers, and the Content-Base URL. */
+#define V380_RTSP_RESP_MAX 512
+#define V380_RTSP_PUBLIC                                                       \
+    "OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN, GET_PARAMETER, "                \
+    "SET_PARAMETER"
+
+typedef enum {
+    V380_RTSP_FLUSH_OK = 0,
+    V380_RTSP_FLUSH_ERROR /* the socket failed; the client is unusable */
+} flush_err;
+
+typedef enum {
+    V380_RTSP_ENQ_OK = 0, /* the whole access unit is queued */
+    V380_RTSP_ENQ_FULL,   /* queue or pool cannot hold it */
+    V380_RTSP_ENQ_BAD     /* not Annex-B, or a reservation was wrong */
+} enq_err;
+
+typedef enum {
+    V380_RTSP_STEP_OK = 0, /* input consumed; continue */
+    V380_RTSP_STEP_MORE,   /* a partial frame or head; wait for input */
+    V380_RTSP_STEP_CLOSED  /* the client was closed; stop */
+} step_result;
+
+typedef struct {
+    char buf[V380_RTSP_RESP_MAX];
+    size_t len;
+} v380_rtsp_msg;
+
+/* Mutual calls between lifecycle, queue, and timer helpers. None of them
+ * calls back into its callers, so the call graph stays acyclic. */
+static void client_close(v380_rtsp_server *rs, uint32_t idx, v380_loop *loop,
+                         const char *reason);
+static void flush(v380_rtsp_server *rs, uint32_t idx, v380_loop *loop);
+static void client_schedule(v380_rtsp_server *rs, uint32_t idx,
+                            v380_loop *loop);
+static void complete_describe(v380_rtsp_server *rs, uint32_t id,
+                              v380_loop *loop);
+static void respond_simple(v380_rtsp_server *rs, uint32_t idx, v380_loop *loop,
+                           const v380_rtsp_request *req, unsigned code,
+                           const char *reason);
+
+/* --- time ------------------------------------------------------------------
+ */
+
+/* Monotonic microseconds; 0 on the (unreachable after boot) clock
+ * failure, the same recovery the camera module uses. */
+static uint64_t now_us(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    if (!V380_ASSERT((ts.tv_sec >= 0) && (ts.tv_nsec >= 0))) {
+        return 0;
+    }
+    return ((uint64_t)ts.tv_sec * 1000000u) + ((uint64_t)ts.tv_nsec / 1000u);
+}
+
+static uint64_t now_ms(void)
+{
+    return now_us() / 1000u;
+}
+
+/* Wall-clock milliseconds since the Unix epoch, for RTCP NTP timestamps. */
+static uint64_t ntp_ms(void)
+{
+    struct timespec ts;
+    if ((clock_gettime(CLOCK_REALTIME, &ts) != 0) ||
+        !V380_ASSERT(ts.tv_sec >= 0)) {
+        return 0; /* advisory data only: report the epoch */
+    }
+    return ((uint64_t)ts.tv_sec * 1000u) + ((uint64_t)ts.tv_nsec / 1000000u);
+}
+
+static bool is_retry_errno(int err)
+{
+    return (err == EAGAIN) || (err == EWOULDBLOCK) || (err == EINTR);
+}
+
+/* --- chunk pool and media queue ------------------------------------------- */
+
+/* Pure arithmetic: the caller holds an index the pool handed out. */
+static uint8_t *chunk_ptr(const v380_rtsp_server *rs, uint16_t idx)
+{
+    return rs->pool + ((size_t)idx * (size_t)V380_RTSP_CHUNK_SIZE);
+}
+
+static bool pool_take(v380_rtsp_server *rs, uint16_t *idx)
+{
+    if (!V380_ASSERT(rs != NULL) || !V380_ASSERT(idx != NULL) ||
+        !V380_ASSERT(rs->free_count <= V380_RTSP_POOL_CHUNKS)) {
+        return false;
+    }
+    if (rs->free_count == 0u) {
+        return false;
+    }
+    rs->free_count--;
+    *idx = rs->free_chunks[rs->free_count];
+    return true;
+}
+
+static void pool_give(v380_rtsp_server *rs, uint16_t idx)
+{
+    if (!V380_ASSERT(rs != NULL) || !V380_ASSERT(idx < V380_RTSP_POOL_CHUNKS) ||
+        !V380_ASSERT(rs->free_count < V380_RTSP_POOL_CHUNKS)) {
+        return;
+    }
+    rs->free_chunks[rs->free_count] = idx;
+    rs->free_count++;
+}
+
+/* True when the media queue can take wire_bytes without failing halfway:
+ * enough ring slots and pool chunks for the worst case, in which every
+ * chunk is left with less than one frame of slack. */
+static bool media_can_hold(const v380_rtsp_server *rs,
+                           const v380_rtsp_client *c, size_t wire_bytes)
+{
+    if (!V380_ASSERT(rs != NULL) || !V380_ASSERT(c != NULL) ||
+        !V380_ASSERT(c->q_count <= V380_RTSP_QUEUE_CHUNKS)) {
+        return false;
+    }
+    const size_t guaranteed =
+        (size_t)V380_RTSP_CHUNK_SIZE - (size_t)V380_RTP_WIRE_MAX + 1u;
+    size_t worst = (wire_bytes / guaranteed) + 2u;
+    return (((size_t)c->q_count + worst) <= (size_t)V380_RTSP_QUEUE_CHUNKS) &&
+           (rs->free_count >= worst);
+}
+
+/* Appends one interleaved frame (never larger than V380_RTP_WIRE_MAX). */
+static bool media_append(v380_rtsp_server *rs, v380_rtsp_client *c,
+                         const uint8_t *frame, size_t len)
+{
+    if (!V380_ASSERT(c != NULL) || !V380_ASSERT(frame != NULL) ||
+        !V380_ASSERT((len > 0u) && (len <= (size_t)V380_RTP_WIRE_MAX)) ||
+        !V380_ASSERT(c->q_count <= V380_RTSP_QUEUE_CHUNKS)) {
+        return false;
+    }
+    size_t end = 0;
+    bool fits = (c->q_count > 0u) && v380_util_size_add(c->q_used, len, &end) &&
+                (end <= (size_t)V380_RTSP_CHUNK_SIZE);
+    if (!fits) {
+        uint16_t idx = 0;
+        if ((c->q_count >= V380_RTSP_QUEUE_CHUNKS) || !pool_take(rs, &idx)) {
+            return false; /* this client's 8 MiB, or the pool, is used up */
+        }
+        c->q_chunks[(c->q_head + c->q_count) % V380_RTSP_QUEUE_CHUNKS] = idx;
+        c->q_count++;
+        c->q_used = 0u;
+    }
+    uint16_t last =
+        c->q_chunks[(c->q_head + c->q_count - 1u) % V380_RTSP_QUEUE_CHUNKS];
+    if (c->q_bytes == 0u) {
+        c->queued_since_ms = now_ms(); /* the queue went non-empty */
+    }
+    (void)memcpy(chunk_ptr(rs, last) + c->q_used, frame, len);
+    c->q_used += len;
+    c->q_bytes += len;
+    return true;
+}
+
+/* Releases the head chunk once it was sent completely. */
+static void media_pop(v380_rtsp_server *rs, v380_rtsp_client *c)
+{
+    if (!V380_ASSERT((rs != NULL) && (c != NULL)) ||
+        !V380_ASSERT(c->q_count > 0u)) {
+        return; /* nothing queued: a pop would free a chunk twice */
+    }
+    pool_give(rs, c->q_chunks[c->q_head]);
+    c->q_head = (c->q_head + 1u) % V380_RTSP_QUEUE_CHUNKS;
+    c->q_count--;
+    c->q_first = 0u;
+    if (c->q_count == 0u) {
+        c->q_used = 0u;
+    }
+}
+
+/* Drops every queued media chunk of a client and returns the chunks to
+ * the pool: a client that is leaving cannot use them. */
+static void media_drop(v380_rtsp_server *rs, v380_rtsp_client *c)
+{
+    if (!V380_ASSERT((rs != NULL) && (c != NULL)) ||
+        !V380_ASSERT((c->q_count > 0u) || (c->q_bytes == 0u))) {
+        return; /* bytes only exist while a chunk is queued */
+    }
+    while (c->q_count > 0u) {
+        media_pop(rs, c);
+    }
+    /* q_bytes counts the unsent part of the dropped chunks. */
+    c->q_bytes = 0u;
+}
+
+/* Bytes held by the head chunk: only the newest chunk is partly filled. */
+static size_t media_head_used(const v380_rtsp_client *c)
+{
+    if (!V380_ASSERT(c != NULL) || !V380_ASSERT(c->q_count > 0u)) {
+        return 0u; /* callers only ask while a chunk is queued */
+    }
+    return (c->q_count == 1u) ? c->q_used : (size_t)V380_RTSP_CHUNK_SIZE;
+}
+
+static flush_err media_flush_tcp(v380_rtsp_server *rs, v380_rtsp_client *c)
+{
+    if (!V380_ASSERT((rs != NULL) && (c != NULL)) || !V380_ASSERT(c->fd >= 0)) {
+        return V380_RTSP_FLUSH_ERROR;
+    }
+    for (int i = 0; (c->q_count > 0u) && (i < V380_RTSP_MAX_WRITES_PER_WAKE);
+         i++) {
+        size_t used = media_head_used(c);
+        size_t remaining = used - c->q_first;
+        v380_net_err rc = v380_net_write(
+            c->fd, chunk_ptr(rs, c->q_chunks[c->q_head]) + c->q_first,
+            &remaining);
+        if (!V380_ASSERT(remaining <= used)) {
+            return V380_RTSP_FLUSH_ERROR;
+        }
+        size_t sent = (used - c->q_first) - remaining;
+        c->q_first += sent;
+        c->q_bytes -= sent;
+        if (rc == V380_NET_ERROR) {
+            return V380_RTSP_FLUSH_ERROR;
+        }
+        if (c->q_first < used) {
+            return V380_RTSP_FLUSH_OK; /* the socket would block */
+        }
+        media_pop(rs, c);
+    }
+    return V380_RTSP_FLUSH_OK;
+}
+
+static flush_err media_flush_udp(v380_rtsp_server *rs, v380_rtsp_client *c)
+{
+    if (!V380_ASSERT((rs != NULL) && (c != NULL)) ||
+        !V380_ASSERT((c->rtp_fd >= 0) && (c->rtcp_fd >= 0))) {
+        return V380_RTSP_FLUSH_ERROR;
+    }
+    for (int i = 0; (c->q_count > 0u) && (i < V380_RTSP_MAX_UDP_SENDS_PER_WAKE);
+         i++) {
+        size_t used = media_head_used(c);
+        const uint8_t *f = chunk_ptr(rs, c->q_chunks[c->q_head]) + c->q_first;
+        if (!V380_ASSERT((used - c->q_first) >= V380_RTP_INTERLEAVED_HEADER)) {
+            return V380_RTSP_FLUSH_ERROR;
+        }
+        size_t len = (size_t)v380_rtp_frame_len(f);
+        size_t total = V380_RTP_INTERLEAVED_HEADER + len;
+        if (!V380_ASSERT(total <= (used - c->q_first))) {
+            return V380_RTSP_FLUSH_ERROR;
+        }
+        bool rtcp = (v380_rtp_frame_channel(f) == c->rtcp_channel);
+        const struct sockaddr_in *to = rtcp ? &c->rtcp_peer : &c->peer;
+        ssize_t n = sendto(rtcp ? c->rtcp_fd : c->rtp_fd,
+                           f + V380_RTP_INTERLEAVED_HEADER, len, 0,
+                           (const struct sockaddr *)to, sizeof(*to));
+        if (n < 0) {
+            return is_retry_errno(errno) ? V380_RTSP_FLUSH_OK
+                                         : V380_RTSP_FLUSH_ERROR;
+        }
+        /* A datagram is sent whole or not at all. */
+        if (!V380_ASSERT((size_t)n == len)) {
+            return V380_RTSP_FLUSH_ERROR;
+        }
+        c->q_first += total;
+        c->q_bytes -= total;
+        if (c->q_first == used) {
+            media_pop(rs, c);
+        }
+    }
+    return V380_RTSP_FLUSH_OK;
+}
+
+/* --- control queue ---------------------------------------------------------
+ */
+
+static bool ctrl_append(v380_rtsp_client *c, const uint8_t *data, size_t len)
+{
+    if (!V380_ASSERT(c != NULL) || !V380_ASSERT(data != NULL) ||
+        !V380_ASSERT(c->ctrl_len <= sizeof(c->ctrl))) {
+        return false;
+    }
+    size_t end = 0;
+    if (!v380_util_size_add(c->ctrl_len, len, &end) ||
+        (end > sizeof(c->ctrl))) {
+        return false;
+    }
+    (void)memcpy(c->ctrl + c->ctrl_len, data, len);
+    c->ctrl_len = end;
+    return true;
+}
+
+static flush_err ctrl_flush(v380_rtsp_client *c)
+{
+    if (!V380_ASSERT(c != NULL)) {
+        return V380_RTSP_FLUSH_ERROR;
+    }
+    if (c->ctrl_len == 0u) {
+        return V380_RTSP_FLUSH_OK;
+    }
+    size_t remaining = c->ctrl_len;
+    v380_net_err rc = v380_net_write(c->fd, c->ctrl, &remaining);
+    if (!V380_ASSERT(remaining <= c->ctrl_len)) {
+        return V380_RTSP_FLUSH_ERROR;
+    }
+    size_t sent = c->ctrl_len - remaining;
+    if (sent > 0u) {
+        (void)memmove(c->ctrl, c->ctrl + sent, remaining);
+        c->ctrl_len = remaining;
+    }
+    return (rc == V380_NET_ERROR) ? V380_RTSP_FLUSH_ERROR : V380_RTSP_FLUSH_OK;
+}
+
+/* --- responses -------------------------------------------------------------
+ */
+
+/* Appends formatted text; a message that would not fit is reported as
+ * failure so no response is ever sent truncated. */
+static bool msg_printf(v380_rtsp_msg *m, const char *fmt, ...)
+    V380_PRINTF_FMT(2, 3);
+
+static bool msg_printf(v380_rtsp_msg *m, const char *fmt, ...)
+{
+    if (!V380_ASSERT(m != NULL) || !V380_ASSERT(fmt != NULL) ||
+        !V380_ASSERT(m->len < sizeof(m->buf))) {
+        return false;
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(m->buf + m->len, sizeof(m->buf) - m->len, fmt, ap);
+    va_end(ap);
+    if (!V380_ASSERT(n >= 0) || ((size_t)n >= sizeof(m->buf) - m->len)) {
+        return false;
+    }
+    m->len += (size_t)n;
+    return true;
+}
+
+/* Status line and CSeq (a request without CSeq still gets its answer). */
+static bool msg_start(v380_rtsp_msg *m, unsigned code, const char *reason,
+                      const v380_rtsp_request *req)
+{
+    if (!V380_ASSERT(m != NULL) || !V380_ASSERT(reason != NULL) ||
+        !V380_ASSERT(req != NULL)) {
+        return false;
+    }
+    if (!msg_printf(m, "RTSP/1.0 %u %s\r\n", code, reason)) {
+        return false;
+    }
+    return !req->has_cseq || msg_printf(m, "CSeq: %u\r\n", req->cseq);
+}
+
+/* Session header of an established session. */
+static bool msg_session(v380_rtsp_msg *m, const v380_rtsp_client *c)
+{
+    if (!V380_ASSERT((m != NULL) && (c != NULL)) ||
+        !V380_ASSERT(c->session[0] != '\0')) {
+        return false; /* no session was ever established */
+    }
+    return msg_printf(m, "Session: %s;timeout=%u\r\n", c->session,
+                      V380_RTSP_SESSION_TIMEOUT_MS / 1000u);
+}
+
+/* Ends the headers; Content-Length announces the body that follows. */
+static bool msg_end(v380_rtsp_msg *m, size_t body_len)
+{
+    if (!V380_ASSERT(m != NULL)) {
+        return false;
+    }
+    return msg_printf(m, "Content-Length: %zu\r\n\r\n", body_len);
+}
+
+/* Queues one response (head, then body) and starts sending it. A client
+ * whose control queue cannot hold the answer is closed. */
+static void msg_send(v380_rtsp_server *rs, uint32_t idx, v380_loop *loop,
+                     const v380_rtsp_msg *m, const uint8_t *body,
+                     size_t body_len)
+{
+    if (!V380_ASSERT(rs != NULL) || !V380_ASSERT(loop != NULL) ||
+        !V380_ASSERT(idx < V380_RTSP_MAX_CLIENTS) || !V380_ASSERT(m != NULL) ||
+        !V380_ASSERT((body != NULL) || (body_len == 0u))) {
+        return;
+    }
+    v380_rtsp_client *c = &rs->clients[idx];
+    size_t total = 0;
+    if (!v380_util_size_add(m->len, body_len, &total) ||
+        (total > sizeof(c->ctrl)) ||
+        !ctrl_append(c, (const uint8_t *)m->buf, m->len)) {
+        client_close(rs, idx, loop, "response_queue_full");
+        return;
+    }
+    if ((body_len > 0u) && !ctrl_append(c, body, body_len)) {
+        client_close(rs, idx, loop, "response_queue_full");
+        return;
+    }
+    flush(rs, idx, loop);
+}
+
+/* Builds the response to a request that needs no body. */
+static bool msg_simple(v380_rtsp_msg *m, unsigned code, const char *reason,
+                       const v380_rtsp_client *c, const v380_rtsp_request *req)
+{
+    if (!V380_ASSERT((m != NULL) && (c != NULL) && (req != NULL))) {
+        return false;
+    }
+    m->len = 0u;
+    return msg_start(m, code, reason, req) &&
+           (!c->bound || msg_session(m, c)) && msg_end(m, 0u);
+}
+
+/* The response to any request without a body. */
+static void respond_simple(v380_rtsp_server *rs, uint32_t idx, v380_loop *loop,
+                           const v380_rtsp_request *req, unsigned code,
+                           const char *reason)
+{
+    v380_rtsp_msg m;
+    if (!V380_ASSERT((rs != NULL) && (loop != NULL) && (req != NULL)) ||
+        !V380_ASSERT(idx < V380_RTSP_MAX_CLIENTS)) {
+        return;
+    }
+    if (!msg_simple(&m, code, reason, &rs->clients[idx], req)) {
+        client_close(rs, idx, loop, "response_failed");
+        return;
+    }
+    msg_send(rs, idx, loop, &m, NULL, 0u);
+}
+
+/* --- lifecycle -------------------------------------------------------------
+ */
+
+/* Closes one descriptor of a client. A failed close is only logged. */
+static void close_logged(int fd, const char *peer)
+{
+    if ((fd >= 0) && (v380_net_close(fd) != V380_NET_OK)) {
+        v380_log(V380_LOG_DEBUG, V380_RTSP_COMPONENT, "close_failed", "peer=%s",
+                 peer);
+    }
+}
+
+/* Returns a slot to the free state. */
+static void slot_reset(v380_rtsp_client *c)
+{
+    if (!V380_ASSERT(c != NULL)) {
+        return;
+    }
+    (void)memset(c, 0, sizeof(*c));
+    c->fd = -1;
+    c->watch = -1;
+    c->rtcp_fd = -1;
+    c->rtp_fd = -1;
+    c->rtcp_watch = -1;
+    c->timer = -1;
+    c->state = V380_RTSP_CS_FREE;
+}
+
+/* RTCP BYE for a session that was playing (PLAN.md section 11.4). */
+static void send_bye(v380_rtsp_server *rs, v380_rtsp_client *c)
+{
+    if (!V380_ASSERT((rs != NULL) && (c != NULL)) ||
+        !V380_ASSERT(c->state == V380_RTSP_CS_PLAYING)) {
+        return; /* only a playing session was ever sent media */
+    }
+    uint8_t frame[V380_RTP_INTERLEAVED_HEADER + V380_RTCP_BYE_BYTES];
+    v380_rtp_buf b = {frame, sizeof(frame), 0};
+    if (v380_rtp_rtcp_bye(&b, c->ssrc, c->rtcp_channel)) {
+        /* Best effort: a full queue drops the BYE. */
+        (void)media_append(rs, c, frame, b.len);
+    }
+}
+
+static void set_out_interest(v380_rtsp_server *rs, uint32_t idx,
+                             v380_loop *loop, bool want)
+{
+    v380_rtsp_client *c = &rs->clients[idx];
+    if (c->want_out == want) {
+        return;
+    }
+    if (!V380_ASSERT((rs != NULL) && (loop != NULL)) ||
+        !V380_ASSERT(c->watch >= 0) ||
+        (v380_loop_watch_set(loop, c->watch,
+                             want ? (V380_LO_IN | V380_LO_OUT) : V380_LO_IN) !=
+         0)) {
+        client_close(rs, idx, loop, "watch_failed");
+        return;
+    }
+    c->want_out = want;
+}
+
+/* Sends what the sockets take now, responses first (a PLAY answer must
+ * precede the first RTP packet). Closes the client on a socket error. */
+static void flush(v380_rtsp_server *rs, uint32_t idx, v380_loop *loop)
+{
+    if (!V380_ASSERT((rs != NULL) && (loop != NULL)) ||
+        !V380_ASSERT(idx < V380_RTSP_MAX_CLIENTS)) {
+        return;
+    }
+    v380_rtsp_client *c = &rs->clients[idx];
+    bool tcp = (c->transport == V380_RTSP_TR_TCP);
+    /* Media is only ever queued behind a transport. */
+    if (!V380_ASSERT((c->q_count == 0u) ||
+                     (c->transport != V380_RTSP_TR_NONE))) {
+        media_drop(rs, c);
+        client_close(rs, idx, loop, "queue_without_transport");
+        return;
+    }
+    flush_err rc = ctrl_flush(c);
+    if ((rc == V380_RTSP_FLUSH_OK) && (c->q_count > 0u)) {
+        rc = tcp ? media_flush_tcp(rs, c) : media_flush_udp(rs, c);
+    }
+    if (rc != V380_RTSP_FLUSH_OK) {
+        client_close(rs, idx, loop, "send_error");
+        return;
+    }
+    set_out_interest(rs, idx, loop,
+                     (c->ctrl_len > 0u) || (tcp && (c->q_bytes > 0u)));
+}
+
+/* Releases a client slot: RTCP BYE for a playing session, then timer,
+ * watchers, descriptors, and queued chunks. reason names the cause. */
+static void client_close(v380_rtsp_server *rs, uint32_t idx, v380_loop *loop,
+                         const char *reason)
+{
+    if (!V380_ASSERT(rs != NULL) || !V380_ASSERT(loop != NULL) ||
+        !V380_ASSERT(reason != NULL) ||
+        !V380_ASSERT(idx < V380_RTSP_MAX_CLIENTS)) {
+        return;
+    }
+    v380_rtsp_client *c = &rs->clients[idx];
+    if (!V380_ASSERT(c->active)) {
+        return;
+    }
+    bool playing = (c->state == V380_RTSP_CS_PLAYING);
+    bool tcp = (c->transport == V380_RTSP_TR_TCP);
+    if (playing) {
+        send_bye(rs, c);
+        /* Best effort only: the flush results have no recovery path. */
+        (void)ctrl_flush(c);
+        (void)(tcp ? media_flush_tcp(rs, c) : media_flush_udp(rs, c));
+    }
+    if (c->timer >= 0) {
+        v380_loop_timer_cancel(loop, c->timer);
+    }
+    if (c->rtcp_watch >= 0) {
+        v380_loop_unwatch(loop, c->rtcp_watch);
+    }
+    if (c->watch >= 0) {
+        v380_loop_unwatch(loop, c->watch);
+    }
+    close_logged(c->fd, c->peer_ip);
+    close_logged(c->rtp_fd, c->peer_ip);
+    close_logged(c->rtcp_fd, c->peer_ip);
+    media_drop(rs, c);
+    v380_log(playing ? V380_LOG_INFO : V380_LOG_DEBUG, V380_RTSP_COMPONENT,
+             "closed",
+             "client=%u peer=%s reason=%s requests=%llu "
+             "packets=%llu dropped=%llu",
+             idx, c->peer_ip, reason, (unsigned long long)c->requests,
+             (unsigned long long)c->packets, (unsigned long long)c->dropped);
+    slot_reset(c);
+}
+
+/* --- timer -----------------------------------------------------------------
+ */
+
+/* Arms the client timer for the earliest due event: the end of the
+ * DESCRIBE wait, the next sender report, or the session timeout. A client
+ * whose timer cannot be armed is closed instead of staying unwatched. */
+static void client_schedule(v380_rtsp_server *rs, uint32_t idx, v380_loop *loop)
+{
+    if (!V380_ASSERT((rs != NULL) && (loop != NULL)) ||
+        !V380_ASSERT(idx < V380_RTSP_MAX_CLIENTS)) {
+        return;
+    }
+    v380_rtsp_client *c = &rs->clients[idx];
+    if (!V380_ASSERT(c->active)) {
+        return;
+    }
+    if (c->timer >= 0) {
+        v380_loop_timer_cancel(loop, c->timer);
+        c->timer = -1;
+    }
+    uint64_t now = now_ms();
+    uint64_t deadline = c->last_activity_ms + V380_RTSP_SESSION_TIMEOUT_MS;
+    if (c->wait_sdp && (c->sdp_deadline_ms < deadline)) {
+        deadline = c->sdp_deadline_ms;
+    }
+    uint64_t sr = c->last_sr_ms + V380_RTSP_SR_INTERVAL_MS;
+    if ((c->state == V380_RTSP_CS_PLAYING) && (sr < deadline)) {
+        deadline = sr;
+    }
+    uint64_t delay = (deadline > now) ? (deadline - now) : 0u;
+    if (!V380_ASSERT(delay <= (uint64_t)UINT32_MAX)) {
+        delay = V380_RTSP_SESSION_TIMEOUT_MS;
+    }
+    c->timer =
+        v380_loop_timer(loop, (uint32_t)delay, V380_LK_RTSP_TIMER, idx, 0u);
+    if (c->timer < 0) {
+        v380_log(V380_LOG_WARN, V380_RTSP_COMPONENT, "timer_failed",
+                 "client=%u peer=%s errno=%d", idx, c->peer_ip, -c->timer);
+        client_close(rs, idx, loop, "timer_failed");
+    }
+}
+
+static void send_sr(v380_rtsp_server *rs, uint32_t idx, v380_loop *loop)
+{
+    if (!V380_ASSERT((rs != NULL) && (loop != NULL)) ||
+        !V380_ASSERT(idx < V380_RTSP_MAX_CLIENTS)) {
+        return;
+    }
+    v380_rtsp_client *c = &rs->clients[idx];
+    if (!V380_ASSERT(c->state == V380_RTSP_CS_PLAYING)) {
+        return; /* reports describe a stream that is being sent */
+    }
+    uint8_t frame[V380_RTP_INTERLEAVED_HEADER + V380_RTCP_SR_BYTES];
+    v380_rtp_buf b = {frame, sizeof(frame), 0};
+    c->last_sr_ms = now_ms();
+    if (!v380_rtp_rtcp_sr(&b, c->ssrc, c->rtcp_channel, ntp_ms(), c->last_ts,
+                          (uint32_t)c->packets, (uint32_t)c->octets) ||
+        !media_append(rs, c, frame, b.len)) {
+        return; /* advisory traffic: retried at the next interval */
+    }
+    flush(rs, idx, loop);
+}
+
+void v380_rtsp_on_timer(v380_rtsp_server *rs, uint32_t id, v380_loop *loop)
+{
+    if (!V380_ASSERT(rs != NULL) || !V380_ASSERT(loop != NULL) ||
+        !V380_ASSERT(id < V380_RTSP_MAX_CLIENTS)) {
+        return;
+    }
+    v380_rtsp_client *c = &rs->clients[id];
+    if (!V380_ASSERT(c->active)) {
+        return;
+    }
+    c->timer = -1; /* the fired handle is spent */
+    uint64_t now = now_ms();
+    if (c->wait_sdp && (now >= c->sdp_deadline_ms)) {
+        complete_describe(rs, id, loop);
+        if (!rs->clients[id].active) {
+            return;
+        }
+    }
+    if ((now - c->last_activity_ms) >= V380_RTSP_SESSION_TIMEOUT_MS) {
+        v380_log(V380_LOG_INFO, V380_RTSP_COMPONENT, "session_timeout",
+                 "client=%u peer=%s", id, c->peer_ip);
+        client_close(rs, id, loop, "session_timeout");
+        return;
+    }
+    if ((c->state == V380_RTSP_CS_PLAYING) &&
+        ((now - c->last_sr_ms) >= V380_RTSP_SR_INTERVAL_MS)) {
+        send_sr(rs, id, loop);
+        if (!rs->clients[id].active) {
+            return;
+        }
+    }
+    client_schedule(rs, id, loop);
+}
+
+/* --- fan-out ---------------------------------------------------------------
+ */
+
+v380_rtsp_qdec v380_rtsp_queue_decision(uint64_t age_ms, bool keyframe)
+{
+    if (age_ms > (uint64_t)V380_RTSP_SLOW_CLIENT_MS) {
+        return V380_RTSP_Q_SLOW;
+    }
+    if (!keyframe && (age_ms > (uint64_t)V380_RTSP_QUEUE_STALE_MS)) {
+        return V380_RTSP_Q_DROP;
+    }
+    return V380_RTSP_Q_SEND;
+}
+
+/* One single NAL unit packet into the media queue. */
+static bool append_single(v380_rtsp_server *rs, v380_rtsp_client *c,
+                          v380_rtp_stream *s, const uint8_t *nal,
+                          size_t nal_len, bool marker)
+{
+    if (!V380_ASSERT((rs != NULL) && (c != NULL) && (s != NULL) &&
+                     (nal != NULL))) {
+        return false;
+    }
+    uint8_t frame[V380_RTP_WIRE_MAX];
+    v380_rtp_buf b = {frame, sizeof(frame), 0};
+    return v380_rtp_put_single(&b, s, nal, nal_len, marker) &&
+           media_append(rs, c, frame, b.len);
+}
+
+/* Appends the packets of one access unit to the media queue. */
+static bool append_au(v380_rtsp_server *rs, v380_rtsp_client *c,
+                      const uint8_t *au, size_t len, v380_rtp_stream *s)
+{
+    if (!V380_ASSERT((rs != NULL) && (c != NULL) && (s != NULL) &&
+                     (au != NULL))) {
+        return false;
+    }
+    v380_rtp_enc enc;
+    v380_rtp_enc_init(&enc, au, len);
+    for (size_t packets = 0; packets <= len; packets++) {
+        uint8_t frame[V380_RTP_WIRE_MAX];
+        v380_rtp_buf b = {frame, sizeof(frame), 0};
+        v380_rtp_step stp = v380_rtp_next(&enc, &b, s);
+        if (stp == V380_RTP_STEP_DONE) {
+            return true;
+        }
+        /* The space was reserved up front, so anything but a packet here
+         * is a logic error; the caller resynchronizes the client. */
+        if (!V380_ASSERT((stp == V380_RTP_STEP_PACKET) &&
+                         media_append(rs, c, frame, b.len))) {
+            return false;
+        }
+    }
+    return false; /* unreachable: every packet carries at least one byte */
+}
+
+/* Queues one access unit, preceded by the cached SPS/PPS when this is
+ * the client's keyframe and the unit carries no parameter sets. */
+static enq_err enqueue_au(v380_rtsp_server *rs, v380_rtsp_client *c,
+                          const uint8_t *au, size_t len,
+                          const v380_h264_info *info, uint32_t ts)
+{
+    if (!V380_ASSERT(c->camera < V380_CONFIG_MAX_CAMERAS) &&
+        !V380_ASSERT(c->quality < V380_STREAM_COUNT)) {
+        return V380_RTSP_ENQ_BAD;
+    }
+    const v380_camera_stream *st = &rs->cams[c->camera].streams[c->quality];
+    bool params =
+        !c->keyed && !(info->has_sps && info->has_pps) && st->h264.valid;
+    size_t need = 0;
+    size_t prefix = 0;
+    if (!v380_rtp_au_bytes(au, len, &need) ||
+        (params &&
+         (!v380_rtp_params_bytes(st->h264.sps_len, st->h264.pps_len, &prefix) ||
+          !v380_util_size_add(need, prefix, &need)))) {
+        return V380_RTSP_ENQ_BAD;
+    }
+    if (!media_can_hold(rs, c, need)) {
+        return V380_RTSP_ENQ_FULL;
+    }
+    uint32_t before = c->seq;
+    v380_rtp_stream s = {c->ssrc, c->seq, ts, c->rtp_channel};
+    bool ok =
+        !params ||
+        (append_single(rs, c, &s, st->h264.sps, st->h264.sps_len, false) &&
+         append_single(rs, c, &s, st->h264.pps, st->h264.pps_len, false));
+    ok = ok && append_au(rs, c, au, len, &s);
+    c->packets += (uint32_t)(s.seq - before);
+    c->seq = s.seq;
+    if (!ok) {
+        c->keyed = false; /* a partial unit: restart at the next keyframe */
+        return V380_RTSP_ENQ_BAD;
+    }
+    c->octets += len + (params ? st->h264.sps_len + st->h264.pps_len : 0u);
+    c->last_ts = ts;
+    c->keyed = true;
+    return V380_RTSP_ENQ_OK;
+}
+
+static void send_au(v380_rtsp_server *rs, uint32_t idx, v380_loop *loop,
+                    const uint8_t *au, size_t len, const v380_h264_info *info,
+                    bool key, uint32_t ts, uint64_t now)
+{
+    if (!V380_ASSERT((rs != NULL) && (loop != NULL) && (au != NULL) &&
+                     (info != NULL)) ||
+        !V380_ASSERT(idx < V380_RTSP_MAX_CLIENTS)) {
+        return;
+    }
+    v380_rtsp_client *c = &rs->clients[idx];
+    if (!c->keyed && !key) {
+        return; /* keyframe gating: never join mid-GOP */
+    }
+    uint64_t age = (c->q_bytes > 0u) ? (now - c->queued_since_ms) : 0u;
+    v380_rtsp_qdec dec = v380_rtsp_queue_decision(age, key);
+    if (dec == V380_RTSP_Q_DROP) {
+        c->dropped++;
+        return;
+    }
+    if (dec == V380_RTSP_Q_SLOW) {
+        v380_log(V380_LOG_WARN, V380_RTSP_COMPONENT, "client_slow",
+                 "client=%u peer=%s camera=%s queued_ms=%llu", idx, c->peer_ip,
+                 rs->cams[c->camera].cfg->name, (unsigned long long)age);
+        client_close(rs, idx, loop, "client_slow");
+        return;
+    }
+    enq_err rc = enqueue_au(rs, c, au, len, info, ts);
+    if (rc == V380_RTSP_ENQ_OK) {
+        flush(rs, idx, loop);
+        return;
+    }
+    if (!key) {
+        c->dropped++; /* no room for a non-keyframe: lose it, not the client */
+        return;
+    }
+    v380_log(V380_LOG_WARN, V380_RTSP_COMPONENT, "queue_full",
+             "client=%u peer=%s camera=%s bytes=%zu", idx, c->peer_ip,
+             rs->cams[c->camera].cfg->name, len);
+    client_close(rs, idx, loop, "queue_full");
+}
+
+void v380_rtsp_publish(v380_rtsp_server *rs, v380_loop *loop, uint32_t camera,
+                       v380_stream_kind quality, const uint8_t *au, size_t len,
+                       const v380_h264_info *info, bool key_hint)
+{
+    if (!V380_ASSERT(rs != NULL) || !V380_ASSERT(loop != NULL) ||
+        !V380_ASSERT(au != NULL) || !V380_ASSERT(info != NULL) ||
+        !V380_ASSERT(camera < V380_CONFIG_MAX_CAMERAS) ||
+        !V380_ASSERT((quality == V380_STREAM_SD) ||
+                     (quality == V380_STREAM_HD))) {
+        return;
+    }
+    uint64_t us = now_us();
+    uint32_t ts = v380_rtp_ts_from_us(us);
+    bool key = info->has_idr || key_hint;
+    rs->stream_ts[camera][quality] = ts;
+    for (uint32_t idx = 0; idx < V380_RTSP_MAX_CLIENTS; idx++) {
+        v380_rtsp_client *c = &rs->clients[idx];
+        if (!c->active) {
+            continue;
+        }
+        if (c->wait_sdp) {
+            /* Parameter sets just arrived: answer the pending DESCRIBE. */
+            if ((c->sdp_camera == camera) && (c->sdp_quality == quality) &&
+                info->has_sps && info->has_pps) {
+                complete_describe(rs, idx, loop);
+            }
+            continue;
+        }
+        if (!c->bound || (c->camera != camera) ||
+            ((size_t)quality != c->quality) ||
+            (c->state != V380_RTSP_CS_PLAYING)) {
+            continue;
+        }
+        send_au(rs, idx, loop, au, len, info, key, ts, us / 1000u);
+    }
+}
+
+/* --- UDP transport ---------------------------------------------------------
+ */
+
+/* One nonblocking UDP socket bound to bind_net:port (port 0 lets the
+ * kernel choose); *bound receives the actual port. */
+static bool bind_dgram(uint32_t bind_net, uint16_t port, int *fd,
+                       uint16_t *bound)
+{
+    if (!V380_ASSERT(fd != NULL) || !V380_ASSERT(bound != NULL)) {
+        return false;
+    }
+    int s = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (s < 0) {
+        return false;
+    }
+    struct sockaddr_in sa;
+    (void)memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(port);
+    sa.sin_addr.s_addr = bind_net;
+    struct sockaddr_in actual;
+    socklen_t alen = sizeof(actual);
+    if ((bind(s, (const struct sockaddr *)&sa, sizeof(sa)) != 0) ||
+        (getsockname(s, (struct sockaddr *)&actual, &alen) != 0) ||
+        (alen != sizeof(actual))) {
+        /* A failed setup has no recovery path for the descriptor. */
+        (void)v380_net_close(s);
+        return false;
+    }
+    *fd = s;
+    *bound = ntohs(actual.sin_port);
+    return true;
+}
+
+/* Binds the RTP/RTCP socket pair of a UDP transport: RTP on an even port
+ * and RTCP on the next one (RFC 3550 section 11). The kernel does not
+ * guarantee parity for ephemeral ports, so the attempt is bounded. */
+static bool open_udp_pair(uint32_t bind_net, int *rtp_fd, int *rtcp_fd,
+                          uint16_t *port)
+{
+    if (!V380_ASSERT(rtp_fd != NULL) || !V380_ASSERT(rtcp_fd != NULL) ||
+        !V380_ASSERT(port != NULL)) {
+        return false;
+    }
+    for (int attempt = 0; attempt < V380_RTSP_UDP_BIND_ATTEMPTS; attempt++) {
+        int a = -1;
+        uint16_t pa = 0;
+        if (!bind_dgram(bind_net, 0, &a, &pa) || (pa == 0u) ||
+            ((pa & 1u) != 0u)) {
+            close_logged(a, "-");
+            continue;
+        }
+        int b = -1;
+        uint16_t pb = 0;
+        if (!bind_dgram(bind_net, (uint16_t)(pa + 1u), &b, &pb) ||
+            (pb != (uint16_t)(pa + 1u))) {
+            close_logged(a, "-");
+            close_logged(b, "-");
+            continue;
+        }
+        *rtp_fd = a;
+        *rtcp_fd = b;
+        *port = pa;
+        return true;
+    }
+    return false;
+}
+
+/* Releases the UDP socket pair of a client (also when switching to TCP). */
+static void close_udp(v380_rtsp_server *rs, uint32_t idx, v380_loop *loop)
+{
+    if (!V380_ASSERT((rs != NULL) && (loop != NULL)) ||
+        !V380_ASSERT(idx < V380_RTSP_MAX_CLIENTS)) {
+        return;
+    }
+    v380_rtsp_client *c = &rs->clients[idx];
+    if (c->rtcp_watch >= 0) {
+        v380_loop_unwatch(loop, c->rtcp_watch);
+        c->rtcp_watch = -1;
+    }
+    close_logged(c->rtp_fd, c->peer_ip);
+    close_logged(c->rtcp_fd, c->peer_ip);
+    c->rtp_fd = -1;
+    c->rtcp_fd = -1;
+    c->transport = V380_RTSP_TR_NONE;
+}
+
+void v380_rtsp_on_rtcp(v380_rtsp_server *rs, uint32_t id)
+{
+    if (!V380_ASSERT(rs != NULL) || !V380_ASSERT(id < V380_RTSP_MAX_CLIENTS)) {
+        return;
+    }
+    v380_rtsp_client *c = &rs->clients[id];
+    if (!V380_ASSERT(c->active) || !V380_ASSERT(c->rtcp_fd >= 0)) {
+        return;
+    }
+    uint8_t buf[2048];
+    for (int i = 0; i < V380_RTSP_MAX_UDP_RX_PER_WAKE; i++) {
+        ssize_t n = recv(c->rtcp_fd, buf, sizeof(buf), 0);
+        if (n <= 0) {
+            /* EAGAIN, an error, or an empty datagram: none is fatal. */
+            return;
+        }
+        c->rtcp_rx++;
+        c->last_activity_ms = now_ms(); /* receiver reports keep the session */
+    }
+}
+
+/* --- request helpers -------------------------------------------------------
+ */
+
+/* True when the request names a session other than this connection's. A
+ * request without a Session header uses the connection's own session. */
+static bool session_mismatch(const v380_rtsp_client *c,
+                             const v380_rtsp_request *req)
+{
+    if (!V380_ASSERT((c != NULL) && (req != NULL)) ||
+        !V380_ASSERT((req->session.n == 0u) || (req->session.s != NULL))) {
+        return true; /* without a verifiable session, never accept one */
+    }
+    if (req->session.n == 0u) {
+        return false;
+    }
+    return !c->bound || (strlen(c->session) != req->session.n) ||
+           (memcmp(c->session, req->session.s, req->session.n) != 0);
+}
+
+/* Request-rate guard (PLAN.md section 11.5): V380_RTSP_RATE_LIMIT
+ * requests per client inside one window. */
+static bool over_rate_limit(v380_rtsp_client *c)
+{
+    if (!V380_ASSERT(c != NULL)) {
+        return true; /* an unknown client is not served */
+    }
+    uint64_t now = now_ms();
+    if ((now - c->rate_window_ms) >= V380_RTSP_RATE_WINDOW_MS) {
+        c->rate_window_ms = now;
+        c->rate_count = 0;
+    }
+    return ++c->rate_count > V380_RTSP_RATE_LIMIT;
+}
+
+/* Copies the plain authority of the request URL into host; empty when the
+ * URL has none worth echoing. */
+static void request_host(const v380_rtsp_request *req, char *host, size_t cap)
+{
+    v380_rtsp_url url;
+    if (!V380_ASSERT((req != NULL) && (host != NULL) && (cap > 0u))) {
+        return;
+    }
+    host[0] = '\0';
+    /* An empty authority comes back as a null pointer: never copy it. */
+    if (v380_rtsp_parse_url(req->url, &url) && (url.authority.n > 0u) &&
+        V380_ASSERT(url.authority.n < cap)) {
+        (void)memcpy(host, url.authority.s, url.authority.n);
+        host[url.authority.n] = '\0';
+    }
+}
+
+/* Resolves "/cam/<name>/<quality>[/trackID=0]" to a configured camera
+ * stream; false for any other target. */
+static bool find_stream(const v380_rtsp_server *rs, v380_rtsp_span url,
+                        v380_rtsp_url *out, uint32_t *camera)
+{
+    if (!V380_ASSERT(rs != NULL) || !V380_ASSERT(out != NULL) ||
+        !V380_ASSERT(camera != NULL) || !v380_rtsp_parse_url(url, out) ||
+        (out->quality < 0) || (out->has_track && (out->track != 0u))) {
+        return false;
+    }
+    for (size_t i = 0; i < rs->cam_count; i++) {
+        const v380_camera *cam = &rs->cams[i];
+        if ((cam->cfg == NULL) || (strlen(cam->cfg->name) != out->name.n) ||
+            (memcmp(cam->cfg->name, out->name.s, out->name.n) != 0)) {
+            continue;
+        }
+        if (cam->streams[out->quality].configured) {
+            *camera = (uint32_t)i;
+            return true;
+        }
+        return false; /* the camera exists but not in this quality */
+    }
+    return false;
+}
+
+/* The authority of the URLs handed back to the client: the one it used
+ * in its request when that was plain, else the server side of the
+ * connection. */
+static bool authority_of(char *out, size_t cap, const v380_rtsp_server *rs,
+                         const v380_rtsp_client *c, const char *host)
+{
+    if (!V380_ASSERT((out != NULL) && (rs != NULL) && (c != NULL) &&
+                     (host != NULL))) {
+        return false;
+    }
+    int n = (host[0] != '\0')
+                ? snprintf(out, cap, "%s", host)
+                : snprintf(out, cap, "%s:%u", c->local_ip, (unsigned)rs->port);
+    if (!V380_ASSERT((n >= 0) && ((size_t)n < cap))) {
+        return false;
+    }
+    return true;
+}
+
+/* "rtsp://<authority>/cam/<camera>/<quality>/". */
+static bool stream_base(const v380_rtsp_server *rs, uint32_t camera,
+                        v380_stream_kind quality, const char *auth, char *out,
+                        size_t *out_len)
+{
+    const v380_camera *cam = &rs->cams[camera];
+    if (!V380_ASSERT(rs != NULL) ||
+        !V380_ASSERT((auth != NULL) && (auth[0] != '\0')) ||
+        !V380_ASSERT((out != NULL) && (out_len != NULL)) ||
+        !V380_ASSERT(cam->cfg != NULL)) {
+        return false;
+    }
+    int n = snprintf(out, V380_RTSP_URL_MAX, "rtsp://%s/cam/%s/%s/", auth,
+                     cam->cfg->name, v380_stream_name(quality));
+    if (!V380_ASSERT((n >= 0) && ((size_t)n < V380_RTSP_URL_MAX))) {
+        return false;
+    }
+    *out_len = (size_t)n;
+    return true;
+}
+
+/* --- method handlers -------------------------------------------------------
+ */
+
+/* A response without body and one extra header line. */
+static void respond_header(v380_rtsp_server *rs, uint32_t idx, v380_loop *loop,
+                           const v380_rtsp_request *req, unsigned code,
+                           const char *reason, const char *name,
+                           const char *value)
+{
+    if (!V380_ASSERT((rs != NULL) && (loop != NULL) && (req != NULL) &&
+                     (name != NULL) && (value != NULL)) ||
+        !V380_ASSERT(idx < V380_RTSP_MAX_CLIENTS)) {
+        return;
+    }
+    v380_rtsp_msg m;
+    m.len = 0u;
+    if (!msg_start(&m, code, reason, req) ||
+        !msg_printf(&m, "%s: %s\r\n", name, value) || !msg_end(&m, 0u)) {
+        client_close(rs, idx, loop, "response_failed");
+        return;
+    }
+    msg_send(rs, idx, loop, &m, NULL, 0u);
+}
+
+/* DESCRIBE answer: the session description of c->sdp_camera/quality. */
+static void respond_describe(v380_rtsp_server *rs, uint32_t id, v380_loop *loop,
+                             const v380_rtsp_request *req)
+{
+    if (!V380_ASSERT((rs != NULL) && (loop != NULL) && (req != NULL)) ||
+        !V380_ASSERT(id < V380_RTSP_MAX_CLIENTS)) {
+        return;
+    }
+    v380_rtsp_client *c = &rs->clients[id];
+    if (!V380_ASSERT(c->sdp_camera < rs->cam_count)) {
+        return; /* no stream was ever selected for this DESCRIBE */
+    }
+    const v380_camera *cam = &rs->cams[c->sdp_camera];
+    const v380_h264_cache *h264 = &cam->streams[c->sdp_quality].h264;
+    char sdp[V380_SDP_MAX];
+    size_t sdp_len = 0;
+    v380_rtsp_msg m;
+    m.len = 0u;
+    v380_sdp_input in;
+    (void)memset(&in, 0, sizeof(in));
+    in.name = cam->cfg->name;
+    in.quality = c->sdp_quality;
+    in.address = c->local_ip;
+    in.h264 = h264;
+    bool ok = v380_sdp_build(&in, sdp, sizeof(sdp), &sdp_len) &&
+              msg_start(&m, 200, "OK", req) &&
+              msg_printf(&m, "Content-Base: %s\r\n", c->sdp_base) &&
+              msg_printf(&m, "Content-Type: application/sdp\r\n") &&
+              msg_end(&m, sdp_len);
+    if (!ok) {
+        respond_simple(rs, id, loop, req, 500, "Internal Server Error");
+        return;
+    }
+    v380_log(V380_LOG_INFO, V380_RTSP_COMPONENT, "describe",
+             "client=%u peer=%s camera=%s stream=%s sprop=%d", id, c->peer_ip,
+             cam->cfg->name, v380_stream_name(c->sdp_quality),
+             h264->valid ? 1 : 0);
+    msg_send(rs, id, loop, &m, (const uint8_t *)sdp, sdp_len);
+}
+
+/* Answers the DESCRIBE that waited for SPS/PPS, with them when they
+ * arrived in time. */
+static void complete_describe(v380_rtsp_server *rs, uint32_t id,
+                              v380_loop *loop)
+{
+    if (!V380_ASSERT((rs != NULL) && (loop != NULL)) ||
+        !V380_ASSERT(id < V380_RTSP_MAX_CLIENTS)) {
+        return;
+    }
+    v380_rtsp_client *c = &rs->clients[id];
+    if (!V380_ASSERT(c->active && c->wait_sdp)) {
+        return; /* nothing is pending on this connection */
+    }
+    v380_rtsp_request req;
+    (void)memset(&req, 0, sizeof(req));
+    req.method = V380_RTSP_M_DESCRIBE;
+    req.has_cseq = c->sdp_has_cseq;
+    req.cseq = c->sdp_cseq;
+    c->wait_sdp = false;
+    respond_describe(rs, id, loop, &req);
+}
+
+static void handle_describe(v380_rtsp_server *rs, uint32_t id, v380_loop *loop,
+                            const v380_rtsp_request *req)
+{
+    if (!V380_ASSERT((rs != NULL) && (loop != NULL) && (req != NULL)) ||
+        !V380_ASSERT(id < V380_RTSP_MAX_CLIENTS)) {
+        return;
+    }
+    v380_rtsp_client *c = &rs->clients[id];
+    v380_rtsp_url url;
+    uint32_t camera = 0;
+    char host[V380_RTSP_AUTHORITY_MAX + 1];
+    char auth[V380_RTSP_AUTHORITY_MAX + 1];
+    size_t base_len = 0;
+    request_host(req, host, sizeof(host));
+    if (!find_stream(rs, req->url, &url, &camera)) {
+        respond_simple(rs, id, loop, req, 404, "Not Found");
+        return;
+    }
+    if (!authority_of(auth, sizeof(auth), rs, c, host) ||
+        !stream_base(rs, camera, (v380_stream_kind)url.quality, auth,
+                     c->sdp_base, &base_len)) {
+        respond_simple(rs, id, loop, req, 500, "Internal Server Error");
+        return;
+    }
+    /* Remember the request: its answer may be deferred. */
+    c->sdp_camera = camera;
+    c->sdp_quality = (v380_stream_kind)url.quality;
+    c->sdp_has_cseq = req->has_cseq;
+    c->sdp_cseq = req->cseq;
+    if (rs->cams[camera].streams[url.quality].h264.valid) {
+        respond_describe(rs, id, loop, req);
+        return;
+    }
+    /* Wait up to 2 s for the parameter sets (PLAN.md section 11.3). */
+    c->wait_sdp = true;
+    c->sdp_deadline_ms = now_ms() + V380_RTSP_SDP_WAIT_MS;
+    client_schedule(rs, id, loop);
+}
+
+/* New session identity: random id, SSRC, and first sequence number. */
+static bool create_session(v380_rtsp_client *c)
+{
+    uint8_t rnd[6];
+    if (!V380_ASSERT(c != NULL)) {
+        return false;
+    }
+    if (v380_crypto_rand_alnum(c->session, V380_RTSP_SESSION_ID_LEN) !=
+        V380_CRYPTO_OK) {
+        return false;
+    }
+    if (v380_crypto_rand_bytes(rnd, sizeof(rnd)) != V380_CRYPTO_OK) {
+        v380_crypto_zero(c->session, sizeof(c->session));
+        return false;
+    }
+    c->ssrc = ((uint32_t)rnd[0] << 24u) | ((uint32_t)rnd[1] << 16u) |
+              ((uint32_t)rnd[2] << 8u) | (uint32_t)rnd[3];
+    c->seq = ((uint32_t)rnd[4] << 8u) | (uint32_t)rnd[5];
+    /* The id is written without its terminator; the slot was zeroed. */
+    return V380_ASSERT(c->session[V380_RTSP_SESSION_ID_LEN] == '\0');
+}
+
+/* Binds, watches, and aims the UDP socket pair at the client's ports. */
+static bool open_udp(v380_rtsp_server *rs, uint32_t idx, v380_loop *loop,
+                     const v380_rtsp_transport_req *tr)
+{
+    if (!V380_ASSERT((rs != NULL) && (loop != NULL) && (tr != NULL)) ||
+        !V380_ASSERT(idx < V380_RTSP_MAX_CLIENTS)) {
+        return false;
+    }
+    v380_rtsp_client *c = &rs->clients[idx];
+    int rtp = -1;
+    int rtcp = -1;
+    uint16_t port = 0;
+    if (!open_udp_pair(rs->bind_net, &rtp, &rtcp, &port)) {
+        return false;
+    }
+    c->rtp_fd = rtp;
+    c->rtcp_fd = rtcp;
+    c->server_port = port;
+    c->peer.sin_port = htons(tr->client_rtp_port); /* the RTP target */
+    c->rtcp_peer = c->peer;
+    c->rtcp_peer.sin_port = htons(tr->client_rtcp_port);
+    /* The channel tag of a queued frame selects its socket. UDP has no
+     * channels on the wire, so two distinct values are all it takes. */
+    c->rtp_channel = 0u;
+    c->rtcp_channel = 1u;
+    c->rtcp_watch =
+        v380_loop_watch(loop, rtcp, V380_LK_RTSP_RTCP, idx, V380_LO_IN);
+    if (c->rtcp_watch < 0) {
+        c->rtcp_watch = -1;
+        close_udp(rs, idx, loop);
+        return false;
+    }
+    c->transport = V380_RTSP_TR_UDP;
+    return true;
+}
+
+/* Applies the requested transport to a session that is not playing yet;
+ * an impossible request is answered here. */
+static bool setup_transport(v380_rtsp_server *rs, uint32_t id, v380_loop *loop,
+                            const v380_rtsp_request *req)
+{
+    if (!V380_ASSERT((rs != NULL) && (loop != NULL) && (req != NULL)) ||
+        !V380_ASSERT(id < V380_RTSP_MAX_CLIENTS)) {
+        return false;
+    }
+    v380_rtsp_client *c = &rs->clients[id];
+    const v380_rtsp_transport_req *tr = &req->transport;
+    if (tr->kind == V380_RTSP_TR_NONE) {
+        respond_simple(rs, id, loop, req, 461, "Unsupported Transport");
+        return false;
+    }
+    close_udp(rs, id, loop);
+    if (tr->kind == V380_RTSP_TR_TCP) {
+        c->transport = V380_RTSP_TR_TCP;
+        c->rtp_channel = tr->rtp_channel;
+        c->rtcp_channel = tr->rtcp_channel;
+        return true;
+    }
+    if (!open_udp(rs, id, loop, tr)) {
+        v380_log(V380_LOG_WARN, V380_RTSP_COMPONENT, "udp_setup_failed",
+                 "client=%u peer=%s", id, c->peer_ip);
+        respond_simple(rs, id, loop, req, 500, "Internal Server Error");
+        return false;
+    }
+    return true;
+}
+
+static const char *transport_name(const v380_rtsp_client *c)
+{
+    if (!V380_ASSERT(c != NULL)) {
+        return "?";
+    }
+    return (c->transport == V380_RTSP_TR_TCP) ? "tcp" : "udp";
+}
+
+static void respond_setup(v380_rtsp_server *rs, uint32_t id, v380_loop *loop,
+                          const v380_rtsp_request *req)
+{
+    if (!V380_ASSERT((rs != NULL) && (loop != NULL) && (req != NULL)) ||
+        !V380_ASSERT(id < V380_RTSP_MAX_CLIENTS)) {
+        return;
+    }
+    v380_rtsp_client *c = &rs->clients[id];
+    v380_rtsp_msg m;
+    m.len = 0u;
+    bool ok = msg_start(&m, 200, "OK", req) && msg_session(&m, c);
+    if (c->transport == V380_RTSP_TR_TCP) {
+        ok = ok && msg_printf(&m,
+                              "Transport: RTP/AVP/TCP;unicast;interleaved="
+                              "%u-%u;ssrc=%08X\r\n",
+                              (unsigned)c->rtp_channel,
+                              (unsigned)c->rtcp_channel, (unsigned)c->ssrc);
+    } else {
+        ok = ok && msg_printf(&m,
+                              "Transport: RTP/AVP;unicast;client_port="
+                              "%u-%u;server_port=%u-%u;ssrc=%08X\r\n",
+                              (unsigned)ntohs(c->peer.sin_port),
+                              (unsigned)ntohs(c->rtcp_peer.sin_port),
+                              (unsigned)c->server_port,
+                              (unsigned)c->server_port + 1u, (unsigned)c->ssrc);
+    }
+    if (!ok || !msg_end(&m, 0u)) {
+        client_close(rs, id, loop, "response_failed");
+        return;
+    }
+    msg_send(rs, id, loop, &m, NULL, 0u);
+}
+
+static void handle_setup(v380_rtsp_server *rs, uint32_t id, v380_loop *loop,
+                         const v380_rtsp_request *req)
+{
+    if (!V380_ASSERT((rs != NULL) && (loop != NULL) && (req != NULL)) ||
+        !V380_ASSERT(id < V380_RTSP_MAX_CLIENTS)) {
+        return;
+    }
+    v380_rtsp_client *c = &rs->clients[id];
+    v380_rtsp_url url;
+    uint32_t camera = 0;
+    if (!find_stream(rs, req->url, &url, &camera)) {
+        respond_simple(rs, id, loop, req, 404, "Not Found");
+        return;
+    }
+    if (session_mismatch(c, req)) {
+        respond_simple(rs, id, loop, req, 454, "Session Not Found");
+        return;
+    }
+    if (c->state == V380_RTSP_CS_PLAYING) {
+        respond_setup(rs, id, loop, req); /* fixed while a stream plays */
+        return;
+    }
+    if (!setup_transport(rs, id, loop, req)) {
+        return;
+    }
+    if (!c->bound && !create_session(c)) {
+        close_udp(rs, id, loop);
+        respond_simple(rs, id, loop, req, 500, "Internal Server Error");
+        return;
+    }
+    c->bound = true;
+    c->camera = camera;
+    c->quality = (size_t)url.quality;
+    c->state = V380_RTSP_CS_READY;
+    v380_log(V380_LOG_INFO, V380_RTSP_COMPONENT, "setup",
+             "client=%u peer=%s camera=%s stream=%s transport=%s", id,
+             c->peer_ip, rs->cams[camera].cfg->name,
+             v380_stream_name((v380_stream_kind)url.quality),
+             transport_name(c));
+    respond_setup(rs, id, loop, req);
+}
+
+/* PLAY answer. The RTP-Info sequence is the client's next packet; the
+ * time is that of the latest access unit published for the stream. */
+static void respond_play(v380_rtsp_server *rs, uint32_t id, v380_loop *loop,
+                         const v380_rtsp_request *req)
+{
+    if (!V380_ASSERT((rs != NULL) && (loop != NULL) && (req != NULL)) ||
+        !V380_ASSERT(id < V380_RTSP_MAX_CLIENTS)) {
+        return;
+    }
+    v380_rtsp_client *c = &rs->clients[id];
+    if (!V380_ASSERT(c->bound && (c->camera < rs->cam_count))) {
+        return; /* the URL names a stream that was never set up */
+    }
+    char host[V380_RTSP_AUTHORITY_MAX + 1];
+    char auth[V380_RTSP_AUTHORITY_MAX + 1];
+    char base[V380_RTSP_URL_MAX];
+    size_t base_len = 0;
+    v380_rtsp_msg m;
+    m.len = 0u;
+    request_host(req, host, sizeof(host));
+    bool ok = authority_of(auth, sizeof(auth), rs, c, host) &&
+              stream_base(rs, c->camera, (v380_stream_kind)c->quality, auth,
+                          base, &base_len) &&
+              msg_start(&m, 200, "OK", req) && msg_session(&m, c) &&
+              msg_printf(&m, "RTP-Info: url=%strackID=0;seq=%u;rtptime=%u\r\n",
+                         base, (unsigned)v380_rtp_seq16(c->seq),
+                         rs->stream_ts[c->camera][c->quality]) &&
+              msg_printf(&m, "Range: npt=now-\r\n") && msg_end(&m, 0u);
+    if (!ok) {
+        client_close(rs, id, loop, "response_failed");
+        return;
+    }
+    msg_send(rs, id, loop, &m, NULL, 0u);
+}
+
+static void handle_play(v380_rtsp_server *rs, uint32_t id, v380_loop *loop,
+                        const v380_rtsp_request *req)
+{
+    if (!V380_ASSERT((rs != NULL) && (loop != NULL) && (req != NULL)) ||
+        !V380_ASSERT(id < V380_RTSP_MAX_CLIENTS)) {
+        return;
+    }
+    v380_rtsp_client *c = &rs->clients[id];
+    if (session_mismatch(c, req)) {
+        respond_simple(rs, id, loop, req, 454, "Session Not Found");
+        return;
+    }
+    if ((c->state != V380_RTSP_CS_READY) &&
+        (c->state != V380_RTSP_CS_PLAYING)) {
+        respond_simple(rs, id, loop, req, 455,
+                       "Method Not Valid in This State");
+        return;
+    }
+    if (c->state == V380_RTSP_CS_READY) {
+        c->state = V380_RTSP_CS_PLAYING;
+        c->keyed = false; /* the first unit must be a keyframe */
+        c->packets = 0u;
+        c->octets = 0u;
+        c->last_sr_ms = now_ms();
+        v380_log(V380_LOG_INFO, V380_RTSP_COMPONENT, "play",
+                 "client=%u peer=%s camera=%s stream=%s transport=%s", id,
+                 c->peer_ip, rs->cams[c->camera].cfg->name,
+                 v380_stream_name((v380_stream_kind)c->quality),
+                 transport_name(c));
+        /* The sender report is due five seconds from now. Scheduling may
+         * close a client whose timer cannot be armed. */
+        client_schedule(rs, id, loop);
+        if (!rs->clients[id].active) {
+            return;
+        }
+    }
+    respond_play(rs, id, loop, req);
+}
+
+static void handle_teardown(v380_rtsp_server *rs, uint32_t id, v380_loop *loop,
+                            const v380_rtsp_request *req)
+{
+    if (!V380_ASSERT((rs != NULL) && (loop != NULL) && (req != NULL)) ||
+        !V380_ASSERT(id < V380_RTSP_MAX_CLIENTS)) {
+        return;
+    }
+    v380_rtsp_client *c = &rs->clients[id];
+    v380_rtsp_msg m;
+    if (session_mismatch(c, req)) {
+        respond_simple(rs, id, loop, req, 454, "Session Not Found");
+        return;
+    }
+    v380_log(
+        (c->state == V380_RTSP_CS_PLAYING) ? V380_LOG_INFO : V380_LOG_DEBUG,
+        V380_RTSP_COMPONENT, "teardown", "client=%u peer=%s", id, c->peer_ip);
+    /* The client is leaving: queued media is of no use to it, and the
+     * answer must not wait behind it on a backed-up connection. */
+    media_drop(rs, c);
+    /* The answer is best effort. A client that closed right after sending
+     * TEARDOWN (VLC stopped by a run-time limit does) is already gone;
+     * the write results have no recovery because the session ends next. */
+    if (msg_simple(&m, 200, "OK", c, req)) {
+        (void)ctrl_append(c, (const uint8_t *)m.buf, m.len);
+        (void)ctrl_flush(c);
+    }
+    client_close(rs, id, loop, "teardown");
+}
+
+/* Requests served while a DESCRIBE answer is still pending: they do not
+ * invalidate that answer. */
+static bool keeps_pending_describe(v380_rtsp_method method)
+{
+    return (method == V380_RTSP_M_OPTIONS) ||
+           (method == V380_RTSP_M_GET_PARAMETER) ||
+           (method == V380_RTSP_M_SET_PARAMETER) ||
+           (method == V380_RTSP_M_TEARDOWN) || (method == V380_RTSP_M_DESCRIBE);
+}
+
+static void handle_request(v380_rtsp_server *rs, uint32_t id, v380_loop *loop,
+                           const v380_rtsp_request *req)
+{
+    if (!V380_ASSERT((rs != NULL) && (loop != NULL) && (req != NULL)) ||
+        !V380_ASSERT(id < V380_RTSP_MAX_CLIENTS)) {
+        return;
+    }
+    v380_rtsp_client *c = &rs->clients[id];
+    if (!V380_ASSERT(c->active)) {
+        return;
+    }
+    c->requests++;
+    if (over_rate_limit(c)) {
+        v380_log(V380_LOG_WARN, V380_RTSP_COMPONENT, "rate_limited",
+                 "client=%u peer=%s", id, c->peer_ip);
+        client_close(rs, id, loop, "rate_limited");
+        return;
+    }
+    c->last_activity_ms = now_ms();
+    if (c->wait_sdp && !keeps_pending_describe(req->method)) {
+        respond_simple(rs, id, loop, req, 503, "Service Unavailable");
+        return;
+    }
+    switch (req->method) {
+    case V380_RTSP_M_OPTIONS:
+        respond_header(rs, id, loop, req, 200, "OK", "Public",
+                       V380_RTSP_PUBLIC);
+        break;
+    case V380_RTSP_M_DESCRIBE:
+        handle_describe(rs, id, loop, req);
+        break;
+    case V380_RTSP_M_SETUP:
+        handle_setup(rs, id, loop, req);
+        break;
+    case V380_RTSP_M_PLAY:
+        handle_play(rs, id, loop, req);
+        break;
+    case V380_RTSP_M_TEARDOWN:
+        handle_teardown(rs, id, loop, req);
+        break;
+    case V380_RTSP_M_GET_PARAMETER:
+    case V380_RTSP_M_SET_PARAMETER:
+        respond_simple(rs, id, loop, req, 200, "OK"); /* keepalive */
+        break;
+    case V380_RTSP_M_UNSUPPORTED:
+        respond_header(rs, id, loop, req, 405, "Method Not Allowed", "Allow",
+                       V380_RTSP_PUBLIC);
+        break;
+    default:
+        /* The method enum is closed; this is unreachable. */
+        if (!V380_ASSERT(false)) {
+            client_close(rs, id, loop, "state_error");
+        }
+        break;
+    }
+}
+
+/* --- receive ---------------------------------------------------------------
+ */
+
+/* One "$" frame from the client. Only interleaved RTCP is expected; any
+ * frame counts as activity and is otherwise ignored (PLAN.md 11.4). */
+static step_result take_frame(v380_rtsp_client *c, size_t *off)
+{
+    if (!V380_ASSERT((c != NULL) && (off != NULL)) ||
+        !V380_ASSERT(*off <= c->rx_len)) {
+        return V380_RTSP_STEP_CLOSED;
+    }
+    size_t avail = c->rx_len - *off;
+    if (avail < V380_RTP_INTERLEAVED_HEADER) {
+        return V380_RTSP_STEP_MORE;
+    }
+    const uint8_t *f = c->rx + *off;
+    size_t len = (size_t)v380_rtp_frame_len(f);
+    if ((V380_RTP_INTERLEAVED_HEADER + len) > avail) {
+        if (len <= V380_RTSP_FRAME_RX_MAX) {
+            return V380_RTSP_STEP_MORE; /* wait for the whole frame */
+        }
+        /* Too large to buffer: drop it as it arrives. */
+        c->skip_left = (uint32_t)len;
+        *off += V380_RTP_INTERLEAVED_HEADER;
+        return V380_RTSP_STEP_OK;
+    }
+    c->rtcp_rx++;
+    c->last_activity_ms = now_ms();
+    *off += V380_RTP_INTERLEAVED_HEADER + len;
+    return V380_RTSP_STEP_OK;
+}
+
+/* One request head. The body is skipped as it arrives: no method of this
+ * server reads one. A malformed request, or one without the CSeq that
+ * RFC 2326 section 12.17 requires, is answered with 400 and the
+ * connection is dropped. */
+static step_result take_request(v380_rtsp_server *rs, uint32_t id,
+                                v380_loop *loop, size_t *off)
+{
+    if (!V380_ASSERT((rs != NULL) && (loop != NULL) && (off != NULL)) ||
+        !V380_ASSERT(id < V380_RTSP_MAX_CLIENTS)) {
+        return V380_RTSP_STEP_CLOSED;
+    }
+    v380_rtsp_client *c = &rs->clients[id];
+    if (!V380_ASSERT(*off <= c->rx_len)) {
+        return V380_RTSP_STEP_CLOSED;
+    }
+    v380_rtsp_request req;
+    v380_rtsp_req_err rc = v380_rtsp_parse_request(
+        (const char *)c->rx + *off, c->rx_len - *off, V380_RTSP_HEAD_MAX, &req);
+    if (rc == V380_RTSP_REQ_PARTIAL) {
+        return V380_RTSP_STEP_MORE;
+    }
+    if ((rc == V380_RTSP_REQ_BAD) || !req.has_cseq) {
+        v380_log(V380_LOG_WARN, V380_RTSP_COMPONENT, "bad_request",
+                 "client=%u peer=%s", id, c->peer_ip);
+        respond_simple(rs, id, loop, &req, 400, "Bad Request");
+        /* The answer may already have closed an unusable client. */
+        if (rs->clients[id].active) {
+            client_close(rs, id, loop, "bad_request");
+        }
+        return V380_RTSP_STEP_CLOSED;
+    }
+    *off += req.head_len;
+    c->skip_left = req.content_length;
+    handle_request(rs, id, loop, &req);
+    return rs->clients[id].active ? V380_RTSP_STEP_OK : V380_RTSP_STEP_CLOSED;
+}
+
+/* Consumes the receive buffer: skipped bytes, interleaved frames, and
+ * request heads. Each iteration takes at least one byte, and the buffer
+ * size bounds the loop (rule 2). */
+static void client_consume(v380_rtsp_server *rs, uint32_t idx, v380_loop *loop)
+{
+    if (!V380_ASSERT((rs != NULL) && (loop != NULL)) ||
+        !V380_ASSERT(idx < V380_RTSP_MAX_CLIENTS)) {
+        return;
+    }
+    v380_rtsp_client *c = &rs->clients[idx];
+    size_t off = 0;
+    for (size_t step = 0; (off < c->rx_len) && (step < sizeof(c->rx)); step++) {
+        if (c->skip_left > 0u) {
+            size_t take = c->rx_len - off;
+            if ((uint32_t)take > c->skip_left) {
+                take = c->skip_left;
+            }
+            c->skip_left -= (uint32_t)take;
+            off += take;
+            continue;
+        }
+        step_result st = (c->rx[off] == V380_RTP_MAGIC)
+                             ? take_frame(c, &off)
+                             : take_request(rs, idx, loop, &off);
+        if (st == V380_RTSP_STEP_CLOSED) {
+            /* The handler closed the client and reset its slot: there is
+             * no receive buffer left to compact. */
+            return;
+        }
+        if (st != V380_RTSP_STEP_OK) {
+            break;
+        }
+    }
+    (void)memmove(c->rx, c->rx + off, c->rx_len - off);
+    c->rx_len -= off;
+}
+
+static void client_read(v380_rtsp_server *rs, uint32_t idx, v380_loop *loop)
+{
+    if (!V380_ASSERT((rs != NULL) && (loop != NULL)) ||
+        !V380_ASSERT(idx < V380_RTSP_MAX_CLIENTS)) {
+        return;
+    }
+    v380_rtsp_client *c = &rs->clients[idx];
+    if (!V380_ASSERT(c->fd >= 0)) {
+        return;
+    }
+    for (int i = 0; i < V380_RTSP_MAX_READS_PER_WAKE; i++) {
+        v380_net_err rc =
+            v380_net_read(c->fd, c->rx, sizeof(c->rx), &c->rx_len);
+        if (rc == V380_NET_ERROR) {
+            client_close(rs, idx, loop, "read_error");
+            return;
+        }
+        client_consume(rs, idx, loop);
+        if (!rs->clients[idx].active) {
+            return;
+        }
+        if (rc == V380_NET_EOF) {
+            client_close(rs, idx, loop, "eof");
+            return;
+        }
+        if (rc == V380_NET_WOULD_BLOCK) {
+            return; /* drained for now */
+        }
+    }
+}
+
+void v380_rtsp_on_event(v380_rtsp_server *rs, uint32_t id, v380_loop *loop,
+                        uint32_t events)
+{
+    if (!V380_ASSERT(rs != NULL) || !V380_ASSERT(loop != NULL) ||
+        !V380_ASSERT(id < V380_RTSP_MAX_CLIENTS)) {
+        return;
+    }
+    v380_rtsp_client *c = &rs->clients[id];
+    if (!V380_ASSERT(c->active)) {
+        return;
+    }
+    /* Pending input is drained before a hangup is acted on, so a request
+     * that arrived with the close (TEARDOWN, then EOF) is still served. */
+    if ((events & V380_LO_IN) != 0u) {
+        client_read(rs, id, loop);
+        if (!rs->clients[id].active) {
+            return;
+        }
+    }
+    if ((events & V380_LO_ERROR) != 0u) {
+        client_close(rs, id, loop, "connection_lost");
+        return;
+    }
+    if ((events & V380_LO_OUT) != 0u) {
+        flush(rs, id, loop);
+    }
+}
+
+/* --- listener --------------------------------------------------------------
+ */
+
+static bool peer_address(const struct sockaddr_in *sin, char *out, size_t cap)
+{
+    if (!V380_ASSERT(sin != NULL) || !V380_ASSERT(out != NULL) ||
+        !V380_ASSERT(cap > 0u)) {
+        return false;
+    }
+    return inet_ntop(AF_INET, &sin->sin_addr, out, (socklen_t)cap) != NULL;
+}
+
+/* Initializes an accepted connection in a free slot. The socket is
+ * closed unchanged when the table or the per-IP cap refuses it. */
+static void client_add(v380_rtsp_server *rs, v380_loop *loop, int fd,
+                       const struct sockaddr_in *peer)
+{
+    if (!V380_ASSERT((rs != NULL) && (loop != NULL) && (peer != NULL)) ||
+        !V380_ASSERT(fd >= 0)) {
+        return;
+    }
+    uint32_t idx = V380_RTSP_MAX_CLIENTS;
+    uint32_t same_ip = 0;
+    for (uint32_t i = 0; i < V380_RTSP_MAX_CLIENTS; i++) {
+        if (!rs->clients[i].active) {
+            if (idx == V380_RTSP_MAX_CLIENTS) {
+                idx = i;
+            }
+        } else if (rs->clients[i].peer.sin_addr.s_addr ==
+                   peer->sin_addr.s_addr) {
+            same_ip++;
+        }
+    }
+    if ((idx == V380_RTSP_MAX_CLIENTS) || (same_ip >= V380_RTSP_MAX_PER_IP)) {
+        v380_log(V380_LOG_DEBUG, V380_RTSP_COMPONENT,
+                 (idx == V380_RTSP_MAX_CLIENTS) ? "table_full" : "per_ip_limit",
+                 "clients=%u per_ip=%u", V380_RTSP_MAX_CLIENTS,
+                 V380_RTSP_MAX_PER_IP);
+        /* A refused descriptor has no recovery path. */
+        (void)v380_net_close(fd);
+        return;
+    }
+    v380_rtsp_client *c = &rs->clients[idx];
+    slot_reset(c);
+    c->active = true;
+    c->fd = fd;
+    c->state = V380_RTSP_CS_NEW;
+    c->peer = *peer;
+    c->last_activity_ms = now_ms();
+    struct sockaddr_in local;
+    socklen_t llen = sizeof(local);
+    if (!peer_address(peer, c->peer_ip, sizeof(c->peer_ip)) ||
+        (getsockname(fd, (struct sockaddr *)&local, &llen) != 0) ||
+        (llen != sizeof(local)) ||
+        !peer_address(&local, c->local_ip, sizeof(c->local_ip))) {
+        client_close(rs, idx, loop, "address_failed");
+        return;
+    }
+    /* Latency over throughput; a failure is not fatal (rule 7). */
+    const int one = 1;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    c->watch = v380_loop_watch(loop, fd, V380_LK_RTSP_CLIENT, idx, V380_LO_IN);
+    if (c->watch < 0) {
+        c->watch = -1;
+        client_close(rs, idx, loop, "watch_failed");
+        return;
+    }
+    client_schedule(rs, idx, loop);
+    /* Without a timer the client was closed instead (already logged). */
+    if (!rs->clients[idx].active) {
+        return;
+    }
+    v380_log(V380_LOG_DEBUG, V380_RTSP_COMPONENT, "accepted",
+             "client=%u peer=%s", idx, c->peer_ip);
+}
+
+/* Makes an accepted socket nonblocking and close-on-exec. POSIX.1-2008
+ * has no accept4(); the service is single-threaded and never forks, so
+ * the short window before the flags are set is harmless. The flag sets
+ * are combined as unsigned values: they are bit masks, not integers. */
+static bool set_socket_flags(int fd)
+{
+    if (!V380_ASSERT(fd >= 0)) {
+        return false;
+    }
+    int fl = fcntl(fd, F_GETFL, 0);
+    int fdfl = fcntl(fd, F_GETFD, 0);
+    if ((fl < 0) || (fdfl < 0)) {
+        return false;
+    }
+    unsigned int flags = (unsigned int)fl | (unsigned int)O_NONBLOCK;
+    unsigned int descriptor_flags =
+        (unsigned int)fdfl | (unsigned int)FD_CLOEXEC;
+    return (fcntl(fd, F_SETFL, (int)flags) == 0) &&
+           (fcntl(fd, F_SETFD, (int)descriptor_flags) == 0);
+}
+
+void v380_rtsp_accept(v380_rtsp_server *rs, v380_loop *loop)
+{
+    if (!V380_ASSERT(rs != NULL) || !V380_ASSERT(loop != NULL) ||
+        !V380_ASSERT(rs->lfd >= 0)) {
+        return;
+    }
+    for (int i = 0; i < V380_RTSP_MAX_ACCEPTS_PER_WAKE; i++) {
+        struct sockaddr_in peer;
+        socklen_t plen = sizeof(peer);
+        int fd = accept(rs->lfd, (struct sockaddr *)&peer, &plen);
+        if (fd < 0) {
+            if (!is_retry_errno(errno)) {
+                v380_log(V380_LOG_WARN, V380_RTSP_COMPONENT, "accept_failed",
+                         "errno=%d", errno);
+            }
+            return;
+        }
+        if ((plen == sizeof(peer)) && set_socket_flags(fd)) {
+            client_add(rs, loop, fd, &peer);
+        } else {
+            /* Not an IPv4 peer, or the flags failed: nothing to serve. */
+            (void)v380_net_close(fd);
+        }
+    }
+}
+
+/* --- startup and shutdown --------------------------------------------------
+ */
+
+/* Binds the nonblocking IPv4 listener; 0 or a negative errno. */
+static int open_listener(v380_rtsp_server *rs, const v380_server_config *cfg)
+{
+    if (!V380_ASSERT((rs != NULL) && (cfg != NULL))) {
+        return -EINVAL;
+    }
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return -errno;
+    }
+    /* A restart right after a stop must not fail on connections that are
+     * still in TIME_WAIT; a failure here is not fatal. */
+    const int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in sa;
+    (void)memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(cfg->rtsp_port);
+    sa.sin_addr.s_addr = cfg->bind_net;
+    if ((bind(fd, (const struct sockaddr *)&sa, sizeof(sa)) != 0) ||
+        (listen(fd, V380_RTSP_LISTEN_BACKLOG) != 0)) {
+        int err = errno;
+        /* A failed setup has no recovery path for the descriptor. */
+        (void)v380_net_close(fd);
+        return -err;
+    }
+    /* Port 0 asks for an ephemeral port; the tests use it. */
+    struct sockaddr_in actual;
+    socklen_t alen = sizeof(actual);
+    if (getsockname(fd, (struct sockaddr *)&actual, &alen) != 0) {
+        int err = errno;
+        (void)v380_net_close(fd);
+        return -err;
+    }
+    rs->lfd = fd;
+    rs->port = ntohs(actual.sin_port);
+    return 0;
+}
+
+int v380_rtsp_init(v380_rtsp_server *rs, v380_loop *loop,
+                   const v380_server_config *cfg, const v380_camera *cams,
+                   size_t cam_count)
+{
+    if (!V380_ASSERT(rs != NULL) || !V380_ASSERT(loop != NULL) ||
+        !V380_ASSERT(cfg != NULL) ||
+        !V380_ASSERT(cam_count <= V380_CONFIG_MAX_CAMERAS) ||
+        !V380_ASSERT((cams != NULL) || (cam_count == 0u))) {
+        return -EINVAL;
+    }
+    (void)memset(rs, 0, sizeof(*rs));
+    rs->cams = cams;
+    rs->cam_count = cam_count;
+    rs->bind_net = cfg->bind_net;
+    rs->lfd = -1;
+    rs->lwatch = -1;
+    for (uint32_t i = 0; i < V380_RTSP_MAX_CLIENTS; i++) {
+        slot_reset(&rs->clients[i]);
+    }
+    /* Startup-only allocation (rule 3): the chunk pool behind the client
+     * media queues; pages are committed only as data reaches them. */
+    rs->pool =
+        calloc((size_t)V380_RTSP_POOL_CHUNKS, (size_t)V380_RTSP_CHUNK_SIZE);
+    if (rs->pool == NULL) {
+        v380_log(V380_LOG_ERROR, V380_RTSP_COMPONENT, "pool_alloc_failed",
+                 NULL);
+        return -ENOMEM;
+    }
+    for (uint16_t i = 0; i < V380_RTSP_POOL_CHUNKS; i++) {
+        rs->free_chunks[i] = i;
+    }
+    rs->free_count = V380_RTSP_POOL_CHUNKS;
+    int rc = open_listener(rs, cfg);
+    if (rc == 0) {
+        rs->lwatch = v380_loop_watch(loop, rs->lfd, V380_LK_RTSP_LISTENER, 0u,
+                                     V380_LO_IN);
+        if (rs->lwatch < 0) {
+            rc = rs->lwatch;
+            rs->lwatch = -1;
+        }
+    }
+    if (rc != 0) {
+        close_logged(rs->lfd, "-");
+        rs->lfd = -1;
+        free(rs->pool);
+        rs->pool = NULL;
+        v380_log(V380_LOG_ERROR, V380_RTSP_COMPONENT, "listen_failed",
+                 "bind=%s port=%u errno=%d", cfg->bind,
+                 (unsigned)cfg->rtsp_port, -rc);
+        return rc;
+    }
+    v380_log(V380_LOG_INFO, V380_RTSP_COMPONENT, "listening", "bind=%s port=%u",
+             cfg->bind, (unsigned)rs->port);
+    return 0;
+}
+
+void v380_rtsp_shutdown(v380_rtsp_server *rs, v380_loop *loop)
+{
+    if (!V380_ASSERT(rs != NULL) || !V380_ASSERT(loop != NULL)) {
+        return;
+    }
+    if (rs->lwatch >= 0) {
+        v380_loop_unwatch(loop, rs->lwatch);
+        rs->lwatch = -1;
+    }
+    close_logged(rs->lfd, "-");
+    for (uint32_t i = 0; i < V380_RTSP_MAX_CLIENTS; i++) {
+        if (rs->clients[i].active) {
+            client_close(rs, i, loop, "shutdown");
+        }
+    }
+    free(rs->pool);
+    (void)memset(rs, 0, sizeof(*rs));
+    rs->lfd = -1;
+    rs->lwatch = -1;
+    for (uint32_t i = 0; i < V380_RTSP_MAX_CLIENTS; i++) {
+        slot_reset(&rs->clients[i]);
+    }
+    v380_log(V380_LOG_INFO, V380_RTSP_COMPONENT, "stopped", NULL);
+}

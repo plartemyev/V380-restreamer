@@ -25,6 +25,7 @@
 #include "v380/log.h"
 #include "v380/media_login.h"
 #include "v380/prelogin.h"
+#include "v380/service.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -897,8 +898,12 @@ static void handle_stream_frame(v380_camera *cam, v380_camera_stream *st,
                                                            : "media_short");
         return;
     }
+    /* The access unit starts after the 16-byte media header, which the
+     * strided decryption left untouched at the front of the buffer. */
+    const uint8_t *au = fr->data + V380_FRAME_MEDIA_HEADER_SIZE;
+    size_t au_len = fr->len - V380_FRAME_MEDIA_HEADER_SIZE;
     v380_h264_info info;
-    rc = v380_frame_h264_parse(fr->data, fr->len, &info);
+    rc = v380_frame_h264_parse(au, au_len, &info);
     if (rc != V380_FRAME_OK) {
         frame_dropped(cam, st, "h264");
         return;
@@ -920,6 +925,12 @@ static void handle_stream_frame(v380_camera *cam, v380_camera_stream *st,
                  cam->cfg->name, quality_name(st), fr->type, fr->len,
                  (unsigned)info.nal_count);
     }
+    /* Frame bus: the RTSP subscribers of this stream (no-op without a
+     * running service). The unit is published whole or dropped at each
+     * client; the buffer is reused by the next frame afterwards. */
+    v380_service_publish_frame(
+        cam->index, (v380_stream_kind)st->quality, au, au_len, &info,
+        fr->type == V380_FRAME_TYPE_I);
 }
 
 /* Feeds one socket read-batch through the incremental frame parser. The

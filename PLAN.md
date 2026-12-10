@@ -770,7 +770,15 @@ meson test -C build-asan
 Checks:
 
 - `-std=c23`, `-Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wformat=2
-  -Wundef -Wcast-qual -Wwrite-strings -Werror`.
+  -Wundef -Wcast-qual -Wwrite-strings -Wvla -Walloca -Werror`: the last two
+  make a variable-length array or `alloca` a build error (rule 3).
+- `meson test --suite rules` is the Power-of-Ten gate
+  (`tests/rules/check_rules.py`, section 16.1). It decides from the source
+  text every rule that the text can decide, reads the section 16.1
+  allowlist tables, and fails on a table row that exempts nothing anymore.
+  Its self-test proves on fixtures that each class of violation is
+  reported. CI runs it with every test run and as a named step of the
+  analysis job.
 - `cppcheck` and `clang-tidy` clean (zero findings) on every change;
   `scan-build` periodic (rule 10, §16.1). The reviewed check set lives in
   `.clang-tidy` and runs in CI.
@@ -809,11 +817,14 @@ where practical and may use standard `assert()` and callbacks.
    indirect recursion; heap operations, parsers, and walks are iterative.
    Early error returns are allowed.
 2. **Bounded loops.** Every loop has a statically provable upper bound. Loops
-   draining runtime data (sockets, queues, timer heaps) carry an explicit
-   iteration cap; exceeding the cap is an assertion failure and the enclosing
-   function returns an error. The single documented exception is the reactor's
-   top-level `epoll_wait` loop, which intentionally runs until a shutdown
-   signal; its per-iteration work is bounded.
+   over runtime data carry an explicit cap in the loop header: a bounded
+   buffer length, or a named iteration cap that is reached either as an
+   error return (an overlong line, a signal storm, a random draw that cannot
+   succeed) or as a work budget whose remainder waits for the next wake
+   (timer and socket drains). No `for (;;)` or `while (1)`. The single
+   documented exception is the reactor's top-level `epoll_wait` loop,
+   `while (!loop->stop)`, which intentionally runs until a stop request; its
+   per-iteration work is bounded.
 3. **No dynamic allocation after initialization.** Memory is allocated only
    during startup (config load, pool sizing). Frame pools, queues, and
    connection storage are fixed-capacity structures sized from the §13.3
@@ -822,7 +833,8 @@ where practical and may use standard `assert()` and callbacks.
    owner and a cleanup path; tests run under ASan/LSan. One reviewed
    exception: libcrypto allocates its EVP context internally per call; this
    is acceptable for the one-shot password envelope, while the M3 media path
-   must own and reuse a context per stream (section 9).
+   must own and reuse a context per stream (section 9). The gate lists every
+   function that calls a heap entry point in the allocation table below.
 4. **Function length.** No function exceeds 60 lines (one printed page).
 5. **Assertions.** Service code uses the side-effect-free `V380_ASSERT(cond)`
    facility (defined in `include/v380/assert.h`): on failure it logs file,
@@ -840,12 +852,15 @@ where practical and may use standard `assert()` and callbacks.
    object is reused for incompatible purposes. No global mutable state except
    the single service instance owned by `main` and the logging configuration
    (level and sink), which is set once at startup; the sink setter exists for
-   unit tests.
+   unit tests. The object table below names them for the gate.
 7. **Return values and parameters.** Every non-void return value is checked;
-   deliberate ignores are `(void)`-cast with a one-line justification.
+   deliberate ignores are `(void)`-cast, with a comment where the reason is
+   not evident from the callee (a fill or copy that cannot fail needs none).
    `[[nodiscard]]` on status-returning functions; explicit error enums.
    Every function validates its parameters on entry. No `strcpy`, `sprintf`,
-   `gets`; use bounds-checked helpers. Fixed-width integers everywhere.
+   `gets`; use bounds-checked helpers. Fixed-width integers everywhere. The
+   gate rejects a call statement that discards the result of a callee not
+   known to return `void`.
 8. **Preprocessor.** Only `#include`, include guards, simple object-like
    macros, and the two reviewed function-like macros below; no token pasting,
    no variadic or recursive macros. Conditional compilation is limited to the
@@ -869,14 +884,79 @@ where practical and may use standard `assert()` and callbacks.
     (`cppcheck` or `clang-tidy`) clean at all times. Findings are fixed, not
     silenced, even when the analyzer is wrong: rewrite the construct.
 
-Conditional-compilation allowlist:
+Allowlists. The gate reads the three tables below. A row names one
+exemption; a row that exempts nothing anymore fails the gate as stale, so
+the tables cannot outlive the code.
+
+Conditional compilation (rule 8). Every header opens with the standard
+include-guard boilerplate (`#ifndef`/`#define`/`#endif`), which the gate
+verifies. Any other conditional compilation is limited to this table: the
+`#else` and `#endif` of a listed `#if` belong to it, and `#elif` is never
+allowed. The `_POSIX_C_SOURCE=200809L` feature macro is a compile flag, not
+a directive.
 
 | Directive | Location | Justification |
 |---|---|---|
-| `#ifndef`/`#define`/`#endif` include guards | every header | standard boilerplate that prevents multiple inclusion |
-| `_POSIX_C_SOURCE=200809L` feature macro | global compile flag | exposes POSIX declarations under `-std=c23` |
-| `#if defined(__GNUC__)` around the printf-format attribute | `include/v380/log.h` | `format` checking is a compiler extension |
-| checked-arithmetic backend selection (one `#if`) | `include/v380/util.h` | C23 `<stdckdint.h>` vs compiler builtins for libc portability; landed with M4 |
+| `#if` | `include/v380/log.h` | `format` checking is a compiler extension (`V380_PRINTF_FMT`) |
+| `#if` | `include/v380/util.h` | checked-arithmetic backend: C23 `<stdckdint.h>` vs compiler builtins for libc portability; landed with M4 |
+
+Heap calls (rule 3). A heap entry point may be called only from a function
+in this table. Every row but the last runs at startup or shutdown.
+
+| Function | Location | Justification |
+|---|---|---|
+| `open_config_file` | `src/config.c` | startup: the configuration stream |
+| `v380_config_load` | `src/config.c` | startup: closes the configuration stream |
+| `v380_loop_new` | `src/loop.c` | startup: the reactor and its tables |
+| `v380_loop_free` | `src/loop.c` | shutdown |
+| `v380_camera_init` | `src/camera.c` | startup: frame buffers and one cipher context per stream |
+| `free_frame_pipeline` | `src/camera.c` | shutdown and the init error path |
+| `v380_rtsp_init` | `src/rtsp/rtsp.c` | startup: the client table and the packet pool |
+| `v380_rtsp_shutdown` | `src/rtsp/rtsp.c` | shutdown |
+| `v380_crypto_ecb_new` | `src/crypto.c` | startup: one cipher context per stream |
+| `v380_crypto_ecb_free` | `src/crypto.c` | shutdown |
+| `aes128_ecb` | `src/crypto.c` | the reviewed exception: libcrypto's per-call context for the one-shot password envelope |
+
+Mutable file-scope objects (rule 6).
+
+| Object | Location | Justification |
+|---|---|---|
+| `v380_log_cur_level` | `src/log.c` | the logging configuration (level) |
+| `v380_log_sink` | `src/log.c` | the logging configuration (sink) |
+| `v380_svc` | `src/service.c` | the single service instance |
+
+The gate. `tests/rules/check_rules.py` runs as the `coding-rules` test
+(`meson test --suite rules`). It reads `src/` and `include/` and the tables
+above, and fails on:
+
+- rule 1: `goto`, `setjmp`/`longjmp`, or a cycle in the static call graph
+  (there are no function pointers, so the graph is complete);
+- rule 2: `for (;;)` or `while (1)`, whose header shows no bound;
+- rule 3: a heap entry point of the C library, POSIX or libcrypto called
+  outside the allocation table (VLAs and `alloca` are compiler errors);
+- rule 4: a function longer than 60 lines of code, blank lines and comments
+  not counted;
+- rule 5: an assertion average below two over all functions of `src/` and
+  `include/`;
+- rule 6: a file-scope object without a leading `const` outside the object
+  table;
+- rule 7: a call statement that discards its result unless the callee is
+  known to return `void` (defined in the scanned code or listed in the
+  script as an external void function) or the call is cast to `(void)`;
+- rule 8: a missing include guard, a conditional outside its table, another
+  function-like macro, token pasting, stringizing outside `V380_ASSERT`, a
+  variadic or recursive macro, `#undef` or `#pragma`;
+- rule 9: two adjacent `*` (except `argv` in `main` and `parse_args`), a
+  function-pointer declarator, or a pointer typedef.
+
+What the text cannot decide stays with review: the bounds of conditional
+loops (rule 2), which listed allocation functions may run after startup
+(rule 3), the reason for a `(void)` cast (rule 7), that macros expand into
+complete syntactic units (rule 8), and pointer depth inside expressions
+(rule 9). Rule 10 is the compiler and analyzer gate. The
+`coding-rules-selftest` test proves on the fixtures under
+`tests/rules/fixtures/` that each class of violation is reported and that
+clean neighbours are not.
 
 ---
 
@@ -1067,7 +1147,7 @@ Conditional-compilation allowlist:
 | No RTSP auth in v1 | LAN exposure | Bind/firewall/WireGuard; auth in v1.1 |
 | Clean-room provenance | Legal | Protocol-only inputs, review, attestations, no copied code |
 
-Open questions to resolve before M4:
+Open questions to resolve before M9 (real-camera acceptance):
 
 - Exact password envelope across firmware versions; add more device captures.
 - Whether all models use the 16-byte media header and 64/80 pattern.
@@ -1145,7 +1225,7 @@ WantedBy=multi-user.target
 - GPL-2.0-only license and SPDX headers on every source file.
 - Clean-room provenance documented; no copied/translated prior code.
 - Power-of-Ten rules (§16.1) hold across service code, verified in review
-  and CI.
+  and by the `coding-rules` gate in CI.
 - 4 cameras x SD+HD supported; 8 RTSP clients; 24 h mock soak; 1 h real camera.
 - Auth, prelogin, media login, 303, frame assembly, decryption, H.264 RTSP, PCMA.
 - Reconnect/backoff works through camera resets and network loss.

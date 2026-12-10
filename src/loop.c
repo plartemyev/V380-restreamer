@@ -301,7 +301,10 @@ static void heap_sift_down(v380_loop *l, size_t pos)
     if (!V380_ASSERT(pos < V380_LOOP_MAX_TIMERS)) {
         return;
     }
-    for (;;) {
+    /* Each step moves pos to a child index below heap_n, so a heap of at
+     * most V380_LOOP_MAX_TIMERS entries always settles before the cap
+     * (rule 2). */
+    for (size_t steps = 0; steps < V380_LOOP_MAX_TIMERS; steps++) {
         size_t left = (2 * pos) + 1;
         size_t right = left + 1;
         size_t small = pos;
@@ -359,7 +362,8 @@ static void heap_remove_idx(v380_loop *l, uint16_t idx)
             if (k < l->heap_n) {
                 heap_ent moved = l->heap[l->heap_n];
                 size_t pos = k;
-                for (;;) {
+                /* The same explicit bound as heap_sift_down (rule 2). */
+                for (size_t steps = 0; steps < V380_LOOP_MAX_TIMERS; steps++) {
                     size_t left = (2 * pos) + 1;
                     size_t right = left + 1;
                     size_t small = pos;

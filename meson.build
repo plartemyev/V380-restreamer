@@ -13,12 +13,14 @@ project(
 )
 
 # Strict warning set per PLAN.md section 16; werror is on by default and CI
-# passes -Dwerror=true explicitly as well.
+# passes -Dwerror=true explicitly as well. -Wvla and -Walloca make the rule 3
+# ban on variable-length arrays and alloca() a compiler error.
 add_project_arguments(
   [
     '-D_POSIX_C_SOURCE=200809L',
     '-Wpedantic', '-Wconversion', '-Wshadow',
     '-Wformat=2', '-Wundef', '-Wcast-qual', '-Wwrite-strings',
+    '-Wvla', '-Walloca',
   ],
   language: 'c',
 )

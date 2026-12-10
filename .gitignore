@@ -37,6 +37,9 @@ secrets/
 local.conf
 v380.conf
 
+# Python bytecode (the rule gate is imported by one-off checks)
+__pycache__/
+
 # Editor / OS noise
 .vscode/
 .idea/

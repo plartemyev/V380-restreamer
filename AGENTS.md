@@ -1,0 +1,44 @@
+# V380 Restreamer: notes for coding agents
+
+Project-specific findings. The cross-cutting rules are in the user's global
+`AGENTS.md`; read `README.md`, `CONTRIBUTING.md` and PLAN.md section 16.1
+first.
+
+## Builds and gates
+
+- Build directories: `build` (GCC), `build-clang` (`CC=clang`; also builds
+  the libFuzzer harnesses), `build-asan` (`--buildtype=debug
+  -Db_sanitize=address,undefined`). They are gitignored, and one directory
+  serves one compiler.
+- A full gate pass is `meson test` in all three, then
+  `meson test -C build --setup=valgrind --suite=unit`,
+  `cppcheck --enable=warning,performance,portability --error-exitcode=2
+  --inline-suppr --suppress=missingIncludeSystem -Iinclude src`, and
+  `clang-tidy -p build src/*.c src/*/*.c`.
+- In a non-login shell export
+  `DEBUGINFOD_URLS=https://debuginfod.archlinux.org` first: valgrind needs
+  the debuginfo of Arch's stripped `ld.so`.
+- `meson test --suite rules` is the Power-of-Ten gate. Its exceptions are
+  the tables of PLAN.md section 16.1: add a row with a justification rather
+  than touching the checker, and extend `tests/rules/fixtures` when a check
+  changes.
+- Something on the development host listens on RTSP port 8554. The tests
+  never bind it: each one takes a free port from
+  `rtsp_probe --free-port`. Do the same in a manual run.
+
+## Helper processes
+
+- The mock camera (`tests/mock/mock_camera`) serves one service at a time
+  and blocks while streaming. Record the PIDs of the mock, the service and
+  any player; `wait` only on a PID that was told to exit. A bare `wait`
+  after starting the mock hangs the call until its timeout.
+- Stop leftovers with `kill <pid>` or `pkill -x <exact-name>`: they never
+  exit on their own while streaming.
+
+## Documents
+
+- PLAN.md contains box-drawing diagrams. The `edit` tool cannot match those
+  glyphs: rewrite such regions by line index (see the `opencode-harness`
+  skill), then check `git diff --stat` for an accidental whole-file change.
+- The rule tables of PLAN.md section 16.1 are machine-read by the gate:
+  keep their code spans and three-cell rows exact.

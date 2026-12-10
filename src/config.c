@@ -897,8 +897,11 @@ static line_status read_line(FILE *f, char *buf, size_t cap, size_t *out_len)
         !V380_ASSERT(cap > 0) || !V380_ASSERT(out_len != NULL)) {
         return V380_LSTAT_IO;
     }
-    size_t len = 0;
-    for (;;) {
+    /* At most cap + 1 characters are examined (rule 2): cap are stored,
+     * and the next one only decides between a terminator and an overlong
+     * line. */
+    size_t len;
+    for (len = 0; len <= cap; len++) {
         int c = fgetc(f);
         if (c == EOF) {
             if (ferror(f) != 0) {
@@ -919,7 +922,6 @@ static line_status read_line(FILE *f, char *buf, size_t cap, size_t *out_len)
             return V380_LSTAT_LONG;
         }
         buf[len] = (char)c;
-        len++;
     }
     if ((len > 0) && (buf[len - 1] == '\r')) {
         len--;

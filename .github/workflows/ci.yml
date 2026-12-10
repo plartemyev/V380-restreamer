@@ -26,7 +26,8 @@ jobs:
       - uses: actions/checkout@v7
       - name: SPDX license headers
         run: |
-          missing=$(grep -rL --include='*.c' --include='*.h' --include='*.sh' \
+          missing=$(grep -rL --include='*.c' --include='*.h' --include='*.py' \
+            --include='*.sh' \
             'SPDX-License-Identifier: GPL-2.0-only' src include tests || true)
           if [ -n "$missing" ]; then
             echo "missing SPDX headers:"; echo "$missing"; exit 1
@@ -89,6 +90,10 @@ jobs:
       - name: clang-tidy (zero findings required)
         # src/*/*.c: the RTSP sources live in a subdirectory (PLAN.md 4).
         run: clang-tidy -p build src/*.c src/*/*.c
+      - name: Coding rules (Power-of-Ten gate)
+        # Reads the PLAN.md section 16.1 allowlist tables. Every job that
+        # runs the whole test suite runs it too; the step names it here.
+        run: meson test -C build --suite rules --print-errorlogs
 
   sanitize:
     name: sanitize (asan + ubsan)

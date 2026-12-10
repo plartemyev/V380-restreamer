@@ -39,7 +39,7 @@ tests.
 
 - C23, ISO C plus POSIX.1-2008; Linux target.
 - Build with `-Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wformat=2
-  -Wundef -Wcast-qual -Wwrite-strings -Werror`.
+  -Wundef -Wcast-qual -Wwrite-strings -Wvla -Walloca -Werror`.
 - No VLAs, no `alloca`, no unbounded stack buffers for network data.
 - Use fixed-width integers and `stdckdint.h` for size arithmetic.
 - Check every length and allocation; no silent truncation.
@@ -52,6 +52,11 @@ tests.
 - Follow PLAN.md section 16.1: no `T **` beyond the `argv` chain, at least two
   assertions per function on average, and only the reviewed function-like
   macros (`V380_ASSERT`, `V380_PRINTF_FMT`).
+- `meson test --suite rules` is the coding-rules gate
+  (`tests/rules/check_rules.py`). It decides from the source text the rules
+  the text can decide and reads its exceptions from the tables of PLAN.md
+  section 16.1. A new exception is a row there with a justification; a row
+  that exempts nothing anymore fails the gate as stale.
 - Format with `clang-format` using `.clang-format`; keep includes sorted. The
   tree predates the config and is not mass-reformatted, so apply it to new and
   modified code and keep unrelated formatting out of diffs.
@@ -81,6 +86,11 @@ the VLC test: its client (live555) sends RTCP receiver reports behind its
 requests on the control connection, an interleaving neither the in-tree
 client nor FFmpeg produces, and it is what catches the class of bug
 listed under PLAN.md section 19 (M4).
+
+The gate's own detection power is tested too: `coding-rules-selftest` scans
+`tests/rules/fixtures/`, where a line marked `// Xn` must be reported for
+rule n and an unmarked line must not. A new check lands with the fixture
+lines that prove it.
 
 Real-camera tests are manual and must respect the camera's fragility: no port
 scans, no packet bursts, and short sessions only.

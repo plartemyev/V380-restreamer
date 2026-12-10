@@ -98,6 +98,13 @@ UDP. When `ffprobe` and `ffmpeg` are installed, an additional test has a
 real FFmpeg client play the mock stream over both transports, and when
 `cvlc` is installed another does the same with VLC.
 
+The `rules` suite is the coding-rules gate. `tests/rules/check_rules.py`
+reads `src/` and `include/` for the Power-of-Ten rules (PLAN.md section
+16.1) that the source text can decide (function length, assertion average,
+recursion, heap calls, mutable globals, discarded return values, the
+preprocessor, pointer declarators) and takes its exceptions from the
+allowlist tables of that section.
+
 Sanitizer build:
 
 ```bash

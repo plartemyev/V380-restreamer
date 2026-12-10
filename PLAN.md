@@ -350,7 +350,9 @@ NEW ─> OPTIONS/DESCRIBE ─> SETUP ─> PLAY ─> STREAMING ─> TEARDOWN/EOF
   frame payload capped at 1 MiB per fragment and 8 MiB per assembled frame.
 - All length arithmetic validated through the checked-arithmetic helpers in
   `util` (C23 `stdckdint.h` or compiler builtins behind one flagged macro);
-  no signed/unsigned truncation.
+  the `util` module lands with M4, and until then every length is bounded by
+  validated constants, so no helper call sites exist yet; no signed/unsigned
+  truncation.
 
 ---
 
@@ -787,7 +789,7 @@ Conditional-compilation allowlist:
 | `#ifndef`/`#define`/`#endif` include guards | every header | standard boilerplate that prevents multiple inclusion |
 | `_POSIX_C_SOURCE=200809L` feature macro | global compile flag | exposes POSIX declarations under `-std=c23` |
 | `#if defined(__GNUC__)` around the printf-format attribute | `include/v380/log.h` | `format` checking is a compiler extension |
-| checked-arithmetic backend selection (one `#if`) | `include/v380/util.h` | C23 `<stdckdint.h>` vs compiler builtins for libc portability |
+| checked-arithmetic backend selection (one `#if`) | `include/v380/util.h` (planned; lands with M4) | C23 `<stdckdint.h>` vs compiler builtins for libc portability |
 
 ---
 

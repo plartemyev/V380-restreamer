@@ -61,7 +61,7 @@ Duplicate camera names and duplicate device ids are errors.
   when preceded by whitespace. `#` inside a value without preceding
   whitespace is kept.
 - Both LF and CRLF line endings are accepted.
-- Lines of 1024 bytes or more, embedded NUL bytes, and files with more than
+- Lines longer than 1024 bytes, embedded NUL bytes, and files with more than
   4096 lines are rejected. The config file itself must be a regular file;
   FIFOs and device nodes are rejected without blocking.
 - Decimal fields accept digits only (no sign, no `+`); ports must be in

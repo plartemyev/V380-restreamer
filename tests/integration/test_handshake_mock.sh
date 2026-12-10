@@ -250,15 +250,17 @@ stop_mock
 
 # --- scenario: recovery when the camera starts serving ------------------------
 
-# A fixed port so the failing and the working mock look identical to the
-# already-running service.
-fixed_port=18244
-start_mock "$fixed_port" noprelogin
-write_conf "$fixed_port" sd
+# The failing and the working mock must use the same port so they look
+# identical to the already-running service: take the ephemeral port the
+# first mock bound and hand the same port to the restart instead of
+# hard-coding a port another process may own.
+start_mock 0 noprelogin
+recovery_port=$mock_port
+write_conf "$recovery_port" sd
 start_svc
 wait_log 'event=reconnect.*reason=prelogin_eof'
 stop_mock
-start_mock "$fixed_port" normal
+start_mock "$recovery_port" normal
 wait_log 'event=stream_up camera=front stream=sd width=640'
 check_mock_protocol
 check_no_secrets

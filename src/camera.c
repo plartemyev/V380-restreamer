@@ -77,16 +77,22 @@ static const char *quality_name(const v380_camera_stream *st)
     return v380_stream_name((v380_stream_kind)st->quality);
 }
 
-/* Loop watcher/timer id for this stream: camera index * 2 + quality. */
-static uint32_t slot_of(const v380_camera *cam, const v380_camera_stream *st)
+/* Loop watcher/timer id for this stream (camera index * 2 + quality).
+ * Returns false when st is not one of cam's streams: a programming error
+ * the callers treat as fatal for the loop instead of registering a dead id
+ * whose dispatch events would be dropped, stalling the stream silently. */
+static bool stream_slot(const v380_camera *cam, const v380_camera_stream *st,
+                        uint32_t *slot)
 {
     if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(st != NULL) ||
+        !V380_ASSERT(slot != NULL) ||
         !V380_ASSERT(st >= cam->streams) ||
         !V380_ASSERT(st < (cam->streams + V380_STREAM_COUNT))) {
-        return UINT32_MAX;
+        return false;
     }
-    size_t qi = (size_t)(st - cam->streams);
-    return (cam->index * (uint32_t)V380_STREAM_COUNT) + (uint32_t)qi;
+    *slot = (cam->index * (uint32_t)V380_STREAM_COUNT) +
+            (uint32_t)(st - cam->streams);
+    return true;
 }
 
 /* Log-friendly phase prefix for EOF/error reasons ("auth", "prelogin",
@@ -269,8 +275,12 @@ static void arm_backoff(v380_camera *cam, v380_camera_stream *st,
         !V380_ASSERT(loop != NULL) || !V380_ASSERT(event != NULL)) {
         return;
     }
-    int handle = v380_loop_timer(loop, delay_ms, V380_LK_TIMER,
-                                 slot_of(cam, st), 0);
+    uint32_t slot = 0;
+    if (!stream_slot(cam, st, &slot)) {
+        v380_loop_abort(loop, -EINVAL);
+        return;
+    }
+    int handle = v380_loop_timer(loop, delay_ms, V380_LK_TIMER, slot, 0);
     if (handle < 0) {
         st->timer = -1;
         v380_log(V380_LOG_ERROR, V380_CAM_COMPONENT, "timer_failed",
@@ -366,6 +376,11 @@ static void connect_next(v380_camera *cam, v380_camera_stream *st,
         !V380_ASSERT(loop != NULL) || !V380_ASSERT(st->fd < 0)) {
         return;
     }
+    uint32_t slot = 0;
+    if (!stream_slot(cam, st, &slot)) {
+        v380_loop_abort(loop, -EINVAL);
+        return;
+    }
     int fd = -1;
     if (v380_net_connect_start(cam->cfg->ip_net, cam->cfg->port, &fd) !=
         V380_NET_OK) {
@@ -375,7 +390,7 @@ static void connect_next(v380_camera *cam, v380_camera_stream *st,
         return;
     }
     st->fd = fd;
-    st->watch_slot = v380_loop_watch(loop, fd, V380_LK_CAMERA, slot_of(cam, st),
+    st->watch_slot = v380_loop_watch(loop, fd, V380_LK_CAMERA, slot,
                                      V380_LO_OUT);
     if (st->watch_slot < 0) {
         (void)v380_net_close(fd);
@@ -384,7 +399,7 @@ static void connect_next(v380_camera *cam, v380_camera_stream *st,
         return;
     }
     st->timer = v380_loop_timer(loop, V380_CAM_CONNECT_TIMEOUT_MS,
-                                V380_LK_TIMER, slot_of(cam, st), 0);
+                                V380_LK_TIMER, slot, 0);
     if (st->timer < 0) {
         st->timer = -1;
         enter_backoff(cam, st, loop, "timer_failed");
@@ -419,11 +434,15 @@ static void rearm_timer(v380_camera *cam, v380_camera_stream *st,
         !V380_ASSERT(loop != NULL)) {
         return;
     }
+    uint32_t slot = 0;
+    if (!stream_slot(cam, st, &slot)) {
+        v380_loop_abort(loop, -EINVAL);
+        return;
+    }
     if (st->timer >= 0) {
         v380_loop_timer_cancel(loop, st->timer);
     }
-    st->timer = v380_loop_timer(loop, timeout_ms, V380_LK_TIMER,
-                                slot_of(cam, st), 0);
+    st->timer = v380_loop_timer(loop, timeout_ms, V380_LK_TIMER, slot, 0);
     if (st->timer < 0) {
         st->timer = -1;
         enter_backoff(cam, st, loop, "timer_failed");

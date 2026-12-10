@@ -7,6 +7,7 @@
 #include "v380/config.h"
 #include "v380/log.h"
 #include "v380/loop.h"
+#include "v380/service.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -208,7 +209,6 @@ static int run_service(const v380_config *cfg)
         !V380_ASSERT(cfg->camera_count <= V380_CONFIG_MAX_CAMERAS)) {
         return 1;
     }
-    /* M0 reactor: runs until SIGTERM/SIGINT/SIGHUP; M1 adds camera sessions. */
     v380_loop *loop = v380_loop_new();
     if (loop == NULL) {
         int err = errno;
@@ -222,8 +222,15 @@ static int run_service(const v380_config *cfg)
              (unsigned)cfg->server.http_port, cfg->camera_count,
              cfg->server.always_on ? "always" : "on_demand");
 
+    if (v380_service_init(loop, cfg) != 0) {
+        v380_log(V380_LOG_ERROR, "main", "service_init_failed", NULL);
+        v380_loop_free(loop);
+        return 1;
+    }
+
     int run_rc = v380_loop_run(loop);
     int signo = v380_loop_last_signal(loop);
+    v380_service_shutdown();
     v380_loop_free(loop);
 
     if (run_rc == 0) {

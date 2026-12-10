@@ -1,9 +1,66 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
+/* Event loop unit tests (PLAN.md sections 7, 17): signal shutdown plus the
+ * M1 watcher table and timer heap. The test provides its own stub
+ * v380_service_dispatch (the loop header declares it; the service module is
+ * not linked here), which records the routed events. */
+
 #include "test_util.h"
 #include "v380/loop.h"
 
+#include <fcntl.h>
 #include <signal.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+#define MAX_EVENTS 64
+/* Timer tests bound the wait so a broken loop fails instead of hanging. */
+#define TIMER_DELAY_MS 20
+#define TIMER_TIMEOUT_MS 2000
+
+/* --- dispatch stub ------------------------------------------------------- */
+
+static v380_loop *stub_loop = NULL;
+static int stub_count = 0;
+static v380_loop_kind stub_kind[MAX_EVENTS];
+static uint32_t stub_id[MAX_EVENTS];
+static uint32_t stub_events[MAX_EVENTS];
+
+void v380_service_dispatch(v380_loop_kind kind, uint32_t id, uint32_t events)
+{
+    if (stub_count < MAX_EVENTS) {
+        stub_kind[stub_count] = kind;
+        stub_id[stub_count] = id;
+        stub_events[stub_count] = events;
+        stub_count++;
+    }
+    /* Bounded test runs: the first routed timer stops the loop. */
+    if ((stub_loop != NULL) && (kind == V380_LK_TIMER)) {
+        v380_loop_stop(stub_loop);
+    }
+}
+
+static void reset_stub(v380_loop *l)
+{
+    stub_loop = l;
+    stub_count = 0;
+    (void)memset(stub_kind, 0, sizeof(stub_kind));
+    (void)memset(stub_id, 0, sizeof(stub_id));
+    (void)memset(stub_events, 0, sizeof(stub_events));
+}
+
+static int64_t now_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return ((int64_t)ts.tv_sec * 1000) + (ts.tv_nsec / 1000000);
+}
+
+/* --- signal tests (M0 behavior preserved) -------------------------------- */
 
 static int fresh_loop_state(void)
 {
@@ -18,9 +75,11 @@ static int signal_stop(void)
 {
     v380_loop *l = v380_loop_new();
     CHECK(l != NULL);
+    reset_stub(l);
     CHECK(raise(SIGTERM) == 0);
     CHECK(v380_loop_run(l) == 0);
     CHECK(v380_loop_last_signal(l) == SIGTERM);
+    CHECK(stub_count == 0);
     v380_loop_free(l);
     return 0;
 }
@@ -29,6 +88,7 @@ static int sigint_and_sighup(void)
 {
     v380_loop *l = v380_loop_new();
     CHECK(l != NULL);
+    reset_stub(l);
     CHECK(raise(SIGINT) == 0);
     CHECK(v380_loop_run(l) == 0);
     CHECK(v380_loop_last_signal(l) == SIGINT);
@@ -43,9 +103,123 @@ static int stop_before_run(void)
 {
     v380_loop *l = v380_loop_new();
     CHECK(l != NULL);
+    reset_stub(l);
     v380_loop_stop(l);
     CHECK(v380_loop_run(l) == 0); /* returns without waiting */
     CHECK(v380_loop_last_signal(l) == 0);
+    v380_loop_free(l);
+    return 0;
+}
+
+/* --- watcher table -------------------------------------------------------- */
+
+static int set_nonblocking(int fd)
+{
+    int fl = fcntl(fd, F_GETFL, 0);
+    if ((fl < 0) || (fcntl(fd, F_SETFL, fl | O_NONBLOCK) != 0)) {
+        return -1;
+    }
+    return 0;
+}
+
+static int watcher_socket_event(void)
+{
+    int fds[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    CHECK(set_nonblocking(fds[0]) == 0);
+    CHECK(set_nonblocking(fds[1]) == 0);
+    v380_loop *l = v380_loop_new();
+    CHECK(l != NULL);
+    reset_stub(l);
+    int slot = v380_loop_watch(l, fds[1], V380_LK_CAMERA, 7u, V380_LO_IN);
+    CHECK(slot >= 0);
+    /* MOD on a live slot must succeed. */
+    CHECK(v380_loop_watch_set(l, slot, V380_LO_IN) == 0);
+    CHECK(write(fds[0], "x", 1) == 1);
+    CHECK(raise(SIGINT) == 0); /* bounded run: signalfd stops the loop */
+    CHECK(v380_loop_run(l) == 0);
+    CHECK(stub_count == 1);
+    CHECK(stub_kind[0] == V380_LK_CAMERA);
+    CHECK(stub_id[0] == 7u);
+    CHECK((stub_events[0] & V380_LO_IN) != 0);
+
+    /* After unwatch, the same fd produces no dispatches. */
+    v380_loop_unwatch(l, slot);
+    reset_stub(l);
+    CHECK(write(fds[0], "y", 1) == 1);
+    CHECK(raise(SIGINT) == 0);
+    CHECK(v380_loop_run(l) == 0);
+    CHECK(stub_count == 0);
+    CHECK(v380_loop_last_signal(l) == SIGINT);
+
+    v380_loop_unwatch(l, slot); /* double unwatch is a no-op */
+    CHECK(v380_loop_watch_set(l, slot, V380_LO_IN) != 0); /* invalid slot */
+    (void)close(fds[0]);
+    (void)close(fds[1]);
+    v380_loop_free(l);
+    return 0;
+}
+
+/* --- timers --------------------------------------------------------------- */
+
+static int timer_fires(void)
+{
+    v380_loop *l = v380_loop_new();
+    CHECK(l != NULL);
+    reset_stub(l);
+    int64_t t0 = now_ms();
+    int h = v380_loop_timer(l, TIMER_DELAY_MS, V380_LK_TIMER, 3u, 0);
+    CHECK(h >= 0);
+    CHECK(v380_loop_run(l) == 0);
+    int64_t elapsed = now_ms() - t0;
+    CHECK(stub_count == 1);
+    CHECK(stub_kind[0] == V380_LK_TIMER);
+    CHECK(stub_id[0] == 3u);
+    CHECK((elapsed >= TIMER_DELAY_MS - 5) && (elapsed < TIMER_TIMEOUT_MS));
+    /* Cancelling a fired one-shot handle is a no-op. */
+    v380_loop_timer_cancel(l, h);
+    v380_loop_free(l);
+    return 0;
+}
+
+static int timer_cancel(void)
+{
+    v380_loop *l = v380_loop_new();
+    CHECK(l != NULL);
+    reset_stub(l);
+    int ha = v380_loop_timer(l, TIMER_DELAY_MS, V380_LK_TIMER, 1u, 0);
+    CHECK(ha >= 0);
+    v380_loop_timer_cancel(l, ha);
+    int hb = v380_loop_timer(l, TIMER_DELAY_MS * 2, V380_LK_TIMER, 2u, 0);
+    CHECK(hb >= 0);
+    CHECK(v380_loop_run(l) == 0);
+    CHECK(stub_count == 1);
+    CHECK(stub_id[0] == 2u);
+    /* Stale handles are ignored. */
+    v380_loop_timer_cancel(l, ha);
+    v380_loop_timer_cancel(l, -1);
+    v380_loop_free(l);
+    return 0;
+}
+
+static int timer_periodic(void)
+{
+    v380_loop *l = v380_loop_new();
+    CHECK(l != NULL);
+    reset_stub(l);
+    int h = v380_loop_timer(l, TIMER_DELAY_MS, V380_LK_TIMER, 5u,
+                            TIMER_DELAY_MS);
+    CHECK(h >= 0);
+    /* Watchdog: SIGALRM is not tracked by the loop, so a hung run is
+     * killed by the default disposition instead of blocking forever. */
+    CHECK(alarm(1) == 0);
+    CHECK(v380_loop_run(l) == 0);
+    /* The stub stops at the first timer, so exactly one dispatch happened
+     * even though the timer is periodic. */
+    CHECK(stub_count == 1);
+    CHECK(stub_id[0] == 5u);
+    v380_loop_timer_cancel(l, h);
+    CHECK(alarm(0) == 1); /* cancel the hard bound */
     v380_loop_free(l);
     return 0;
 }
@@ -56,5 +230,9 @@ int main(void)
     RUN(signal_stop);
     RUN(sigint_and_sighup);
     RUN(stop_before_run);
+    RUN(watcher_socket_event);
+    RUN(timer_fires);
+    RUN(timer_cancel);
+    RUN(timer_periodic);
     return test_report();
 }

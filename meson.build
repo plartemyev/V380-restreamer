@@ -25,6 +25,8 @@ add_project_arguments(
 
 v380_inc = include_directories('include')
 v380_threads = dependency('threads') # pthread_sigmask(3) in the loop
+# AES-128-ECB and random bytes via EVP only (PLAN.md section 9).
+v380_crypto = dependency('libcrypto', version: '>=3.0')
 v380_version_define = '-DV380_VERSION="@0@"'.format(meson.project_version())
 
 subdir('src')

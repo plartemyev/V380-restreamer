@@ -1,9 +1,11 @@
 # Implementation Plan: V380 Restreamer
 
-Status: M0 (repository and skeleton) is implemented; M1 (authentication) is
-next. This document defines the clean-room implementation plan for a pure C23
-Linux service that talks to V380 cameras over the LAN and republishes their
-streams over RTSP/ONVIF without any cloud dependency.
+Status: M0 (repository and skeleton) and M1 (authentication: cmd 1167/1168,
+password envelope, capability decode, result classification, connect/
+timeout/backoff, mock camera) are implemented; M2 (prelogin and media login)
+is next. This document defines the clean-room implementation plan for a pure
+C23 Linux service that talks to V380 cameras over the LAN and republishes
+their streams over RTSP/ONVIF without any cloud dependency.
 
 Normative protocol notes: `docs/PROTOCOL.md`.
 Contributor rules: `CONTRIBUTING.md`.
@@ -548,6 +550,7 @@ stream_mode = on_demand   # on_demand | always
 [camera front]
 id = <device-id>
 ip = 192.0.2.10
+port = 8800
 username = <device-id>
 password_file = /etc/v380-restreamer/front.password
 streams = sd,hd
@@ -561,7 +564,8 @@ streams = hd
 
 - Unknown keys/sections are errors with file/line.
 - Duplicate camera names or IDs are errors.
-- `id` is decimal, 1..2^32-1; `ip` is an IPv4 literal; `streams` is a unique
+- `id` is decimal, 1..2^32-1; `ip` is an IPv4 literal; `port` is the camera
+  LAN command port (1..65535, default 8800); `streams` is a unique
   subset of `sd,hd`.
 - Password file: first line, trimmed CR/LF, 1..48 bytes, no NUL; must be a
   regular file not readable by group/other (for example mode 0600 or 0400).

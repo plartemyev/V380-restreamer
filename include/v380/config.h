@@ -20,6 +20,9 @@
 #define V380_CONFIG_PASSWORD_MAX 48
 #define V380_CONFIG_PATH_MAX 1024
 #define V380_CONFIG_ERROR_MAX 512
+/* Default LAN command port (docs/PROTOCOL.md section 1: "port 8800 (default;
+ * configurable per camera)"). */
+#define V380_CONFIG_CAMERA_PORT_DEFAULT 8800
 
 typedef enum {
     V380_STREAM_SD = 0,
@@ -49,6 +52,7 @@ typedef struct {
     char username[V380_CONFIG_USERNAME_MAX + 1]; /* defaults to id as decimal */
     char ip[16];                                 /* INET_ADDRSTRLEN */
     uint32_t ip_net;                             /* network byte order */
+    uint16_t port;                               /* LAN command port */
     uint32_t id;
     char password_file[V380_CONFIG_PATH_MAX];
     char password[V380_CONFIG_PASSWORD_MAX + 1]; /* secret; zeroize after use */

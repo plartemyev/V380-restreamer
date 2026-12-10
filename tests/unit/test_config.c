@@ -658,6 +658,50 @@ static int error_names(void)
     return 0;
 }
 
+static int camera_port(void)
+{
+    CHECK(write_pw("pw-port", 0600) == 0);
+    /* Default: no port key configured. */
+    static const char def_text[] =
+        "[camera c1]\n"
+        "id = 1\nip = 192.0.2.10\nstreams = sd\npassword_file = " PW_PATH "\n";
+    v380_config cfg;
+    char err[V380_CONFIG_ERROR_MAX];
+    CHECK(load_str(def_text, &cfg, err, sizeof(err)) == V380_CONFIG_OK);
+    CHECK(cfg.cameras[0].port == V380_CONFIG_CAMERA_PORT_DEFAULT);
+
+    /* Explicit values are accepted. */
+    static const char exp_text[] =
+        "[camera c1]\n"
+        "id = 1\nip = 192.0.2.10\nport = 18480\nstreams = sd\n"
+        "password_file = " PW_PATH "\n";
+    CHECK(load_str(exp_text, &cfg, err, sizeof(err)) == V380_CONFIG_OK);
+    CHECK(cfg.cameras[0].port == 18480);
+
+    /* Out-of-range and non-decimal values are rejected. */
+    static const char *const bad[] = {
+        "port = 0\n", "port = 65536\n", "port = 8800x\n", "port = -1\n",
+        "port = \n", "port = 0x88\n",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        char body[256];
+        (void)snprintf(body, sizeof(body),
+                       "id = 1\nip = 192.0.2.10\n%sstreams = sd\n"
+                       "password_file = " PW_PATH "\n",
+                       bad[i]);
+        CHECK(load_cam(body, &cfg, err, sizeof(err)) != V380_CONFIG_OK);
+    }
+
+    /* Duplicate port key is rejected. */
+    static const char dup_text[] =
+        "[camera c1]\n"
+        "id = 1\nip = 192.0.2.10\nport = 8800\nport = 8801\nstreams = sd\n"
+        "password_file = " PW_PATH "\n";
+    CHECK(load_str(dup_text, &cfg, err, sizeof(err)) ==
+          V380_CONFIG_E_DUPLICATE);
+    return 0;
+}
+
 int main(void)
 {
     RUN(ok_full);
@@ -679,6 +723,7 @@ int main(void)
     RUN(line_limit);
     RUN(camera_name_bounds);
     RUN(err_equal_ports);
+    RUN(camera_port);
     RUN(error_names);
     (void)unlink(CFG_PATH);
     (void)unlink(PW_PATH);

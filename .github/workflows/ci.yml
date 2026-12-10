@@ -25,7 +25,7 @@ jobs:
         run: pacman -Syu --noconfirm --needed git ca-certificates
       - uses: actions/checkout@v7
       - name: Install toolchain
-        run: pacman -S --noconfirm --needed meson ninja gcc clang
+        run: pacman -S --noconfirm --needed meson ninja gcc clang openssl
       - name: Setup
         run: meson setup build -Dwerror=true
       - name: Compile
@@ -45,7 +45,7 @@ jobs:
       - name: Install toolchain
         # Arch ships clang-tidy in the clang package (there is no
         # clang-tools-extra package).
-        run: pacman -S --noconfirm --needed meson ninja gcc cppcheck clang
+        run: pacman -S --noconfirm --needed meson ninja gcc cppcheck clang openssl
       - name: Setup
         run: meson setup build -Dwerror=true
       - name: Compile
@@ -70,7 +70,7 @@ jobs:
         run: pacman -Syu --noconfirm --needed git ca-certificates
       - uses: actions/checkout@v7
       - name: Install toolchain
-        run: pacman -S --noconfirm --needed meson ninja gcc
+        run: pacman -S --noconfirm --needed meson ninja gcc openssl
       - name: Setup
         run: >
           meson setup build-asan --buildtype=debug

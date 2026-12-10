@@ -15,6 +15,7 @@ stream_mode = on_demand
 # Synthetic device ID used by the documentation examples.
 id = 12345
 ip = 192.0.2.10
+# port = 8800        # camera LAN command port (default 8800)
 # username defaults to the device ID when omitted
 password_file = /etc/v380-restreamer/front.password
 streams = sd,hd

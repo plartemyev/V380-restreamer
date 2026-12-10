@@ -18,6 +18,7 @@ stream_mode = on_demand
 [camera front]
 id = <device-id>
 ip = 192.0.2.10
+port = 8800
 username = <device-id>
 password_file = /etc/v380-restreamer/front.password
 streams = sd,hd
@@ -44,6 +45,7 @@ or digit; they appear in RTSP URLs and log fields.
 |---|---|---|
 | `id` | decimal, 1..4294967295 | yes |
 | `ip` | IPv4 unicast literal (no DNS; `0.0.0.0` and broadcast rejected) | yes |
+| `port` | decimal, 1..65535 | no; defaults to `8800` |
 | `username` | 1..32 printable ASCII, no spaces | no; defaults to `id` |
 | `password_file` | path, 1..1023 bytes | yes |
 | `streams` | unique subset of `sd,hd`, at least one | yes |

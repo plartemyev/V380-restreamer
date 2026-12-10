@@ -1,0 +1,189 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+
+/* Crypto unit tests (PLAN.md sections 9, 17): the FIPS-197 AES-128
+ * known-answer vector, parameter validation, and the random helpers. The
+ * deterministic password-envelope vector lives in test_auth.c. */
+
+#include "test_util.h"
+#include "v380/crypto.h"
+
+#include <stdio.h>
+#include <string.h>
+
+/* FIPS-197 appendix C.1: AES-128 single-block known answer. */
+static const uint8_t kat_key[16] = { 0x00, 0x01, 0x02, 0x03, 0x04, 0x05,
+                                     0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b,
+                                     0x0c, 0x0d, 0x0e, 0x0f };
+static const uint8_t kat_pt[16] = { 0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
+                                    0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
+                                    0xcc, 0xdd, 0xee, 0xff };
+static const uint8_t kat_ct[16] = { 0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b,
+                                    0x04, 0x30, 0xd8, 0xcd, 0xb7, 0x80,
+                                    0x70, 0xb4, 0xc5, 0x5a };
+
+static int aes_kat(void)
+{
+    uint8_t out[16];
+    uint8_t back[16];
+    CHECK(v380_crypto_aes128_ecb_encrypt(kat_key, kat_pt, sizeof(kat_pt),
+                                         out) == V380_CRYPTO_OK);
+    CHECK(memcmp(out, kat_ct, sizeof(kat_ct)) == 0);
+    CHECK(v380_crypto_aes128_ecb_decrypt(kat_key, out, sizeof(out), back) ==
+          V380_CRYPTO_OK);
+    CHECK(memcmp(back, kat_pt, sizeof(kat_pt)) == 0);
+
+    /* Three aligned blocks: ECB is stateless, so block 2 must equal the
+     * single-block result. */
+    uint8_t pt48[48];
+    uint8_t ct48[48];
+    (void)memcpy(pt48, kat_pt, 16);
+    (void)memcpy(pt48 + 16, kat_pt, 16);
+    (void)memset(pt48 + 32, 0, 16);
+    CHECK(v380_crypto_aes128_ecb_encrypt(kat_key, pt48, sizeof(pt48), ct48) ==
+          V380_CRYPTO_OK);
+    CHECK(memcmp(ct48, kat_ct, 16) == 0);
+    CHECK(memcmp(ct48 + 16, kat_ct, 16) == 0);
+    CHECK(memcmp(ct48 + 32, kat_ct, 16) != 0);
+    return 0;
+}
+
+static int aes_params(void)
+{
+    uint8_t in[32];
+    uint8_t out[32];
+    uint8_t key[16];
+    (void)memset(in, 0, sizeof(in));
+    (void)memset(key, 0, sizeof(key));
+    CHECK(v380_crypto_aes128_ecb_encrypt(key, in, 0, out) ==
+          V380_CRYPTO_E_PARAM);
+    CHECK(v380_crypto_aes128_ecb_encrypt(key, in, 15, out) ==
+          V380_CRYPTO_E_PARAM);
+    CHECK(v380_crypto_aes128_ecb_encrypt(key, in, 17, out) ==
+          V380_CRYPTO_E_PARAM);
+    CHECK(v380_crypto_aes128_ecb_encrypt(key, in, 4097, out) ==
+          V380_CRYPTO_E_PARAM);
+    CHECK(v380_crypto_aes128_ecb_encrypt(NULL, in, 16, out) ==
+          V380_CRYPTO_E_PARAM);
+    CHECK(v380_crypto_aes128_ecb_encrypt(key, NULL, 16, out) ==
+          V380_CRYPTO_E_PARAM);
+    CHECK(v380_crypto_aes128_ecb_encrypt(key, in, 16, NULL) ==
+          V380_CRYPTO_E_PARAM);
+    CHECK(v380_crypto_aes128_ecb_decrypt(key, in, 33, out) ==
+          V380_CRYPTO_E_PARAM);
+    /* The boundary value remains usable; out is caller-sized, so the
+     * 4096-byte case needs full-size buffers. */
+    static uint8_t big_in[4096];
+    static uint8_t big_out[4096];
+    (void)memset(big_in, 0x3c, sizeof(big_in));
+    CHECK(v380_crypto_aes128_ecb_encrypt(key, big_in, sizeof(big_in),
+                                         big_out) == V380_CRYPTO_OK);
+    CHECK(v380_crypto_aes128_ecb_decrypt(key, big_out, sizeof(big_out),
+                                         big_in) == V380_CRYPTO_OK);
+    for (size_t i = 0; i < sizeof(big_in); i++) {
+        CHECK(big_in[i] == 0x3c);
+    }
+    return 0;
+}
+
+static int rand_bytes_differs(void)
+{
+    uint8_t a[32];
+    uint8_t b[32];
+    CHECK(v380_crypto_rand_bytes(a, sizeof(a)) == V380_CRYPTO_OK);
+    CHECK(v380_crypto_rand_bytes(b, sizeof(b)) == V380_CRYPTO_OK);
+    CHECK(memcmp(a, b, sizeof(a)) != 0);
+    CHECK(v380_crypto_rand_bytes(a, 0) == V380_CRYPTO_E_PARAM);
+    CHECK(v380_crypto_rand_bytes(NULL, 4) == V380_CRYPTO_E_PARAM);
+    CHECK(v380_crypto_rand_bytes(a, 4097) == V380_CRYPTO_E_PARAM);
+    return 0;
+}
+
+static int rand_alnum_charset(void)
+{
+    /* Every draw must stay inside [A-Za-z0-9]; several draws must differ. */
+    char a[17];
+    char b[17];
+    for (int round = 0; round < 16; round++) {
+        CHECK(v380_crypto_rand_alnum(a, 16) == V380_CRYPTO_OK);
+        for (size_t i = 0; i < 16; i++) {
+            bool alnum = ((a[i] >= '0') && (a[i] <= '9')) ||
+                         ((a[i] >= 'A') && (a[i] <= 'Z')) ||
+                         ((a[i] >= 'a') && (a[i] <= 'z'));
+            CHECK(alnum);
+        }
+        if (round == 0) {
+            CHECK(v380_crypto_rand_alnum(b, 16) == V380_CRYPTO_OK);
+            CHECK(memcmp(a, b, 16) != 0);
+        }
+    }
+    /* Every alphabet character is reachable within a bounded number of
+     * 16-byte draws (62 chars; coupon collector bound well under 512). */
+    bool seen[62];
+    (void)memset(seen, 0, sizeof(seen));
+    for (int round = 0; round < 512; round++) {
+        char buf[17];
+        CHECK(v380_crypto_rand_alnum(buf, 16) == V380_CRYPTO_OK);
+        for (size_t i = 0; i < 16; i++) {
+            int idx = (buf[i] >= 'a') ? (26 + (buf[i] - 'a'))
+                                      : ((buf[i] >= 'A') ? (buf[i] - 'A')
+                                                         : 52 + (buf[i] - '0'));
+            CHECK((idx >= 0) && (idx < 62));
+            seen[idx] = true;
+        }
+    }
+    for (size_t i = 0; i < 62; i++) {
+        CHECK(seen[i]);
+    }
+    CHECK(v380_crypto_rand_alnum(NULL, 16) == V380_CRYPTO_E_PARAM);
+    CHECK(v380_crypto_rand_alnum(a, 0) == V380_CRYPTO_E_PARAM);
+    CHECK(v380_crypto_rand_alnum(a, 65) == V380_CRYPTO_E_PARAM);
+    return 0;
+}
+
+static int rand_below_bounds(void)
+{
+    uint32_t v = 999u;
+    for (int i = 0; i < 256; i++) {
+        CHECK(v380_crypto_rand_below(7u, &v) == V380_CRYPTO_OK);
+        CHECK(v < 7u);
+    }
+    /* Every residue of a small bound appears within a bounded number of
+     * draws. */
+    bool seen[7];
+    (void)memset(seen, 0, sizeof(seen));
+    for (int i = 0; i < 512; i++) {
+        CHECK(v380_crypto_rand_below(7u, &v) == V380_CRYPTO_OK);
+        seen[v] = true;
+    }
+    for (size_t i = 0; i < 7; i++) {
+        CHECK(seen[i]);
+    }
+    CHECK(v380_crypto_rand_below(1u, &v) == V380_CRYPTO_E_PARAM);
+    CHECK(v380_crypto_rand_below(257u, &v) == V380_CRYPTO_E_PARAM);
+    CHECK(v380_crypto_rand_below(7u, NULL) == V380_CRYPTO_E_PARAM);
+    return 0;
+}
+
+static int zero_wipes(void)
+{
+    uint8_t buf[32];
+    (void)memset(buf, 0xa5, sizeof(buf));
+    v380_crypto_zero(buf, sizeof(buf));
+    for (size_t i = 0; i < sizeof(buf); i++) {
+        CHECK(buf[i] == 0);
+    }
+    v380_crypto_zero(NULL, 4); /* tolerated no-op via assertion guard */
+    v380_crypto_zero(buf, 0);  /* tolerated no-op via assertion guard */
+    return 0;
+}
+
+int main(void)
+{
+    RUN(aes_kat);
+    RUN(aes_params);
+    RUN(rand_bytes_differs);
+    RUN(rand_alnum_charset);
+    RUN(rand_below_bounds);
+    RUN(zero_wipes);
+    return test_report();
+}

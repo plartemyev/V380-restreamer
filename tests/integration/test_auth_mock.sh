@@ -1,0 +1,186 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Integration test: service authentication against the mock camera
+# (PLAN.md sections 17 and 19, M1 acceptance). Scenarios: success, every
+# documented rejection code, a camera-specific code, truncated/aborted
+# responses, the auth-response timeout, and connection refusal with bounded
+# backoff. Every scenario asserts that no secret material appears in the
+# logs. args: <service binary> <mock camera binary>
+
+set -eu
+
+svc=$1
+mock=$2
+base=$(pwd)/auth-work
+pwtext='s3cr3t-PW!'
+svc_pid=0
+mock_pid=0
+
+cleanup() {
+    if [ "$svc_pid" -ne 0 ]; then
+        kill "$svc_pid" >/dev/null 2>&1 || true
+    fi
+    if [ "$mock_pid" -ne 0 ]; then
+        kill "$mock_pid" >/dev/null 2>&1 || true
+    fi
+    rm -rf "$base"
+}
+trap cleanup EXIT INT TERM
+
+rm -rf "$base"
+mkdir -p "$base"
+pw=$base/front.password
+printf '%s\n' "$pwtext" > "$pw"
+chmod 600 "$pw"
+
+fail() {
+    echo "FAIL: $1" >&2
+    exit 1
+}
+
+start_mock() { # $1=result  $2=mode (optional)
+    "$mock" 0 "$1" "${2:-normal}" > "$base/mock.out" 2>&1 &
+    mock_pid=$!
+    i=0
+    while [ $i -lt 50 ]; do
+        if grep -q '^ready ' "$base/mock.out" 2>/dev/null; then
+            break
+        fi
+        i=$((i + 1))
+        sleep 0.1
+    done
+    grep -q '^ready ' "$base/mock.out" || fail "mock did not become ready"
+    mock_port=$(sed -n 's/^ready \([0-9][0-9]*\)$/\1/p' "$base/mock.out")
+    [ -n "$mock_port" ] || fail "mock port not reported"
+}
+
+write_conf() { # $1=camera port
+    printf '[camera front]\nid = 12345\nip = 127.0.0.1\nport = %s\nstreams = sd\npassword_file = %s\n' \
+        "$1" "$pw" > "$base/v380.conf"
+}
+
+start_svc() {
+    : > "$base/svc.log"
+    "$svc" --config "$base/v380.conf" >> "$base/svc.log" 2>&1 &
+    svc_pid=$!
+}
+
+# Terminates the service with SIGTERM and asserts a clean exit.
+stop_svc() {
+    kill -TERM "$svc_pid" 2>/dev/null || fail "service already exited"
+    rc=0
+    wait "$svc_pid" || rc=$?
+    svc_pid=0
+    [ "$rc" -eq 0 ] || fail "service did not exit cleanly (rc=$rc)"
+}
+
+stop_mock() {
+    kill "$mock_pid" >/dev/null 2>&1 || true
+    wait "$mock_pid" 2>/dev/null || true
+    mock_pid=0
+}
+
+wait_log() { # $1=extended regex; bounded to ~15 s
+    i=0
+    while [ $i -lt 150 ]; do
+        if grep -qE -- "$1" "$base/svc.log"; then
+            return 0
+        fi
+        i=$((i + 1))
+        sleep 0.1
+    done
+    fail "timeout waiting for log pattern: $1"
+}
+
+check_no_secrets() {
+    if grep -qF -- "$pwtext" "$base/svc.log"; then
+        fail "password text leaked into the log"
+    fi
+    if grep -qE 'ticket=|envelope=' "$base/svc.log"; then
+        fail "ticket or envelope material logged"
+    fi
+}
+
+# --- scenario: success ----------------------------------------------------
+
+start_mock 1001 normal
+write_conf "$mock_port"
+start_svc
+wait_log 'event=auth_ok'
+grep -q 'channels=1' "$base/svc.log" || fail "channel count not logged"
+grep -q 'audio=1' "$base/svc.log" || fail "audio capability not logged"
+grep -q 'ptz=1' "$base/svc.log" || fail "ptz capability not logged"
+check_no_secrets
+stop_svc
+stop_mock
+
+# --- scenarios: rejection codes -------------------------------------------
+
+for pair in '1011 invalid_username' '1012 invalid_password' \
+    '1018 invalid_device'; do
+    set -- $pair
+    start_mock "$1" normal
+    write_conf "$mock_port"
+    start_svc
+    wait_log "event=auth_rejected.*result=$2"
+    grep -q 'hint=' "$base/svc.log" || fail "no actionable hint for $2"
+    check_no_secrets
+    stop_svc
+    stop_mock
+done
+
+# --- scenario: camera-specific result code (bounded retry) -----------------
+
+start_mock 20017 normal
+write_conf "$mock_port"
+start_svc
+wait_log 'event=auth_error.*result=20017'
+check_no_secrets
+stop_svc
+stop_mock
+
+# --- scenarios: broken responses (EOF mid-auth) -----------------------------
+
+for mode in truncate close; do
+    start_mock 1001 "$mode"
+    write_conf "$mock_port"
+    start_svc
+    wait_log 'event=reconnect.*reason=auth_eof'
+    check_no_secrets
+    stop_svc
+    stop_mock
+done
+
+# --- scenario: auth response timeout (mock answers too late) ----------------
+
+start_mock 1001 delay:8000
+write_conf "$mock_port"
+start_svc
+wait_log 'event=reconnect.*reason=auth_timeout'
+check_no_secrets
+stop_svc
+stop_mock
+
+# --- scenario: connection refused with bounded backoff ----------------------
+
+write_conf 1 # port 1: nothing listens on loopback
+start_svc
+wait_log 'event=reconnect.*(reason=connect_refused|reason=connect_failed)'
+i=0
+while [ $i -lt 50 ]; do # observe ~5 s of retries
+    i=$((i + 1))
+    sleep 0.1
+done
+count=$(grep -c 'event=reconnect.*reason=connect' "$base/svc.log" ||
+    true)
+if [ "$count" -lt 2 ]; then
+    fail "no reconnect attempts observed (count=$count)"
+fi
+if [ "$count" -gt 8 ]; then
+    fail "backoff is not bounded (count=$count in ~5 s)"
+fi
+check_no_secrets
+stop_svc
+
+echo "auth integration tests passed"

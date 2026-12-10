@@ -1,15 +1,20 @@
 v380_lib_sources = files(
   'assert.c',
+  'auth.c',
   'config.c',
+  'crypto.c',
   'log.c',
   'loop.c',
+  'net.c',
+  'camera.c',
+  'service.c',
 )
 
 v380_lib = static_library(
   'v380',
   v380_lib_sources,
   include_directories: v380_inc,
-  dependencies: v380_threads,
+  dependencies: [v380_threads, v380_crypto],
 )
 
 v380_restreamer_exe = executable(
@@ -18,6 +23,6 @@ v380_restreamer_exe = executable(
   include_directories: v380_inc,
   c_args: [v380_version_define],
   link_with: v380_lib,
-  dependencies: v380_threads,
+  dependencies: [v380_threads, v380_crypto],
   install: true,
 )

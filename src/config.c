@@ -52,6 +52,7 @@ typedef struct {
     bool set_stream_mode;
     bool cam_set_id;
     bool cam_set_ip;
+    bool cam_set_port;
     bool cam_set_username;
     bool cam_set_password_file;
     bool cam_set_streams;
@@ -673,6 +674,19 @@ static v380_config_err apply_camera_key(parser_ctx *p, const char *key,
         }
         return V380_CONFIG_OK;
     }
+    if (span_is(key, klen, "port")) {
+        rc = dup_key(p, key, klen, line, &p->cam_set_port);
+        if (rc != V380_CONFIG_OK) {
+            return rc;
+        }
+        uint32_t port = 0;
+        if (!parse_u32_span(val, vlen, 1, 65535, &port)) {
+            set_err(p, line, "port must be a decimal value in 1..65535");
+            return V380_CONFIG_E_VALUE;
+        }
+        cam->port = (uint16_t)port;
+        return V380_CONFIG_OK;
+    }
     if (span_is(key, klen, "username")) {
         rc = dup_key(p, key, klen, line, &p->cam_set_username);
         if (rc != V380_CONFIG_OK) {
@@ -739,11 +753,13 @@ static v380_config_err parse_section(parser_ctx *p, const char *s, size_t n,
         v380_camera_config *cam = &p->cfg->cameras[p->cfg->camera_count];
         (void)memcpy(cam->name, nm.s, nm.n);
         cam->name[nm.n] = '\0';
+        cam->port = V380_CONFIG_CAMERA_PORT_DEFAULT;
         p->cfg->camera_count++;
         p->cam = cam;
         p->in_server = false;
         p->cam_set_id = false;
         p->cam_set_ip = false;
+        p->cam_set_port = false;
         p->cam_set_username = false;
         p->cam_set_password_file = false;
         p->cam_set_streams = false;
@@ -981,6 +997,9 @@ static v380_config_err validate_config(parser_ctx *p)
         if ((cam->ip_net == INADDR_ANY) || (cam->ip_net == INADDR_BROADCAST)) {
             set_cam_err(p, cam, "ip must be a unicast address");
             return V380_CONFIG_E_VALUE;
+        }
+        if (!V380_ASSERT(cam->port != 0)) {
+            return V380_CONFIG_E_SYNTAX;
         }
         if (cam->password_file[0] == '\0') {
             set_cam_err(p, cam, "missing password_file");

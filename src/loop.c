@@ -50,6 +50,7 @@ struct v380_loop {
     int epfd;
     int sigfd;
     bool stop;
+    int stop_rc;
     int last_signal;
     sigset_t saved_mask;
     bool mask_saved;
@@ -364,13 +365,13 @@ static void heap_remove_idx(v380_loop *l, uint16_t idx)
     }
 }
 
-/* Timer handle layout: 6-bit slot (V380_LOOP_MAX_TIMERS <= 64) and 25-bit
- * generation. The generation wraps after ~33 million cancels per slot; a
+/* Timer handle layout: 7-bit slot (V380_LOOP_MAX_TIMERS <= 128) and 24-bit
+ * generation. The generation wraps after ~16.7 million cancels per slot; a
  * wrapped stale handle can then be ignored silently, which is the documented
- * worst case. */
-#define V380_TIMER_SLOT_BITS 6u
-#define V380_TIMER_SLOT_MASK 0x3fu
-#define V380_TIMER_GEN_MAX 0x1ffffffu
+ * worst case. The shifted generation stays below INT_MAX (0xffffff << 7). */
+#define V380_TIMER_SLOT_BITS 7u
+#define V380_TIMER_SLOT_MASK 0x7fu
+#define V380_TIMER_GEN_MAX 0xffffffu
 
 int v380_loop_timer(v380_loop *loop, uint32_t delay_ms, v380_loop_kind kind,
                     uint32_t id, uint32_t period_ms)
@@ -515,6 +516,21 @@ static void v380_loop_dispatch_events(v380_loop *l, const struct epoll_event *ev
     }
 }
 
+/* Broken camera/client sockets must surface as write errors (EPIPE) instead
+ * of killing the process through SIGPIPE's default action. The process is
+ * single-threaded, so a process-wide ignore is sufficient. */
+static bool v380_loop_ignore_sigpipe(void)
+{
+    struct sigaction sa;
+    (void)memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = SIG_IGN;
+    sa.sa_flags = 0;
+    if (sigemptyset(&sa.sa_mask) != 0) {
+        return false;
+    }
+    return sigaction(SIGPIPE, &sa, NULL) == 0;
+}
+
 v380_loop *v380_loop_new(void)
 {
     /* Startup-time allocation only (rule 3). */
@@ -525,6 +541,11 @@ v380_loop *v380_loop_new(void)
     (void)memset(l, 0, sizeof(*l));
     l->epfd = -1;
     l->sigfd = -1;
+
+    if (!v380_loop_ignore_sigpipe()) {
+        free(l);
+        return NULL;
+    }
 
     sigset_t mask;
     if (!v380_loop_build_mask(&mask)) {
@@ -586,9 +607,11 @@ int v380_loop_run(v380_loop *loop)
         return -EINVAL;
     }
     if (loop->stop) {
-        /* stop() was requested before this run: consume it and return. */
+        /* A stop()/abort() was requested before this run: consume it. */
         loop->stop = false;
-        return 0;
+        int rc = loop->stop_rc;
+        loop->stop_rc = 0;
+        return rc;
     }
     loop->last_signal = 0;
 
@@ -615,7 +638,9 @@ int v380_loop_run(v380_loop *loop)
         v380_loop_dispatch_timers(loop);
     }
     loop->stop = false; /* consumed; a later run waits for a fresh signal */
-    return 0;
+    int rc = loop->stop_rc;
+    loop->stop_rc = 0;
+    return rc;
 }
 
 void v380_loop_stop(v380_loop *loop)
@@ -624,6 +649,19 @@ void v380_loop_stop(v380_loop *loop)
         return;
     }
     loop->stop = true;
+    loop->stop_rc = 0;
+}
+
+void v380_loop_abort(v380_loop *loop, int rc)
+{
+    if (!V380_ASSERT(loop != NULL) || !V380_ASSERT(loop->epfd >= 0)) {
+        return;
+    }
+    if (!V380_ASSERT(rc != 0)) {
+        return;
+    }
+    loop->stop = true;
+    loop->stop_rc = rc;
 }
 
 int v380_loop_last_signal(const v380_loop *loop)

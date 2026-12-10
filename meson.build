@@ -29,5 +29,23 @@ v380_threads = dependency('threads') # pthread_sigmask(3) in the loop
 v380_crypto = dependency('libcrypto', version: '>=3.0')
 v380_version_define = '-DV380_VERSION="@0@"'.format(meson.project_version())
 
+# PLAN.md section 16: run the unit suite under valgrind when it is available;
+# CI installs valgrind before configuring and runs
+# `meson test --setup=valgrind --suite=unit`.
+valgrind = find_program('valgrind', required: false)
+if valgrind.found()
+  add_test_setup(
+    'valgrind',
+    exe_wrapper: [
+      valgrind,
+      '--leak-check=full',
+      '--errors-for-leak-kinds=definite',
+      '--error-exitcode=1',
+      '--quiet',
+    ],
+    timeout_multiplier: 8,
+  )
+endif
+
 subdir('src')
 subdir('tests')

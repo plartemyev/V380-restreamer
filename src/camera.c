@@ -57,10 +57,14 @@ void v380_camera_init(v380_camera *cam, const v380_camera_config *cfg,
 }
 
 /* Base exponential backoff for consecutive network failures, capped at
- * V380_CAM_BACKOFF_MAX_MS: 1 s, 2 s, 4 s, 8 s, 16 s, then 30 s. */
-static uint32_t backoff_base(uint32_t failures)
+ * V380_CAM_BACKOFF_MAX_MS: 1 s, 2 s, 4 s, 8 s, 16 s, then 30 s. The first
+ * failure (failures == 1) uses the base delay, not twice it. */
+uint32_t v380_camera_backoff_base_ms(uint32_t failures)
 {
-    uint32_t shift = failures;
+    if (!V380_ASSERT(failures >= 1u)) {
+        return V380_CAM_BACKOFF_MAX_MS;
+    }
+    uint32_t shift = failures - 1u;
     if (shift > 5u) {
         shift = 5u;
     }
@@ -102,9 +106,15 @@ static void close_socket(v380_camera *cam, v380_loop *loop)
         }
         cam->fd = -1;
     }
+    /* The response buffer can hold a ticket/session; never leave it behind. */
+    (void)memset_explicit(cam->rx, 0, sizeof(cam->rx));
+    cam->rx_len = 0;
 }
 
-/* Arms the backoff timer for the next attempt and logs the failure. */
+/* Arms the backoff timer for the next attempt and logs the failure. A timer
+ * table exhaustion is fatal for this camera: abort the loop with a non-zero
+ * status rather than leaving the service alive with a camera that will
+ * never be retried. */
 static void arm_backoff(v380_camera *cam, v380_loop *loop, uint32_t delay_ms,
                         const char *event, const char *fields)
 {
@@ -112,7 +122,16 @@ static void arm_backoff(v380_camera *cam, v380_loop *loop, uint32_t delay_ms,
         !V380_ASSERT(event != NULL)) {
         return;
     }
-    cam->timer = v380_loop_timer(loop, delay_ms, V380_LK_TIMER, cam->index, 0);
+    int handle =
+        v380_loop_timer(loop, delay_ms, V380_LK_TIMER, cam->index, 0);
+    if (handle < 0) {
+        cam->timer = -1;
+        v380_log(V380_LOG_ERROR, V380_CAM_COMPONENT, "timer_failed",
+                 "camera=%s errno=%d", cam->cfg->name, -handle);
+        v380_loop_abort(loop, handle);
+        return;
+    }
+    cam->timer = handle;
     v380_log(V380_LOG_WARN, V380_CAM_COMPONENT, event,
              "camera=%s delay_ms=%u%s", cam->cfg->name, delay_ms,
              (fields != NULL) ? fields : "");
@@ -126,7 +145,7 @@ static void enter_backoff(v380_camera *cam, v380_loop *loop, const char *reason)
         return;
     }
     cam->failures++;
-    uint32_t delay = jitter_delay(backoff_base(cam->failures));
+    uint32_t delay = jitter_delay(v380_camera_backoff_base_ms(cam->failures));
     close_socket(cam, loop);
     cam->state = V380_CAM_BACKOFF;
     char fields[64];
@@ -296,7 +315,8 @@ static void on_readable(v380_camera *cam, v380_loop *loop)
     /* Cap reached with an incomplete response: wait for the next wake. */
 }
 
-/* Handles a fully received cmd 1168 response. */
+/* Handles a fully received cmd 1168 response. The parsed ticket/session are
+ * copied only into the local response struct, which is wiped before return. */
 static void handle_response(v380_camera *cam, v380_loop *loop)
 {
     if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(loop != NULL)) {
@@ -304,33 +324,31 @@ static void handle_response(v380_camera *cam, v380_loop *loop)
     }
     v380_auth_response resp;
     (void)memset(&resp, 0, sizeof(resp));
-    if (v380_auth_parse_response(cam->rx, &resp) != V380_AUTH_E_OK) {
+    bool parsed = v380_auth_parse_response(cam->rx, &resp) == V380_AUTH_E_OK;
+    v380_auth_class cls = parsed ? v380_auth_classify(resp.result)
+                                 : V380_AUTH_CLASS_OTHER;
+    if (!parsed) {
         enter_backoff(cam, loop, "auth_bad_response");
-        return;
-    }
-    v380_auth_class cls = v380_auth_classify(resp.result);
-    if (cls == V380_AUTH_CLASS_OTHER) {
+    } else if (cls == V380_AUTH_CLASS_OTHER) {
         /* Camera-specific failure: bounded retry like network errors. */
         v380_log(V380_LOG_WARN, V380_CAM_COMPONENT, "auth_error",
                  "camera=%s result=%u", cam->cfg->name, resp.result);
         enter_backoff(cam, loop, "auth_error");
-        return;
-    }
-    if (cls != V380_AUTH_CLASS_OK) {
+    } else if (cls != V380_AUTH_CLASS_OK) {
         enter_auth_reject(cam, loop, &resp);
-        return;
+    } else {
+        /* close_socket() wipes the response buffer including the ticket. */
+        close_socket(cam, loop);
+        cam->failures = 0;
+        cam->state = V380_CAM_AUTH_OK;
+        v380_crypto_zero(cam->envelope, sizeof(cam->envelope));
+        v380_crypto_zero(cam->tx, sizeof(cam->tx));
+        v380_log(V380_LOG_INFO, V380_CAM_COMPONENT, "auth_ok",
+                 "camera=%s channels=%u audio=%d ptz=%d", cam->cfg->name,
+                 resp.caps.channels, resp.caps.audio ? 1 : 0,
+                 resp.caps.ptz ? 1 : 0);
     }
-    close_socket(cam, loop);
-    cam->failures = 0;
-    cam->state = V380_CAM_AUTH_OK;
-    v380_crypto_zero(cam->envelope, sizeof(cam->envelope));
-    v380_crypto_zero(cam->tx, sizeof(cam->tx));
-    /* Ticket and session stay in the local response struct and are never
-     * logged (PLAN.md section 9). */
-    v380_log(V380_LOG_INFO, V380_CAM_COMPONENT, "auth_ok",
-             "camera=%s channels=%u audio=%d ptz=%d", cam->cfg->name,
-             resp.caps.channels, resp.caps.audio ? 1 : 0,
-             resp.caps.ptz ? 1 : 0);
+    (void)memset_explicit(&resp, 0, sizeof(resp));
 }
 
 void v380_camera_on_timer(v380_camera *cam, v380_loop *loop)

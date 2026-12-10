@@ -24,6 +24,13 @@ jobs:
       - name: Bootstrap container
         run: pacman -Syu --noconfirm --needed git ca-certificates
       - uses: actions/checkout@v7
+      - name: SPDX license headers
+        run: |
+          missing=$(grep -rL --include='*.c' --include='*.h' --include='*.sh' \
+            'SPDX-License-Identifier: GPL-2.0-only' src include tests || true)
+          if [ -n "$missing" ]; then
+            echo "missing SPDX headers:"; echo "$missing"; exit 1
+          fi
       - name: Install toolchain
         run: pacman -S --noconfirm --needed meson ninja gcc clang openssl
       - name: Setup
@@ -32,6 +39,30 @@ jobs:
         run: meson compile -C build
       - name: Test
         run: meson test -C build --print-errorlogs
+
+  valgrind:
+    name: valgrind (unit)
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    timeout-minutes: 20
+    env:
+      CC: gcc
+    steps:
+      - name: Bootstrap container
+        run: pacman -Syu --noconfirm --needed git ca-certificates
+      - uses: actions/checkout@v7
+      - name: Install toolchain
+        run: pacman -S --noconfirm --needed meson ninja gcc openssl valgrind
+      - name: Setup
+        run: meson setup build -Dwerror=true
+      - name: Compile
+        run: meson compile -C build
+      - name: Valgrind unit tests
+        # Arch's ld.so is stripped; valgrind needs the debuginfod symbols to
+        # set up its mandatory libc redirections.
+        env:
+          DEBUGINFOD_URLS: https://debuginfod.archlinux.org
+        run: meson test -C build --setup=valgrind --suite=unit --print-errorlogs
 
   analyze:
     name: static analysis (cppcheck + clang-tidy)

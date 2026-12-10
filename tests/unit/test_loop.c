@@ -8,6 +8,7 @@
 #include "test_util.h"
 #include "v380/loop.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <string.h>
@@ -24,6 +25,7 @@
 
 static v380_loop *stub_loop = NULL;
 static int stub_count = 0;
+static int stub_abort_rc = 0;
 static v380_loop_kind stub_kind[MAX_EVENTS];
 static uint32_t stub_id[MAX_EVENTS];
 static uint32_t stub_events[MAX_EVENTS];
@@ -38,7 +40,11 @@ void v380_service_dispatch(v380_loop_kind kind, uint32_t id, uint32_t events)
     }
     /* Bounded test runs: the first routed timer stops the loop. */
     if ((stub_loop != NULL) && (kind == V380_LK_TIMER)) {
-        v380_loop_stop(stub_loop);
+        if (stub_abort_rc != 0) {
+            v380_loop_abort(stub_loop, stub_abort_rc);
+        } else {
+            v380_loop_stop(stub_loop);
+        }
     }
 }
 
@@ -46,6 +52,7 @@ static void reset_stub(v380_loop *l)
 {
     stub_loop = l;
     stub_count = 0;
+    stub_abort_rc = 0;
     (void)memset(stub_kind, 0, sizeof(stub_kind));
     (void)memset(stub_id, 0, sizeof(stub_id));
     (void)memset(stub_events, 0, sizeof(stub_events));
@@ -67,6 +74,17 @@ static int fresh_loop_state(void)
     v380_loop *l = v380_loop_new();
     CHECK(l != NULL);
     CHECK(v380_loop_last_signal(l) == 0);
+    v380_loop_free(l);
+    return 0;
+}
+
+static int sigpipe_ignored(void)
+{
+    v380_loop *l = v380_loop_new();
+    CHECK(l != NULL);
+    struct sigaction sa;
+    CHECK(sigaction(SIGPIPE, NULL, &sa) == 0);
+    CHECK(sa.sa_handler == SIG_IGN);
     v380_loop_free(l);
     return 0;
 }
@@ -224,9 +242,65 @@ static int timer_periodic(void)
     return 0;
 }
 
+static int timer_abort(void)
+{
+    v380_loop *l = v380_loop_new();
+    CHECK(l != NULL);
+    reset_stub(l);
+    stub_abort_rc = -ENOSPC;
+    CHECK(v380_loop_timer(l, TIMER_DELAY_MS, V380_LK_TIMER, 4u, 0) >= 0);
+    CHECK(v380_loop_run(l) == -ENOSPC);
+    CHECK(stub_count == 1);
+    CHECK(stub_id[0] == 4u);
+    v380_loop_free(l);
+    return 0;
+}
+
+static int abort_before_run(void)
+{
+    v380_loop *l = v380_loop_new();
+    CHECK(l != NULL);
+    reset_stub(l);
+    v380_loop_abort(l, -EIO);
+    CHECK(v380_loop_run(l) == -EIO);
+    CHECK(v380_loop_last_signal(l) == 0);
+    /* The abort was consumed; a later run is a clean stop again. */
+    CHECK(raise(SIGINT) == 0);
+    CHECK(v380_loop_run(l) == 0);
+    CHECK(v380_loop_last_signal(l) == SIGINT);
+    v380_loop_free(l);
+    return 0;
+}
+
+/* The timer table must hold one timer per camera stream/client (128 slots)
+ * and report ENOSPC beyond it; the integer handle layout must stay valid
+ * across the full slot range. */
+static int timer_capacity(void)
+{
+    v380_loop *l = v380_loop_new();
+    CHECK(l != NULL);
+    reset_stub(l);
+    int handles[V380_LOOP_MAX_TIMERS];
+    for (int i = 0; i < V380_LOOP_MAX_TIMERS; i++) {
+        handles[i] = v380_loop_timer(l, 60000u, V380_LK_TIMER, (uint32_t)i, 0);
+        CHECK(handles[i] >= 0);
+    }
+    CHECK(v380_loop_timer(l, 60000u, V380_LK_TIMER, 0u, 0) == -ENOSPC);
+    for (int i = 0; i < V380_LOOP_MAX_TIMERS; i++) {
+        v380_loop_timer_cancel(l, handles[i]);
+    }
+    /* After cancelling every handle the table accepts new timers again. */
+    int h = v380_loop_timer(l, TIMER_DELAY_MS, V380_LK_TIMER, 0u, 0);
+    CHECK(h >= 0);
+    v380_loop_timer_cancel(l, h);
+    v380_loop_free(l);
+    return 0;
+}
+
 int main(void)
 {
     RUN(fresh_loop_state);
+    RUN(sigpipe_ignored);
     RUN(signal_stop);
     RUN(sigint_and_sighup);
     RUN(stop_before_run);
@@ -234,5 +308,8 @@ int main(void)
     RUN(timer_fires);
     RUN(timer_cancel);
     RUN(timer_periodic);
+    RUN(timer_abort);
+    RUN(abort_before_run);
+    RUN(timer_capacity);
     return test_report();
 }

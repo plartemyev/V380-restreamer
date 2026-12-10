@@ -61,7 +61,7 @@ Duplicate camera names and duplicate device ids are errors.
   when preceded by whitespace. `#` inside a value without preceding
   whitespace is kept.
 - Both LF and CRLF line endings are accepted.
-- Lines longer than 1024 bytes, embedded NUL bytes, and files with more than
+- Lines of 1024 bytes or more, embedded NUL bytes, and files with more than
   4096 lines are rejected. The config file itself must be a regular file;
   FIFOs and device nodes are rejected without blocking.
 - Decimal fields accept digits only (no sign, no `+`); ports must be in
@@ -93,6 +93,7 @@ v380-restreamer --help
 
 - `--check` parses the config and reads every password file, prints a summary
   (no secrets), and exits 0 on success, 1 on failure. No network is touched.
+- Option values must be non-empty; `--config=` and `--log-level=` are errors.
 - `--log-level` overrides `log_level` from the config.
 - `--foreground` is accepted; the service always runs in the foreground (no
   daemonization; run it under systemd or a supervisor).

@@ -40,7 +40,8 @@ typedef enum {
 [[nodiscard]] v380_net_err v380_net_read(int fd, uint8_t *buf, size_t cap,
                                          size_t *len);
 
-/* close() with EINTR-safe retry; other close failures are reported so no
+/* close() exactly once: on Linux the descriptor is closed even when close
+ * reports EINTR, so no retry is attempted; other failures are reported so no
  * return value is silently discarded (rule 7). */
 [[nodiscard]] v380_net_err v380_net_close(int fd);
 

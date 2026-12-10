@@ -28,7 +28,7 @@ void v380_crypto_zero(void *p, size_t n)
     if (!V380_ASSERT(p != NULL) || !V380_ASSERT(n > 0)) {
         return;
     }
-    memset_explicit(p, 0, n);
+    (void)memset_explicit(p, 0, n);
 }
 
 v380_crypto_err v380_crypto_rand_bytes(uint8_t *buf, size_t len)
@@ -52,15 +52,18 @@ v380_crypto_err v380_crypto_rand_below(uint32_t bound, uint32_t *out)
                                                   (bound <= 256))) {
         return V380_CRYPTO_E_PARAM;
     }
-    /* limit = largest multiple of bound in 0..255; values below it map to
-     * uniform residues, values at or above it are redrawn. */
-    uint8_t limit = (uint8_t)(256u - (256u % bound));
+    /* limit = largest multiple of bound in 0..256; values below it map to
+     * uniform residues, values at or above it are redrawn. A 32-bit limit
+     * is required: for bounds dividing 256 (2, 4, ..., 256) the value is
+     * exactly 256, which would truncate to 0 in a uint8_t and reject every
+     * draw. */
+    uint32_t limit = 256u - (256u % bound);
     for (unsigned draw = 0; draw < V380_CRYPTO_MAX_DRAWS; draw++) {
         uint8_t b = 0;
         if (v380_crypto_rand_bytes(&b, 1) != V380_CRYPTO_OK) {
             return V380_CRYPTO_E_LIB;
         }
-        if (b < limit) {
+        if ((uint32_t)b < limit) {
             *out = (uint32_t)b % bound;
             return V380_CRYPTO_OK;
         }
@@ -92,7 +95,9 @@ v380_crypto_err v380_crypto_rand_alnum(char *out, size_t len)
 
 /* Shared EVP path for both directions; padding is disabled because the
  * protocol operates on fixed 16-byte-aligned blocks (48-byte password
- * envelope, 64-byte media blocks). */
+ * envelope, 64-byte media blocks). The per-call EVP context allocation is a
+ * documented rule 3 exception for the one-shot envelope; the M3 media path
+ * must own and reuse a context (PLAN.md sections 9 and 10.1). */
 static v380_crypto_err aes128_ecb(const uint8_t key[16], const uint8_t *in,
                                   size_t len, uint8_t *out, bool encrypt)
 {

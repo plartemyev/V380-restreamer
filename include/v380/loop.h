@@ -30,27 +30,39 @@ typedef enum {
 #define V380_LO_OUT 0x2u
 #define V380_LO_ERROR 0x4u
 
-/* Capacities sized from the PLAN.md section 13.3 limits (16 cameras with
- * per-stream sockets, 64 RTSP clients, 32 HTTP connections, listeners);
- * sized generously so later milestones need no capacity rework. */
-#define V380_LOOP_MAX_WATCHERS 128
-#define V380_LOOP_MAX_TIMERS 64
+/* Capacities sized from the PLAN.md section 13.3 limits: 16 cameras x 2
+ * stream sockets (32) + 64 RTSP clients + 32 HTTP connections + 2 listeners
+ * = 130 watchers, with headroom. 128 timer slots cover one keepalive or
+ * backoff timer per stream/client plus service housekeeping. */
+#define V380_LOOP_MAX_WATCHERS 192
+#define V380_LOOP_MAX_TIMERS 128
 #define V380_LOOP_MAX_TIMERS_PER_WAKE 64
 
-/* Creates the reactor, blocks SIGTERM/SIGINT/SIGHUP process-wide, and
- * registers a signalfd. Returns NULL on failure (errno set); startup failure
- * paths restore the previous signal mask before returning. On success the
- * mask stays blocked until process exit so shutdown cannot race teardown. */
+/* Creates the reactor, blocks SIGTERM/SIGINT/SIGHUP process-wide, ignores
+ * SIGPIPE (broken camera/client sockets must surface as write errors, not
+ * kill the process), and registers a signalfd. Returns NULL on failure
+ * (errno set); startup failure paths restore the previous signal mask
+ * before returning. On success the mask stays blocked until process exit so
+ * shutdown cannot race teardown. */
 [[nodiscard]] v380_loop *v380_loop_new(void);
 
 void v380_loop_free(v380_loop *loop);
 
-/* Runs until a tracked signal arrives (or v380_loop_stop was called).
- * Returns 0 on clean stop, negative errno on epoll failure. */
+/* Runs until a tracked signal arrives (or v380_loop_stop/abort was called).
+ * Returns 0 on a clean stop, the abort code after v380_loop_abort, or a
+ * negative errno on epoll failure. */
 [[nodiscard]] int v380_loop_run(v380_loop *loop);
 
-/* Safe from the same thread only; takes effect before the next wait. */
+/* Requests a clean stop (run returns 0). Safe from the same thread only;
+ * takes effect before the next wait. */
 void v380_loop_stop(v380_loop *loop);
+
+/* Requests shutdown with a failure code: the run loop stops after the
+ * current dispatch and v380_loop_run() returns rc. Used for fatal resource
+ * conditions (for example a timer-table exhaustion on a liveness-critical
+ * retry) so the process exits non-zero instead of stalling silently. rc
+ * must be non-zero; use v380_loop_stop() for a clean shutdown. */
+void v380_loop_abort(v380_loop *loop, int rc);
 
 /* First signal number received in the last v380_loop_run, 0 if none. A
  * queued burst reports the signal that started the shutdown, not the last
@@ -73,8 +85,9 @@ int v380_loop_last_signal(const v380_loop *loop);
 void v380_loop_unwatch(v380_loop *loop, int slot);
 
 /* Arms a timer expiring delay_ms from now; period_ms > 0 re-arms forever.
- * Returns an integer handle (>= 0) or a negative errno. One timer per
- * (kind, id) pair; the callee enforces this via the service state. */
+ * Returns an integer handle (>= 0) or a negative errno. The service state
+ * keeps at most one outstanding timer per (kind, id); the loop itself does
+ * not enforce that uniqueness. */
 [[nodiscard]] int v380_loop_timer(v380_loop *loop, uint32_t delay_ms,
                                   v380_loop_kind kind, uint32_t id,
                                   uint32_t period_ms);

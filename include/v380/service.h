@@ -10,9 +10,10 @@
 #include "v380/config.h"
 #include "v380/loop.h"
 
-/* Starts every configured camera auth session. Returns 0 on success or a
- * negative errno when the loop rejects a registration; partial failure
- * shuts the service down internally. */
+/* Starts every configured camera auth session. Returns 0 on success or
+ * -EINVAL when the service was already initialized or called with invalid
+ * parameters. Camera connect/auth failures are handled by the per-camera
+ * state machines (bounded backoff) and never fail initialization. */
 [[nodiscard]] int v380_service_init(v380_loop *loop, const v380_config *cfg);
 
 /* Closes all camera sessions; safe to call once before loop teardown. */

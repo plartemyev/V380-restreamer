@@ -102,7 +102,7 @@ void v380_config_zero(v380_config *cfg)
     if (!V380_ASSERT(cfg != NULL)) {
         return;
     }
-    memset_explicit(cfg, 0, sizeof(*cfg));
+    (void)memset_explicit(cfg, 0, sizeof(*cfg));
 }
 
 static bool c_is_ws(char c)
@@ -418,7 +418,7 @@ static v380_config_err read_password(parser_ctx *p, int fd, unsigned line,
                 retries++;
                 continue; /* bounded retry (rule 2) */
             }
-            memset_explicit(data, 0, sizeof(data));
+            (void)memset_explicit(data, 0, sizeof(data));
             set_err(p, line, "password_file: read error");
             return V380_CONFIG_E_PASSWORD;
         }
@@ -429,7 +429,7 @@ static v380_config_err read_password(parser_ctx *p, int fd, unsigned line,
     }
     v380_config_err rc =
         decode_password(p, data, total, line, out, out_cap, out_len);
-    memset_explicit(data, 0, sizeof(data));
+    (void)memset_explicit(data, 0, sizeof(data));
     return rc;
 }
 
@@ -640,6 +640,59 @@ static v380_config_err apply_username(parser_ctx *p, v380_camera_config *cam,
     return V380_CONFIG_OK;
 }
 
+/* Shared id/port numeric handling: duplicate detection, decimal parsing, and
+ * range validation; is_id selects the 32-bit id or the 16-bit port field. */
+static v380_config_err apply_camera_number(parser_ctx *p,
+                                           v380_camera_config *cam,
+                                           const char *key, size_t klen,
+                                           const char *val, size_t vlen,
+                                           unsigned line, bool is_id)
+{
+    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(cam != NULL) ||
+        !V380_ASSERT(key != NULL) || !V380_ASSERT(val != NULL)) {
+        return V380_CONFIG_E_SYNTAX;
+    }
+    v380_config_err rc = dup_key(p, key, klen, line,
+                                 is_id ? &p->cam_set_id : &p->cam_set_port);
+    if (rc != V380_CONFIG_OK) {
+        return rc;
+    }
+    uint32_t value = 0;
+    uint32_t hi = is_id ? 0xFFFFFFFFu : 65535u;
+    if (!parse_u32_span(val, vlen, 1, hi, &value)) {
+        set_err(p, line,
+                is_id ? "id must be a decimal value in 1..4294967295"
+                      : "port must be a decimal value in 1..65535");
+        return V380_CONFIG_E_VALUE;
+    }
+    if (is_id) {
+        cam->id = value;
+    } else {
+        cam->port = (uint16_t)value;
+    }
+    return V380_CONFIG_OK;
+}
+
+static v380_config_err apply_camera_ip(parser_ctx *p, v380_camera_config *cam,
+                                       const char *key, size_t klen,
+                                       const char *val, size_t vlen,
+                                       unsigned line)
+{
+    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(cam != NULL) ||
+        !V380_ASSERT(key != NULL) || !V380_ASSERT(val != NULL)) {
+        return V380_CONFIG_E_SYNTAX;
+    }
+    v380_config_err rc = dup_key(p, key, klen, line, &p->cam_set_ip);
+    if (rc != V380_CONFIG_OK) {
+        return rc;
+    }
+    if (!parse_ipv4_span(val, vlen, &cam->ip_net, cam->ip, sizeof(cam->ip))) {
+        set_err(p, line, "ip must be an IPv4 literal");
+        return V380_CONFIG_E_VALUE;
+    }
+    return V380_CONFIG_OK;
+}
+
 static v380_config_err apply_camera_key(parser_ctx *p, const char *key,
                                         size_t klen, const char *val,
                                         size_t vlen, unsigned line)
@@ -649,44 +702,14 @@ static v380_config_err apply_camera_key(parser_ctx *p, const char *key,
         return V380_CONFIG_E_SYNTAX;
     }
     v380_camera_config *cam = p->cam;
-    v380_config_err rc;
-
-    if (span_is(key, klen, "id")) {
-        rc = dup_key(p, key, klen, line, &p->cam_set_id);
-        if (rc != V380_CONFIG_OK) {
-            return rc;
-        }
-        if (!parse_u32_span(val, vlen, 1, 0xFFFFFFFFu, &cam->id)) {
-            set_err(p, line, "id must be a decimal value in 1..4294967295");
-            return V380_CONFIG_E_VALUE;
-        }
-        return V380_CONFIG_OK;
+    if (span_is(key, klen, "id") || span_is(key, klen, "port")) {
+        return apply_camera_number(p, cam, key, klen, val, vlen, line,
+                                   span_is(key, klen, "id"));
     }
     if (span_is(key, klen, "ip")) {
-        rc = dup_key(p, key, klen, line, &p->cam_set_ip);
-        if (rc != V380_CONFIG_OK) {
-            return rc;
-        }
-        if (!parse_ipv4_span(val, vlen, &cam->ip_net, cam->ip,
-                             sizeof(cam->ip))) {
-            set_err(p, line, "ip must be an IPv4 literal");
-            return V380_CONFIG_E_VALUE;
-        }
-        return V380_CONFIG_OK;
+        return apply_camera_ip(p, cam, key, klen, val, vlen, line);
     }
-    if (span_is(key, klen, "port")) {
-        rc = dup_key(p, key, klen, line, &p->cam_set_port);
-        if (rc != V380_CONFIG_OK) {
-            return rc;
-        }
-        uint32_t port = 0;
-        if (!parse_u32_span(val, vlen, 1, 65535, &port)) {
-            set_err(p, line, "port must be a decimal value in 1..65535");
-            return V380_CONFIG_E_VALUE;
-        }
-        cam->port = (uint16_t)port;
-        return V380_CONFIG_OK;
-    }
+    v380_config_err rc;
     if (span_is(key, klen, "username")) {
         rc = dup_key(p, key, klen, line, &p->cam_set_username);
         if (rc != V380_CONFIG_OK) {
@@ -955,6 +978,66 @@ static void set_cam_err(parser_ctx *p, const v380_camera_config *cam,
     set_err(p, 0, msg);
 }
 
+/* Rejects duplicate device ids across cameras (bounded 16x16 scan). */
+static v380_config_err validate_unique_ids(parser_ctx *p)
+{
+    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(p->cfg != NULL) ||
+        !V380_ASSERT(p->cfg->camera_count <= V380_CONFIG_MAX_CAMERAS)) {
+        return V380_CONFIG_E_SYNTAX;
+    }
+    for (size_t i = 0; i < p->cfg->camera_count; i++) {
+        for (size_t j = i + 1; j < p->cfg->camera_count; j++) {
+            if (p->cfg->cameras[i].id == p->cfg->cameras[j].id) {
+                char msg[V380_CONFIG_MSG_MAX];
+                (void)snprintf(msg, sizeof(msg),
+                               "camera '%.64s': duplicate device id",
+                               p->cfg->cameras[j].name);
+                set_err(p, 0, msg);
+                return V380_CONFIG_E_DUPLICATE;
+            }
+        }
+    }
+    return V380_CONFIG_OK;
+}
+
+/* Validates one camera section and fills the username default. */
+static v380_config_err validate_camera(parser_ctx *p, v380_camera_config *cam)
+{
+    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(cam != NULL) ||
+        !V380_ASSERT(cam->name[0] != '\0')) {
+        return V380_CONFIG_E_SYNTAX;
+    }
+    if (cam->id == 0) {
+        set_cam_err(p, cam, "missing id");
+        return V380_CONFIG_E_MISSING;
+    }
+    if (cam->ip[0] == '\0') {
+        set_cam_err(p, cam, "missing ip");
+        return V380_CONFIG_E_MISSING;
+    }
+    if ((cam->ip_net == INADDR_ANY) || (cam->ip_net == INADDR_BROADCAST)) {
+        set_cam_err(p, cam, "ip must be a unicast address");
+        return V380_CONFIG_E_VALUE;
+    }
+    if (!V380_ASSERT(cam->port != 0)) {
+        return V380_CONFIG_E_SYNTAX;
+    }
+    if (cam->password_file[0] == '\0') {
+        set_cam_err(p, cam, "missing password_file");
+        return V380_CONFIG_E_MISSING;
+    }
+    if (!cam->has_stream[V380_STREAM_SD] && !cam->has_stream[V380_STREAM_HD]) {
+        set_cam_err(p, cam, "missing streams");
+        return V380_CONFIG_E_MISSING;
+    }
+    if (cam->username[0] == '\0') {
+        /* Username defaults to the device id (PLAN.md section 13.1). */
+        (void)snprintf(cam->username, sizeof(cam->username), "%u",
+                       (unsigned)cam->id);
+    }
+    return V380_CONFIG_OK;
+}
+
 static v380_config_err validate_config(parser_ctx *p)
 {
     if (!V380_ASSERT(p != NULL) || !V380_ASSERT(p->cfg != NULL) ||
@@ -969,51 +1052,14 @@ static v380_config_err validate_config(parser_ctx *p)
         set_err(p, 0, "no [camera] section found");
         return V380_CONFIG_E_MISSING;
     }
-    for (size_t i = 0; i < p->cfg->camera_count; i++) {
-        for (size_t j = i + 1; j < p->cfg->camera_count; j++) {
-            if (p->cfg->cameras[i].id == p->cfg->cameras[j].id) {
-                char msg[V380_CONFIG_MSG_MAX];
-                (void)snprintf(msg, sizeof(msg),
-                               "camera '%.64s': duplicate device id",
-                               p->cfg->cameras[j].name);
-                set_err(p, 0, msg);
-                return V380_CONFIG_E_DUPLICATE;
-            }
-        }
+    v380_config_err rc = validate_unique_ids(p);
+    if (rc != V380_CONFIG_OK) {
+        return rc;
     }
     for (size_t i = 0; i < p->cfg->camera_count; i++) {
-        v380_camera_config *cam = &p->cfg->cameras[i];
-        if (!V380_ASSERT(cam->name[0] != '\0')) {
-            return V380_CONFIG_E_SYNTAX;
-        }
-        if (cam->id == 0) {
-            set_cam_err(p, cam, "missing id");
-            return V380_CONFIG_E_MISSING;
-        }
-        if (cam->ip[0] == '\0') {
-            set_cam_err(p, cam, "missing ip");
-            return V380_CONFIG_E_MISSING;
-        }
-        if ((cam->ip_net == INADDR_ANY) || (cam->ip_net == INADDR_BROADCAST)) {
-            set_cam_err(p, cam, "ip must be a unicast address");
-            return V380_CONFIG_E_VALUE;
-        }
-        if (!V380_ASSERT(cam->port != 0)) {
-            return V380_CONFIG_E_SYNTAX;
-        }
-        if (cam->password_file[0] == '\0') {
-            set_cam_err(p, cam, "missing password_file");
-            return V380_CONFIG_E_MISSING;
-        }
-        if (!cam->has_stream[V380_STREAM_SD] &&
-            !cam->has_stream[V380_STREAM_HD]) {
-            set_cam_err(p, cam, "missing streams");
-            return V380_CONFIG_E_MISSING;
-        }
-        if (cam->username[0] == '\0') {
-            /* Username defaults to the device id (PLAN.md section 13.1). */
-            (void)snprintf(cam->username, sizeof(cam->username), "%u",
-                           (unsigned)cam->id);
+        rc = validate_camera(p, &p->cfg->cameras[i]);
+        if (rc != V380_CONFIG_OK) {
+            return rc;
         }
     }
     return V380_CONFIG_OK;
@@ -1071,8 +1117,12 @@ static FILE *open_config_file(parser_ctx *p, const char *path)
 v380_config_err v380_config_load(const char *path, v380_config *cfg, char *err,
                                  size_t errlen)
 {
-    if (!V380_ASSERT(path != NULL) || !V380_ASSERT(cfg != NULL) ||
+    if (!V380_ASSERT(cfg != NULL)) {
+        return V380_CONFIG_E_READ;
+    }
+    if (!V380_ASSERT(path != NULL) ||
         !V380_ASSERT((err == NULL) || (errlen > 0))) {
+        v380_config_zero(cfg); /* never leave stale secrets in the caller */
         return V380_CONFIG_E_READ;
     }
     v380_config_zero(cfg);

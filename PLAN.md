@@ -211,7 +211,7 @@ One process, one reactor thread, no blocking calls in the event loop:
 |---|---|
 | `config` | Parse/validate INI, secrets, limits; immutable after startup |
 | `log` | Structured key=value logging, levels, rate limiting, no secrets |
-| `loop` | epoll registration, timer heap, signalfd, graceful shutdown; no callbacks |
+| `loop` | epoll registration, timer heap, signalfd, clean stop or non-zero abort; no callbacks |
 | `service` | Single static dispatch entry called by `loop`; bounded event routing to subsystem handlers |
 | `net` | Nonblocking connect/accept, exact read/write helpers, address formatting |
 | `camera` | Camera lifecycle, stream state machines, reconnect/backoff, PTZ queue |
@@ -309,7 +309,10 @@ NEW ─> OPTIONS/DESCRIBE ─> SETUP ─> PLAY ─> STREAMING ─> TEARDOWN/EOF
 - SIGHUP: parse/validate new config. v1 may reconnect cameras whose config
   changed and leave identical ones untouched. If this is too complex, document
   that SIGHUP performs a controlled full restart of camera streams; RTSP
-  clients may see a short interruption.
+  clients may see a short interruption. In v1 SIGHUP is handled exactly like
+  SIGTERM (a graceful stop): run under a supervisor with restart-on-success
+  (systemd `Restart=always`) when SIGHUP should trigger a restart. Reloading
+  config in place is deferred to a later milestone.
 - Systemd unit sets `TimeoutStopSec=10`, `KillSignal=SIGTERM`.
 
 ---
@@ -384,6 +387,10 @@ mock camera and unit tests are built from the spec, not from copied code.
   - `key[12..16] = 0x82800df0` (LE32).
 - Media payload: skip the 16-byte media header, then AES-128-ECB decrypt 64
   bytes of every 80-byte block; the 16 bytes between blocks are not decrypted.
+- The EVP context is currently allocated per call, which is acceptable for
+  the one-shot password envelope. The M3 media path must own and reuse one
+  context per stream (rule 3) and use a strided 64/80-byte API instead of
+  calling the 4 KiB-capped helper per block.
 - Zeroize passwords, random keys, and media keys with `memset_explicit` after
   use. Do not log keys, tickets, or passwords.
 - `RAND_bytes` for random key/session/SSRC; rejection sampling for the ASCII
@@ -568,7 +575,8 @@ streams = hd
   LAN command port (1..65535, default 8800); `streams` is a unique
   subset of `sd,hd`.
 - Password file: first line, trimmed CR/LF, 1..48 bytes, no NUL; must be a
-  regular file not readable by group/other (for example mode 0600 or 0400).
+  regular file with no permission bits for group or other (for example mode
+  0600 or 0400).
   Empty password is an error. The 48-byte bound is the cmd 1167 envelope
   plaintext size (section 9); longer passwords are rejected at validation,
   never truncated. Named pipes and other non-regular files are rejected
@@ -667,15 +675,21 @@ Checks:
 - `cppcheck` and `clang-tidy` clean (zero findings) on every change;
   `scan-build` periodic (rule 10, §16.1). The reviewed check set lives in
   `.clang-tidy` and runs in CI.
-- `valgrind --leak-check=full` on unit/integration tests.
-- `clang -fsanitize=fuzzer,address` for frame/RTSP/XML parsers.
-- `gcov`/`lcov` coverage report; target >= 80% for protocol/crypto/RTSP.
+- `valgrind --leak-check=full` on the unit suite in CI
+  (`meson test --setup=valgrind --suite=unit`); integration runs under
+  ASan/LSan.
+- `clang -fsanitize=fuzzer,address` for frame/RTSP/XML parsers; the harnesses
+  land with the parsers they cover (frame in M3, RTSP in M4, HTTP/XML in M7).
+- `gcov`/`lcov` coverage report; target >= 80% for protocol/crypto/RTSP. The
+  report is not yet a CI gate: auth/crypto have unit vectors, while the
+  frame/RTSP/XML parsers that dominate the target land in M3/M4/M7.
 - CI runs inside `archlinux:latest` containers on GitHub-hosted runners
   (GitHub only provides Ubuntu VMs, so the host is not the build environment).
   The matrix is current Arch GCC and Clang; GCC 14/Clang 18 remain documented
   minimums but are not CI-gated. An aarch64 cross-build (and QEMU tests, if
   practical) is still pending.
-- Markdown lint for docs; SPDX license check.
+- SPDX license headers are checked in CI. Markdown lint for docs is pending
+  (no Markdown linter is packaged for the CI container yet).
 
 ### 16.1 Power-of-Ten coding rules
 
@@ -697,7 +711,10 @@ where practical and may use standard `assert()` and callbacks.
    connection storage are fixed-capacity structures sized from the §13.3
    limits; exhaustion drops data or refuses new work. No VLAs, no `alloca`,
    no unbounded stack buffers for network data. Every allocation has an
-   owner and a cleanup path; tests run under ASan/LSan.
+   owner and a cleanup path; tests run under ASan/LSan. One reviewed
+   exception: libcrypto allocates its EVP context internally per call; this
+   is acceptable for the one-shot password envelope, while the M3 media path
+   must own and reuse a context per stream (section 9).
 4. **Function length.** No function exceeds 60 lines (one printed page).
 5. **Assertions.** Service code uses the side-effect-free `V380_ASSERT(cond)`
    facility (defined in `include/v380/assert.h`): on failure it logs file,
@@ -762,8 +779,13 @@ Conditional-compilation allowlist:
   FIFO/non-regular files (no blocking), the 4096-line and 64-character name
   boundaries, and equal rtsp/http ports.
 - CLI: `--version`, `--help`, `--check`, option parsing, duplicate options,
-  and exit codes.
+  empty option values, and exit codes.
 - Endian/buffer helpers, overflow checks.
+- Crypto: FIPS-197 KAT; random bytes/alphanumeric draws; every `rand_below`
+  bound that divides 256 and the 255/256 boundaries.
+- Camera: documented backoff base (1, 2, 4, 8, 16, 30 s) and cap.
+- Loop: watcher generation, timer handling, timer-table capacity (128), and
+  clean stop versus non-zero abort.
 - Password envelope: deterministic vector; static-key AES vector; random key
   charset.
 - Auth packet builder/parser: fields, results 1001/1011/1012/1018, short reads.
@@ -785,7 +807,8 @@ Conditional-compilation allowlist:
   listening on loopback and serving scripted 1168/477/401/frames.
 - Scenarios: success; auth 1011/1012/1018; missing prelogin; 6-byte ack vs none;
   partial writes; delayed responses; EOF mid-frame; malformed lengths; repeated
-  reconnects; two parallel streams.
+  reconnects; two cameras in parallel; a camera that closes before reading the
+  request; two parallel streams.
 - Synthetic H.264 fixtures: SPS/PPS/IDR/P frames with Annex-B start codes; no
   real camera data.
 - Integration test starts the service with a temporary config, connects an

@@ -114,6 +114,26 @@ static int fill_would_block(void)
     return 0;
 }
 
+/* A short send buffer forces a partial write: the helper must report
+ * WOULD_BLOCK, decrement *len by exactly the bytes accepted, and leave the
+ * caller able to continue from the new offset. */
+static int partial_write_progress(void)
+{
+    int fds[2];
+    CHECK(make_pair(fds) == 0);
+    int small = 1024;
+    CHECK(setsockopt(fds[0], SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)) == 0);
+    static uint8_t buf[65536];
+    (void)memset(buf, 0x5a, sizeof(buf));
+    size_t left = sizeof(buf);
+    CHECK(v380_net_write(fds[0], buf, &left) == V380_NET_WOULD_BLOCK);
+    CHECK(left > 0);
+    CHECK(left < sizeof(buf));
+    CHECK(v380_net_close(fds[0]) == V380_NET_OK);
+    CHECK(v380_net_close(fds[1]) == V380_NET_OK);
+    return 0;
+}
+
 static int param_validation(void)
 {
     uint8_t buf[16] = { 0 };
@@ -154,6 +174,7 @@ int main(void)
     RUN(write_read_roundtrip);
     RUN(eof_detection);
     RUN(fill_would_block);
+    RUN(partial_write_progress);
     RUN(param_validation);
     return test_report();
 }

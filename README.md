@@ -66,6 +66,17 @@ meson setup build-asan --buildtype=debug -Db_sanitize=address,undefined
 meson test -C build-asan
 ```
 
+Valgrind (unit suite; the test setup is defined when `valgrind` is installed):
+
+```bash
+meson test -C build --setup=valgrind --suite=unit
+```
+
+On Arch, valgrind needs the distribution's debuginfo for the stripped
+`ld.so`; interactive shells get it from `/etc/profile.d/debuginfod.sh`. In a
+non-login shell set `DEBUGINFOD_URLS=https://debuginfod.archlinux.org` (or the
+contents of `/etc/debuginfod/archlinux.urls`) before running the suite.
+
 ## License
 
 **GPL-2.0-only**. This project is not "or later". See [LICENSE](LICENSE).

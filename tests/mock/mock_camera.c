@@ -31,8 +31,9 @@
 
 typedef enum {
     MODE_NORMAL = 0,
-    MODE_CLOSE,    /* close right after the request */
-    MODE_TRUNCATE, /* send half a response, then close */
+    MODE_CLOSE,       /* close right after the request */
+    MODE_TRUNCATE,    /* send half a response, then close */
+    MODE_EARLY_CLOSE, /* close immediately after accept, before the request */
 } mock_mode;
 
 static uint32_t rd_le32(const uint8_t *p)
@@ -122,7 +123,7 @@ int main(int argc, char **argv)
     if ((argc < 3) || (argc > 4)) {
         fprintf(stderr,
                 "usage: mock_camera <port> <result> [normal|close|truncate|"
-                "delay:<ms>]\n");
+                "early|delay:<ms>]\n");
         return 2;
     }
     int port = atoi(argv[1]);
@@ -136,6 +137,8 @@ int main(int argc, char **argv)
             mode = MODE_CLOSE;
         } else if (strcmp(m, "truncate") == 0) {
             mode = MODE_TRUNCATE;
+        } else if (strcmp(m, "early") == 0) {
+            mode = MODE_EARLY_CLOSE;
         } else if (strncmp(m, "delay:", 6) == 0) {
             delay_ms = atoi(m + 6);
             assert(delay_ms >= 0 && delay_ms <= 30000);
@@ -171,6 +174,10 @@ int main(int argc, char **argv)
                 continue;
             }
             break;
+        }
+        if (mode == MODE_EARLY_CLOSE) {
+            close(fd);
+            continue;
         }
         struct timeval tv = { .tv_sec = RECV_TIMEOUT_SEC, .tv_usec = 0 };
         assert(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0);

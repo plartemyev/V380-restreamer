@@ -1,4 +1,4 @@
-foreach t : ['test_config', 'test_log', 'test_loop', 'test_crypto', 'test_auth', 'test_net']
+foreach t : ['test_config', 'test_log', 'test_loop', 'test_crypto', 'test_auth', 'test_net', 'test_camera']
   exe = executable(
     t,
     t + '.c',
@@ -6,5 +6,5 @@ foreach t : ['test_config', 'test_log', 'test_loop', 'test_crypto', 'test_auth',
     link_with: v380_lib,
     dependencies: [v380_threads, v380_crypto],
   )
-  test(t, exe, workdir: meson.current_build_dir())
+  test(t, exe, workdir: meson.current_build_dir(), suite: 'unit')
 endforeach

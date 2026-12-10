@@ -47,6 +47,21 @@ fi
 if "$bin" --config "$cfg" --log-level loud --check >/dev/null 2>&1; then
     fail "invalid --log-level accepted"
 fi
+if "$bin" --config= --check >/dev/null 2>&1; then
+    fail "empty --config= accepted"
+fi
+if "$bin" --config "" --check >/dev/null 2>&1; then
+    fail "empty --config value accepted"
+fi
+if "$bin" --config "$cfg" --log-level= --check >/dev/null 2>&1; then
+    fail "empty --log-level= accepted"
+fi
+if "$bin" --config "$cfg" --log-level info --log-level debug --check \
+    >/dev/null 2>&1; then
+    fail "duplicate --log-level accepted"
+fi
+"$bin" --config "$cfg" --log-level debug --check >/dev/null ||
+    fail "valid --log-level rejected"
 
 printf '[server]\nrtsp_port = 9000\nhttp_port = 9000\n' > "$base/bad.conf"
 printf '[camera c]\nid = 1\nip = 192.0.2.10\nstreams = sd\npassword_file = %s\n' "$pw" >> "$base/bad.conf"

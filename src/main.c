@@ -114,6 +114,10 @@ static opt_status apply_value_option(options *o, bool is_config, opt_match m,
         (void)fprintf(stderr, "missing value for %s\n", name);
         return OPT_ERROR;
     }
+    if (value[0] == '\0') {
+        (void)fprintf(stderr, "empty value for %s\n", name);
+        return OPT_ERROR;
+    }
     if (is_config) {
         o->config_path = value;
     } else {

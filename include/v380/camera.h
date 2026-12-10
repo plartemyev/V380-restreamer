@@ -53,12 +53,20 @@ typedef struct {
     size_t rx_len;
 } v380_camera;
 
+/* Base reconnect delay for the given consecutive failure count (1 -> 1 s,
+ * 2 -> 2 s, 3 -> 4 s, ... capped at 30 s) before jitter. Exposed for tests;
+ * the state machine applies +/-20% jitter on top. A failure count of 0 is a
+ * programming error and recovers to the cap. */
+[[nodiscard]] uint32_t v380_camera_backoff_base_ms(uint32_t failures);
+
 /* Binds the camera to its config and service index; no I/O. */
 void v380_camera_init(v380_camera *cam, const v380_camera_config *cfg,
                       uint32_t index);
 
 /* Begins the auth handshake (CONNECTING). Failures enter the bounded
- * backoff path internally, so start itself cannot fail. */
+ * backoff path internally. If the retry timer cannot be armed (loop timer
+ * table exhausted) the loop is aborted with the timer error instead of
+ * leaving the camera stalled forever. */
 void v380_camera_start(v380_camera *cam, v380_loop *loop);
 
 /* Handles socket readiness flags (V380_LO_*). */

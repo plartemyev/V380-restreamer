@@ -1,0 +1,109 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+
+/* Camera backoff unit tests (PLAN.md sections 6.1, 11, 17): the base delay
+ * sequence is 1 s, 2 s, 4 s, 8 s, 16 s, then the 30 s cap. The state machine
+ * adds +/-20% jitter on top; this test pins the documented base. */
+
+#include "test_util.h"
+#include "v380/camera.h"
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <string.h>
+
+static int backoff_sequence(void)
+{
+    static const uint32_t expected[] = {
+        V380_CAM_BACKOFF_BASE_MS,        /* 1 s */
+        V380_CAM_BACKOFF_BASE_MS * 2u,   /* 2 s */
+        V380_CAM_BACKOFF_BASE_MS * 4u,   /* 4 s */
+        V380_CAM_BACKOFF_BASE_MS * 8u,   /* 8 s */
+        V380_CAM_BACKOFF_BASE_MS * 16u,  /* 16 s */
+        V380_CAM_BACKOFF_MAX_MS,         /* 30 s (32 s capped) */
+        V380_CAM_BACKOFF_MAX_MS,         /* stays capped */
+    };
+    for (size_t i = 0; i < (sizeof(expected) / sizeof(expected[0])); i++) {
+        uint32_t failures = (uint32_t)i + 1u;
+        CHECK(v380_camera_backoff_base_ms(failures) == expected[i]);
+    }
+    CHECK(v380_camera_backoff_base_ms(UINT32_MAX) ==
+          V380_CAM_BACKOFF_MAX_MS);
+    /* Failure count 0 is a programming error and recovers to the cap. */
+    CHECK(v380_camera_backoff_base_ms(0u) == V380_CAM_BACKOFF_MAX_MS);
+    return 0;
+}
+
+static void fill_camera_config(v380_camera_config *cfg)
+{
+    (void)memset(cfg, 0, sizeof(*cfg));
+    (void)memcpy(cfg->name, "front", sizeof("front"));
+    cfg->id = 1u;
+    cfg->ip_net = htonl(INADDR_LOOPBACK);
+    cfg->port = 1u; /* refusal or a pending connect: either way no timer */
+}
+
+/* Drives the timeout transition directly: CONNECTING/AUTH_TX/AUTH_RX must
+ * enter BACKOFF and arm the retry timer. */
+static int timer_enters_backoff(v380_cam_state state)
+{
+    v380_loop *l = v380_loop_new();
+    CHECK(l != NULL);
+    v380_camera_config cfg;
+    fill_camera_config(&cfg);
+    v380_camera cam;
+    v380_camera_init(&cam, &cfg, 0u);
+    cam.state = state;
+    cam.timer = -1; /* the fired handle is spent */
+    v380_camera_on_timer(&cam, l);
+    CHECK(cam.state == V380_CAM_BACKOFF);
+    CHECK(cam.timer >= 0);
+    v380_camera_shutdown(&cam, l);
+    v380_loop_free(l);
+    return 0;
+}
+
+static int connect_timeout_path(void)
+{
+    return timer_enters_backoff(V380_CAM_CONNECTING);
+}
+
+static int auth_timeout_path(void)
+{
+    return timer_enters_backoff(V380_CAM_AUTH_RX);
+}
+
+/* A camera that cannot arm its retry timer must abort the loop with the
+ * timer error instead of stalling in BACKOFF forever. A full timer table is
+ * the reproducible form of that condition. */
+static int timer_exhaustion_aborts(void)
+{
+    v380_loop *l = v380_loop_new();
+    CHECK(l != NULL);
+    int handles[V380_LOOP_MAX_TIMERS];
+    for (int i = 0; i < V380_LOOP_MAX_TIMERS; i++) {
+        handles[i] = v380_loop_timer(l, 60000u, V380_LK_TIMER, (uint32_t)i, 0);
+        CHECK(handles[i] >= 0);
+    }
+
+    v380_camera_config cfg;
+    fill_camera_config(&cfg);
+    v380_camera cam;
+    v380_camera_init(&cam, &cfg, 0u);
+    v380_camera_start(&cam, l); /* aborts the loop on timer exhaustion */
+
+    CHECK(v380_loop_run(l) == -ENOSPC);
+    CHECK(cam.state == V380_CAM_BACKOFF);
+    v380_camera_shutdown(&cam, l);
+    v380_loop_free(l);
+    return 0;
+}
+
+int main(void)
+{
+    RUN(backoff_sequence);
+    RUN(connect_timeout_path);
+    RUN(auth_timeout_path);
+    RUN(timer_exhaustion_aborts);
+    return test_report();
+}

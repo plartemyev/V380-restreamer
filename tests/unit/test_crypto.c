@@ -164,6 +164,37 @@ static int rand_below_bounds(void)
     return 0;
 }
 
+/* Bounds that divide 256 used to map limit to 0 and fail every draw; the
+ * documented range includes all of them, up to and including 256. */
+static int rand_below_divisors(void)
+{
+    static const uint32_t bounds[] = { 2u,  4u,  8u,  16u, 32u,
+                                       64u, 128u, 256u };
+    for (size_t i = 0; i < (sizeof(bounds) / sizeof(bounds[0])); i++) {
+        for (int draw = 0; draw < 32; draw++) {
+            uint32_t v = 999u;
+            CHECK(v380_crypto_rand_below(bounds[i], &v) == V380_CRYPTO_OK);
+            CHECK(v < bounds[i]);
+        }
+    }
+    /* Bound 2 must reach both residues. */
+    bool seen[2] = { false, false };
+    for (int draw = 0; draw < 64; draw++) {
+        uint32_t v = 0;
+        CHECK(v380_crypto_rand_below(2u, &v) == V380_CRYPTO_OK);
+        CHECK(v < 2u);
+        seen[v] = true;
+    }
+    CHECK(seen[0] && seen[1]);
+    /* Bound 255 is not a divisor but shares the upper boundary path. */
+    for (int draw = 0; draw < 16; draw++) {
+        uint32_t v = 999u;
+        CHECK(v380_crypto_rand_below(255u, &v) == V380_CRYPTO_OK);
+        CHECK(v < 255u);
+    }
+    return 0;
+}
+
 static int zero_wipes(void)
 {
     uint8_t buf[32];
@@ -184,6 +215,7 @@ int main(void)
     RUN(rand_bytes_differs);
     RUN(rand_alnum_charset);
     RUN(rand_below_bounds);
+    RUN(rand_below_divisors);
     RUN(zero_wipes);
     return test_report();
 }

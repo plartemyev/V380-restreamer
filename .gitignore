@@ -24,6 +24,7 @@ vgcore.*
 
 # Test and capture data
 tests/tmp/
+/tmp/
 *.pcap
 *.pcapng
 *.log

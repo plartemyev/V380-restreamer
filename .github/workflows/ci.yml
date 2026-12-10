@@ -1,0 +1,64 @@
+name: ci
+
+on: [push, pull_request]
+
+jobs:
+  build:
+    name: build (${{ matrix.cc }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc-14, clang-18]
+    env:
+      CC: ${{ matrix.cc }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build
+          pip install --break-system-packages 'meson>=1.4'
+      - name: Setup
+        run: meson setup build -Dwerror=true
+      - name: Compile
+        run: meson compile -C build
+      - name: Test
+        run: meson test -C build --print-errorlogs
+
+  analyze:
+    name: static analysis (cppcheck)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build cppcheck
+          pip install --break-system-packages 'meson>=1.4'
+      - name: Setup
+        run: meson setup build -Dwerror=true
+      - name: Compile
+        run: meson compile -C build
+      - name: cppcheck (zero findings required)
+        run: >
+          cppcheck --enable=warning,performance,portability
+          --error-exitcode=2 --inline-suppr --suppress=missingIncludeSystem
+          -Iinclude src
+
+  sanitize:
+    name: sanitize (asan + ubsan)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build
+          pip install --break-system-packages 'meson>=1.4'
+      - name: Setup
+        run: meson setup build-asan -Db_sanitize=address,undefined -Dwerror=true
+      - name: Compile
+        run: meson compile -C build-asan
+      - name: Test
+        run: meson test -C build-asan --print-errorlogs

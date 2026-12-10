@@ -1,0 +1,94 @@
+# Configuration
+
+Normative format: `PLAN.md` section 13.1. The parser is a strict INI subset:
+unknown keys or sections, duplicates, and malformed lines are errors reported
+with file and line. There are no includes, no environment expansion, and no
+multiline values.
+
+## Example
+
+```ini
+[server]
+bind = 0.0.0.0
+rtsp_port = 8554
+http_port = 8080
+log_level = info
+stream_mode = on_demand
+
+[camera front]
+id = <device-id>
+ip = 192.0.2.10
+username = <device-id>
+password_file = /etc/v380-restreamer/front.password
+streams = sd,hd
+```
+
+## Sections and keys
+
+### [server] (optional; defaults shown)
+
+| Key | Values | Default |
+|---|---|---|
+| `bind` | IPv4 literal | `0.0.0.0` |
+| `rtsp_port` | 1..65535 | `8554` |
+| `http_port` | 1..65535 | `8080` |
+| `log_level` | `debug`, `info`, `warn`, `error` | `info` |
+| `stream_mode` | `on_demand`, `always` | `on_demand` |
+
+### [camera <name>] (at least one required, max 16)
+
+Camera names are 1..64 characters of `[A-Za-z0-9_-]`, starting with a letter
+or digit; they appear in RTSP URLs and log fields.
+
+| Key | Values | Required |
+|---|---|---|
+| `id` | decimal, 1..4294967295 | yes |
+| `ip` | IPv4 literal (no DNS) | yes |
+| `username` | 1..32 printable ASCII, no spaces | no; defaults to `id` |
+| `password_file` | path, 1..1023 bytes | yes |
+| `streams` | unique subset of `sd,hd`, at least one | yes |
+
+Duplicate camera names and duplicate device ids are errors.
+
+## Syntax rules
+
+- `key = value`, one per line; whitespace around keys and values is trimmed.
+- Sections are `[server]` and `[camera <name>]`; keys before any section are
+  an error.
+- Comments start at `#` when the line begins with one (after whitespace) or
+  when preceded by whitespace. `#` inside a value without preceding
+  whitespace is kept.
+- Both LF and CRLF line endings are accepted.
+- Lines longer than 1024 bytes, embedded NUL bytes, and files with more than
+  4096 lines are rejected.
+- Decimal fields accept digits only (no sign, no `+`); ports must be in
+  1..65535.
+
+## Password files
+
+- The file must be a regular file with no permissions for group or other
+  (modes `0600` or `0400`).
+- It must contain exactly one line: the password after trimming CR/LF.
+  1..64 bytes, no NUL bytes; an empty password is an error.
+- Multiple cameras may reference the same password file.
+- Passwords never appear on the command line or in the config file, and they
+  are zeroized when the configuration is released.
+- systemd deployments may alternatively use `LoadCredential=`; point
+  `password_file` at the credential path.
+
+## Command line
+
+```
+v380-restreamer --config <path> [--log-level <level>] [--foreground]
+v380-restreamer --config <path> --check
+v380-restreamer --version
+v380-restreamer --help
+```
+
+- `--check` parses the config and reads every password file, prints a summary
+  (no secrets), and exits 0 on success, 1 on failure. No network is touched.
+- `--log-level` overrides `log_level` from the config.
+- `--foreground` is accepted; the service always runs in the foreground (no
+  daemonization; run it under systemd or a supervisor).
+- Exit code is 1 for usage/config errors and nonzero if the event loop fails;
+  a clean shutdown on SIGTERM/SIGINT exits 0.

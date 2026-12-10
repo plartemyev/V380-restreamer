@@ -1,0 +1,556 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+
+/* Unit tests for the strict config parser (PLAN.md section 17).
+ * Scratch files are created in the test working directory only; no real
+ * device data, only RFC 5737 documentation addresses and synthetic values. */
+
+#include "test_util.h"
+#include "v380/config.h"
+
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define CFG_PATH "v380-test-cfg.conf"
+#define PW_PATH "v380-test-pw.password"
+
+static const char full_body[] =
+    "id = 12345\n"
+    "ip = 192.0.2.10\n"
+    "streams = sd,hd\n"
+    "password_file = " PW_PATH "\n";
+
+static int write_text(const char *path, const char *text)
+{
+    FILE *f = fopen(path, "we");
+    if (f == NULL) {
+        return -1;
+    }
+    size_t n = strlen(text);
+    int rc = (fwrite(text, 1, n, f) == n) ? 0 : -1;
+    if (fclose(f) != 0) {
+        rc = -1;
+    }
+    return rc;
+}
+
+static int write_bytes(const char *path, const char *data, size_t n)
+{
+    FILE *f = fopen(path, "we");
+    if (f == NULL) {
+        return -1;
+    }
+    int rc = (fwrite(data, 1, n, f) == n) ? 0 : -1;
+    if (fclose(f) != 0) {
+        rc = -1;
+    }
+    return rc;
+}
+
+static int write_pw(const char *content, mode_t mode)
+{
+    /* A previous test case may have left the file read-only (0400). */
+    (void)chmod(PW_PATH, 0600);
+    int fd = open(PW_PATH, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        return -1;
+    }
+    int rc = 0;
+    size_t n = strlen(content);
+    if ((n > 0) && (write(fd, content, n) != (ssize_t)n)) {
+        rc = -1;
+    }
+    if (close(fd) != 0) {
+        rc = -1;
+    }
+    if (chmod(PW_PATH, mode) != 0) {
+        rc = -1;
+    }
+    return rc;
+}
+
+static v380_config_err load_str(const char *text, v380_config *cfg, char *err,
+                                size_t errlen)
+{
+    if (write_text(CFG_PATH, text) != 0) {
+        return V380_CONFIG_E_OPEN;
+    }
+    return v380_config_load(CFG_PATH, cfg, err, errlen);
+}
+
+static v380_config_err load_cam(const char *body, v380_config *cfg, char *err,
+                                size_t errlen)
+{
+    char text[2048];
+    (void)snprintf(text, sizeof(text), "[camera c1]\n%s", body);
+    return load_str(text, cfg, err, errlen);
+}
+
+static v380_config_err load_srv(const char *lines, v380_config *cfg, char *err,
+                                size_t errlen)
+{
+    char text[1024];
+    (void)snprintf(text, sizeof(text), "[server]\n%s", lines);
+    return load_str(text, cfg, err, errlen);
+}
+
+static int ok_full(void)
+{
+    CHECK(write_pw("pw-one", 0600) == 0);
+    static const char text[] =
+        "[server]\n"
+        "bind = 192.0.2.1\n"
+        "rtsp_port = 9554\n"
+        "http_port = 9080\n"
+        "log_level = debug\n"
+        "stream_mode = always\n"
+        "\n"
+        "[camera front]\n"
+        "id = 12345\n"
+        "ip = 192.0.2.10\n"
+        "username = operator1\n"
+        "streams = sd,hd\n"
+        "password_file = " PW_PATH "\n";
+    v380_config cfg;
+    char err[V380_CONFIG_ERROR_MAX];
+    CHECK(load_str(text, &cfg, err, sizeof(err)) == V380_CONFIG_OK);
+    CHECK(strcmp(cfg.server.bind, "192.0.2.1") == 0);
+    CHECK(cfg.server.rtsp_port == 9554);
+    CHECK(cfg.server.http_port == 9080);
+    CHECK(cfg.server.log_level == V380_LOG_DEBUG);
+    CHECK(cfg.server.always_on);
+    CHECK(cfg.camera_count == 1);
+    const v380_camera_config *c = &cfg.cameras[0];
+    CHECK(strcmp(c->name, "front") == 0);
+    CHECK(c->id == 12345);
+    CHECK(strcmp(c->ip, "192.0.2.10") == 0);
+    CHECK(strcmp(c->username, "operator1") == 0);
+    CHECK(c->password_len == 6);
+    CHECK(strcmp(c->password, "pw-one") == 0);
+    CHECK(c->has_stream[V380_STREAM_SD] && c->has_stream[V380_STREAM_HD]);
+    v380_config_zero(&cfg);
+    CHECK(c->password[0] == '\0'); /* zeroized with the rest */
+    return 0;
+}
+
+static int ok_defaults(void)
+{
+    CHECK(write_pw("pw", 0400) == 0);
+    v380_config cfg;
+    char err[V380_CONFIG_ERROR_MAX];
+    CHECK(load_cam(full_body, &cfg, err, sizeof(err)) == V380_CONFIG_OK);
+    CHECK(strcmp(cfg.server.bind, "0.0.0.0") == 0);
+    CHECK(cfg.server.bind_net == 0);
+    CHECK(cfg.server.rtsp_port == 8554);
+    CHECK(cfg.server.http_port == 8080);
+    CHECK(cfg.server.log_level == V380_LOG_INFO);
+    CHECK(!cfg.server.always_on);
+    CHECK(strcmp(cfg.cameras[0].username, "12345") == 0);
+    v380_config_zero(&cfg);
+    return 0;
+}
+
+static int ok_comments_and_crlf(void)
+{
+    CHECK(write_pw("pw", 0600) == 0);
+    static const char text[] =
+        "# leading comment\r\n"
+        "\r\n"
+        "[server]  # section comment\r\n"
+        "  bind = 192.0.2.1   # inline comment\r\n"
+        "rtsp_port=9554\r\n"
+        "stream_mode = always\r\n"
+        "[camera front-1_x]\r\n"
+        "  id = 12345\r\n"
+        "ip = 192.0.2.10\r\n"
+        "streams = sd\r\n"
+        "password_file = " PW_PATH "\r\n";
+    v380_config cfg;
+    char err[V380_CONFIG_ERROR_MAX];
+    CHECK(load_str(text, &cfg, err, sizeof(err)) == V380_CONFIG_OK);
+    CHECK(cfg.server.rtsp_port == 9554);
+    CHECK(cfg.server.always_on);
+    CHECK(strcmp(cfg.cameras[0].name, "front-1_x") == 0);
+    CHECK(cfg.camera_count == 1);
+    v380_config_zero(&cfg);
+    return 0;
+}
+
+static int ok_pw_variants(void)
+{
+    CHECK(write_pw("pw\r\n", 0600) == 0); /* CRLF terminated */
+    v380_config cfg;
+    char err[V380_CONFIG_ERROR_MAX];
+    CHECK(load_cam(full_body, &cfg, err, sizeof(err)) == V380_CONFIG_OK);
+    CHECK(strcmp(cfg.cameras[0].password, "pw") == 0);
+    v380_config_zero(&cfg);
+
+    CHECK(write_pw("pw", 0600) == 0); /* no trailing newline */
+    CHECK(load_cam(full_body, &cfg, err, sizeof(err)) == V380_CONFIG_OK);
+    CHECK(cfg.cameras[0].password_len == 2);
+    v380_config_zero(&cfg);
+
+    CHECK(write_pw("a.b-c_d1", 0600) == 0); /* punctuation kept */
+    CHECK(load_cam(full_body, &cfg, err, sizeof(err)) == V380_CONFIG_OK);
+    CHECK(strcmp(cfg.cameras[0].password, "a.b-c_d1") == 0);
+    v380_config_zero(&cfg);
+    return 0;
+}
+
+static int err_unknown_keys(void)
+{
+    CHECK(write_pw("pw", 0600) == 0);
+    v380_config cfg;
+    char err[V380_CONFIG_ERROR_MAX];
+
+    char unk_srv[2048];
+    (void)snprintf(unk_srv, sizeof(unk_srv), "[server]\nfrob = 1\n[camera c1]\n%s",
+                   full_body);
+    CHECK(load_str(unk_srv, &cfg, err, sizeof(err)) ==
+          V380_CONFIG_E_UNKNOWN_KEY);
+    CHECK(strstr(err, "unknown key") != NULL);
+    CHECK(strstr(err, "frob") != NULL);
+    CHECK(strstr(err, CFG_PATH ":2:") != NULL);
+    v380_config_zero(&cfg);
+
+    CHECK(load_cam("foo = 1\n", &cfg, err, sizeof(err)) ==
+          V380_CONFIG_E_UNKNOWN_KEY);
+    v380_config_zero(&cfg);
+    return 0;
+}
+
+static int err_sections(void)
+{
+    CHECK(write_pw("pw", 0600) == 0);
+    v380_config cfg;
+    char err[V380_CONFIG_ERROR_MAX];
+
+    CHECK(load_str("[servo]\n", &cfg, err, sizeof(err)) ==
+          V380_CONFIG_E_UNKNOWN_SECTION);
+    v380_config_zero(&cfg);
+    CHECK(load_str("[server\n", &cfg, err, sizeof(err)) ==
+          V380_CONFIG_E_SYNTAX);
+    v380_config_zero(&cfg);
+    CHECK(load_str("[server] junk\n", &cfg, err, sizeof(err)) ==
+          V380_CONFIG_E_SYNTAX);
+    v380_config_zero(&cfg);
+    CHECK(load_str("[]\n", &cfg, err, sizeof(err)) == V380_CONFIG_E_SYNTAX);
+    v380_config_zero(&cfg);
+    CHECK(load_str("id = 1\n", &cfg, err, sizeof(err)) ==
+          V380_CONFIG_E_SYNTAX); /* key outside any section */
+    v380_config_zero(&cfg);
+    CHECK(load_str("plainline\n", &cfg, err, sizeof(err)) ==
+          V380_CONFIG_E_SYNTAX);
+    v380_config_zero(&cfg);
+    CHECK(load_str("[camera bad!name]\nid = 1\nip = 192.0.2.10\nstreams = sd\n"
+                   "password_file = " PW_PATH "\n",
+                   &cfg, err, sizeof(err)) == V380_CONFIG_E_VALUE);
+    v380_config_zero(&cfg);
+    return 0;
+}
+
+static int err_duplicates(void)
+{
+    CHECK(write_pw("pw", 0600) == 0);
+    v380_config cfg;
+    char err[V380_CONFIG_ERROR_MAX];
+
+    CHECK(load_str("[server]\nrtsp_port = 1\nrtsp_port = 2\n", &cfg, err,
+                   sizeof(err)) == V380_CONFIG_E_DUPLICATE);
+    v380_config_zero(&cfg);
+    char dup_srv[2048];
+    (void)snprintf(dup_srv, sizeof(dup_srv), "[server]\n[camera c1]\n%s[server]\n",
+                   full_body);
+    CHECK(load_str(dup_srv, &cfg, err, sizeof(err)) ==
+          V380_CONFIG_E_DUPLICATE);
+    v380_config_zero(&cfg);
+    char dup_cam[4096];
+    (void)snprintf(dup_cam, sizeof(dup_cam), "[camera c1]\n%s[camera c1]\n%s",
+                   full_body, full_body);
+    CHECK(load_str(dup_cam, &cfg, err, sizeof(err)) ==
+          V380_CONFIG_E_DUPLICATE);
+    v380_config_zero(&cfg);
+    static const char two_cams[] =
+        "[camera c1]\nid = 12345\nip = 192.0.2.10\nstreams = sd\n"
+        "password_file = " PW_PATH "\n"
+        "[camera c2]\nid = 12345\nip = 192.0.2.11\nstreams = sd\n"
+        "password_file = " PW_PATH "\n";
+    CHECK(load_str(two_cams, &cfg, err, sizeof(err)) ==
+          V380_CONFIG_E_DUPLICATE);
+    v380_config_zero(&cfg);
+    CHECK(load_cam("id = 1\nid = 2\nip = 192.0.2.10\nstreams = sd\n"
+                   "password_file = " PW_PATH "\n",
+                   &cfg, err, sizeof(err)) == V380_CONFIG_E_DUPLICATE);
+    v380_config_zero(&cfg);
+    return 0;
+}
+
+static int err_bad_values(void)
+{
+    CHECK(write_pw("pw", 0600) == 0);
+    v380_config cfg;
+    char err[V380_CONFIG_ERROR_MAX];
+
+    static const char *const bad_ids[] = {
+        "id = 0\n", "id = 4294967296\n", "id = -1\n", "id = abc\n",
+        "id = 12345x\n", "id = \n"
+    };
+    for (size_t i = 0; i < (sizeof(bad_ids) / sizeof(bad_ids[0])); i++) {
+        CHECK(load_cam(bad_ids[i], &cfg, err, sizeof(err)) ==
+              V380_CONFIG_E_VALUE);
+        v380_config_zero(&cfg);
+    }
+
+    static const char *const bad_ports[] = {
+        "rtsp_port = 0\n", "rtsp_port = 70000\n", "rtsp_port = -1\n",
+        "rtsp_port = abc\n", "http_port = 0\n"
+    };
+    for (size_t i = 0; i < (sizeof(bad_ports) / sizeof(bad_ports[0])); i++) {
+        CHECK(load_srv(bad_ports[i], &cfg, err, sizeof(err)) ==
+              V380_CONFIG_E_VALUE);
+        v380_config_zero(&cfg);
+    }
+
+    static const char *const bad_binds[] = {
+        "bind = 1.2.3\n", "bind = abc\n", "bind = 256.0.0.1\n",
+        "bind = 192.0.2\n", "bind = \n"
+    };
+    for (size_t i = 0; i < (sizeof(bad_binds) / sizeof(bad_binds[0])); i++) {
+        CHECK(load_srv(bad_binds[i], &cfg, err, sizeof(err)) ==
+              V380_CONFIG_E_VALUE);
+        v380_config_zero(&cfg);
+    }
+
+    CHECK(load_srv("log_level = loud\n", &cfg, err, sizeof(err)) ==
+          V380_CONFIG_E_VALUE);
+    v380_config_zero(&cfg);
+    CHECK(load_srv("stream_mode = sometimes\n", &cfg, err, sizeof(err)) ==
+          V380_CONFIG_E_VALUE);
+    v380_config_zero(&cfg);
+    return 0;
+}
+
+static int err_bad_streams(void)
+{
+    CHECK(write_pw("pw", 0600) == 0);
+    v380_config cfg;
+    char err[V380_CONFIG_ERROR_MAX];
+
+    static const char *const bad[] = {
+        "streams = \n",      "streams = sd,4k\n", "streams = sd,\n",
+        "streams = ,sd\n",   "streams = sd,,hd\n", "streams = SD\n",
+    };
+    for (size_t i = 0; i < (sizeof(bad) / sizeof(bad[0])); i++) {
+        char body[512];
+        (void)snprintf(body, sizeof(body),
+                       "%sip = 192.0.2.10\npassword_file = " PW_PATH "\n",
+                       bad[i]);
+        CHECK(load_cam(body, &cfg, err, sizeof(err)) == V380_CONFIG_E_VALUE);
+        v380_config_zero(&cfg);
+    }
+    CHECK(load_cam("streams = sd,sd\nip = 192.0.2.10\n"
+                   "password_file = " PW_PATH "\n",
+                   &cfg, err, sizeof(err)) == V380_CONFIG_E_DUPLICATE);
+    v380_config_zero(&cfg);
+    return 0;
+}
+
+static int err_bad_username(void)
+{
+    CHECK(write_pw("pw", 0600) == 0);
+    v380_config cfg;
+    char err[V380_CONFIG_ERROR_MAX];
+
+    CHECK(load_cam("id = 1\nip = 192.0.2.10\nstreams = sd\n"
+                   "password_file = " PW_PATH "\nusername = \n",
+                   &cfg, err, sizeof(err)) == V380_CONFIG_E_VALUE);
+    v380_config_zero(&cfg);
+    CHECK(load_cam("id = 1\nip = 192.0.2.10\nstreams = sd\n"
+                   "password_file = " PW_PATH "\n"
+                   "username = abcdefghijklmnopqrstuvwxyz0123456\n",
+                   &cfg, err, sizeof(err)) == V380_CONFIG_E_VALUE);
+    v380_config_zero(&cfg);
+    CHECK(load_cam("id = 1\nip = 192.0.2.10\nstreams = sd\n"
+                   "password_file = " PW_PATH "\nusername = has space\n",
+                   &cfg, err, sizeof(err)) == V380_CONFIG_E_VALUE);
+    v380_config_zero(&cfg);
+    return 0;
+}
+
+static int err_missing_fields(void)
+{
+    CHECK(write_pw("pw", 0600) == 0);
+    v380_config cfg;
+    char err[V380_CONFIG_ERROR_MAX];
+
+    CHECK(load_str("[server]\n", &cfg, err, sizeof(err)) ==
+          V380_CONFIG_E_MISSING); /* no camera at all */
+    v380_config_zero(&cfg);
+    CHECK(load_cam("ip = 192.0.2.10\nstreams = sd\n"
+                   "password_file = " PW_PATH "\n",
+                   &cfg, err, sizeof(err)) == V380_CONFIG_E_MISSING);
+    CHECK(strstr(err, "camera 'c1': missing id") != NULL);
+    v380_config_zero(&cfg);
+    CHECK(load_cam("id = 1\nstreams = sd\npassword_file = " PW_PATH "\n", &cfg,
+                   err, sizeof(err)) == V380_CONFIG_E_MISSING);
+    v380_config_zero(&cfg);
+    CHECK(load_cam("id = 1\nip = 192.0.2.10\npassword_file = " PW_PATH "\n",
+                   &cfg, err, sizeof(err)) == V380_CONFIG_E_MISSING);
+    v380_config_zero(&cfg);
+    CHECK(load_cam("id = 1\nip = 192.0.2.10\nstreams = sd\n", &cfg, err,
+                   sizeof(err)) == V380_CONFIG_E_MISSING);
+    v380_config_zero(&cfg);
+    return 0;
+}
+
+static int err_limit_cameras(void)
+{
+    CHECK(write_pw("pw", 0600) == 0);
+    char text[8192];
+    size_t off = 0;
+    for (int i = 0; i < 17; i++) {
+        off += (size_t)snprintf(text + off, sizeof(text) - off,
+                                "[camera cam%02d]\nid = %d\nip = 192.0.2.%d\n"
+                                "streams = sd\npassword_file = " PW_PATH "\n",
+                                i, 100 + i, i + 1);
+    }
+    v380_config cfg;
+    char err[V380_CONFIG_ERROR_MAX];
+    CHECK(load_str(text, &cfg, err, sizeof(err)) == V380_CONFIG_E_LIMIT);
+    v380_config_zero(&cfg);
+    return 0;
+}
+
+static int err_oversized_input(void)
+{
+    v380_config cfg;
+    char err[V380_CONFIG_ERROR_MAX];
+
+    char long_line[1200];
+    (void)memset(long_line, 'x', sizeof(long_line) - 1);
+    long_line[sizeof(long_line) - 1] = '\0';
+    CHECK(load_str(long_line, &cfg, err, sizeof(err)) ==
+          V380_CONFIG_E_SYNTAX); /* > 1024 bytes */
+    v380_config_zero(&cfg);
+
+    CHECK(write_bytes(CFG_PATH, "id = 1\0junk\n", 12) == 0);
+    CHECK(v380_config_load(CFG_PATH, &cfg, err, sizeof(err)) ==
+          V380_CONFIG_E_SYNTAX); /* embedded NUL */
+    v380_config_zero(&cfg);
+
+    char many_lines[128];
+    (void)memset(many_lines, '\n', sizeof(many_lines) - 1);
+    many_lines[sizeof(many_lines) - 1] = '\0';
+    CHECK(load_str(many_lines, &cfg, err, sizeof(err)) ==
+          V380_CONFIG_E_MISSING); /* blank lines parse fine; no camera */
+    v380_config_zero(&cfg);
+    return 0;
+}
+
+static int err_open(void)
+{
+    v380_config cfg;
+    char err[V380_CONFIG_ERROR_MAX];
+    CHECK(v380_config_load("v380-test-does-not-exist.conf", &cfg, err,
+                           sizeof(err)) == V380_CONFIG_E_OPEN);
+    CHECK(strstr(err, "cannot open file") != NULL);
+    v380_config_zero(&cfg);
+    return 0;
+}
+
+static int err_password_files(void)
+{
+    v380_config cfg;
+    char err[V380_CONFIG_ERROR_MAX];
+    static const char body[] =
+        "id = 1\nip = 192.0.2.10\nstreams = sd\npassword_file = " PW_PATH "\n";
+
+    (void)unlink(PW_PATH); /* ensure the missing-file scenario */
+    CHECK(load_cam(body, &cfg, err, sizeof(err)) == V380_CONFIG_E_PASSWORD);
+    CHECK(strstr(err, "cannot open password_file") != NULL);
+    v380_config_zero(&cfg);
+
+    CHECK(write_pw("\n", 0600) == 0); /* empty password */
+    CHECK(load_cam(body, &cfg, err, sizeof(err)) == V380_CONFIG_E_PASSWORD);
+    v380_config_zero(&cfg);
+
+    char pw_64[65];
+    (void)memset(pw_64, 'x', 64);
+    pw_64[64] = '\0';
+    CHECK(write_pw(pw_64, 0600) == 0); /* boundary: exactly 64 bytes */
+    CHECK(load_cam(body, &cfg, err, sizeof(err)) == V380_CONFIG_OK);
+    CHECK(cfg.cameras[0].password_len == 64);
+    v380_config_zero(&cfg);
+
+    char pw_65[66];
+    (void)memset(pw_65, 'x', 65);
+    pw_65[65] = '\0';
+    CHECK(write_pw(pw_65, 0600) == 0); /* boundary: 65 bytes rejected */
+    CHECK(load_cam(body, &cfg, err, sizeof(err)) == V380_CONFIG_E_PASSWORD);
+    v380_config_zero(&cfg);
+
+    CHECK(write_pw("a\nb\n", 0600) == 0); /* two lines */
+    CHECK(load_cam(body, &cfg, err, sizeof(err)) == V380_CONFIG_E_PASSWORD);
+    CHECK(strstr(err, "exactly one line") != NULL);
+    v380_config_zero(&cfg);
+
+    CHECK(write_pw("pw", 0644) == 0); /* too open */
+    CHECK(load_cam(body, &cfg, err, sizeof(err)) == V380_CONFIG_E_PASSWORD);
+    CHECK(strstr(err, "permissions too open") != NULL);
+    v380_config_zero(&cfg);
+    CHECK(write_pw("pw", 0640) == 0); /* group-readable */
+    CHECK(load_cam(body, &cfg, err, sizeof(err)) == V380_CONFIG_E_PASSWORD);
+    v380_config_zero(&cfg);
+
+    CHECK(write_text(CFG_PATH,
+                     "[camera c1]\nid = 1\nip = 192.0.2.10\nstreams = sd\n"
+                     "password_file = .\n") == 0);
+    CHECK(v380_config_load(CFG_PATH, &cfg, err, sizeof(err)) ==
+          V380_CONFIG_E_PASSWORD); /* directory, not a regular file */
+    CHECK(strstr(err, "not a regular file") != NULL);
+    v380_config_zero(&cfg);
+    return 0;
+}
+
+static int error_names(void)
+{
+    char seen[16][64];
+    for (int i = 0; i <= (int)V380_CONFIG_E_PASSWORD; i++) {
+        const char *name =
+            v380_config_errstr((v380_config_err)i); /* enum is sequential */
+        CHECK((name != NULL) && (name[0] != '\0'));
+        for (int j = 0; j < i; j++) {
+            CHECK(strcmp(name, seen[j]) != 0);
+        }
+        CHECK(strlen(name) < sizeof(seen[0]));
+        (void)snprintf(seen[i], sizeof(seen[i]), "%s", name);
+    }
+    CHECK(strcmp(v380_stream_name(V380_STREAM_SD), "sd") == 0);
+    CHECK(strcmp(v380_stream_name(V380_STREAM_HD), "hd") == 0);
+    return 0;
+}
+
+int main(void)
+{
+    RUN(ok_full);
+    RUN(ok_defaults);
+    RUN(ok_comments_and_crlf);
+    RUN(ok_pw_variants);
+    RUN(err_unknown_keys);
+    RUN(err_sections);
+    RUN(err_duplicates);
+    RUN(err_bad_values);
+    RUN(err_bad_streams);
+    RUN(err_bad_username);
+    RUN(err_missing_fields);
+    RUN(err_limit_cameras);
+    RUN(err_oversized_input);
+    RUN(err_open);
+    RUN(err_password_files);
+    RUN(error_names);
+    (void)unlink(CFG_PATH);
+    (void)unlink(PW_PATH);
+    return test_report();
+}

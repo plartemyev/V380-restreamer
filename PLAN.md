@@ -75,7 +75,7 @@ License: GPL-2.0-only. See `LICENSE`.
 | Compilers | GCC >= 14 or Clang >= 18, `-Werror` in CI |
 | Build | Meson >= 1.4 + Ninja |
 | Crypto | OpenSSL libcrypto >= 3.0 (`EVP_*`, `RAND_bytes`) |
-| Event loop | Linux `epoll`, `signalfd`, `timerfd`, nonblocking sockets |
+| Event loop | Linux `epoll`, `signalfd`, timer min-heap, nonblocking sockets; single static dispatch, no callbacks |
 | Threads | Single reactor thread for v1; optional worker pool later |
 | Media | Raw H.264 packetization; no FFmpeg/GStreamer |
 | XML/HTTP | Small in-tree tokenizer/HTTP/1.1 server for ONVIF; no libxml2 |
@@ -127,6 +127,7 @@ Dependency policy:
 │   ├── config.c
 │   ├── log.c
 │   ├── loop.c
+│   ├── service.c
 │   ├── net.c
 │   ├── camera.c
 │   ├── stream.c
@@ -206,7 +207,8 @@ One process, one reactor thread, no blocking calls in the event loop:
 |---|---|
 | `config` | Parse/validate INI, secrets, limits; immutable after startup |
 | `log` | Structured key=value logging, levels, rate limiting, no secrets |
-| `loop` | epoll registration, timers, signalfd, graceful shutdown |
+| `loop` | epoll registration, timer heap, signalfd, graceful shutdown; no callbacks |
+| `service` | Single static dispatch entry called by `loop`; bounded event routing to subsystem handlers |
 | `net` | Nonblocking connect/accept, exact read/write helpers, address formatting |
 | `camera` | Camera lifecycle, stream state machines, reconnect/backoff, PTZ queue |
 | `auth` | Cmd 1167/1168 build/parse, password envelope, capability decode |
@@ -220,7 +222,7 @@ One process, one reactor thread, no blocking calls in the event loop:
 | `http` | HTTP/1.1 listener, health/metrics, ONVIF transport |
 | `onvif` | SOAP dispatch, device/media/PTZ services |
 | `xml` | Bounded XML tokenizer, no DTD/entities, depth limit |
-| `util` | Bounds-checked buffers, endian helpers, time, hex, random |
+| `util` | Bounds-checked buffers, endian helpers, time, hex, random, assertion facility |
 
 ### 5.3 Concurrency and ownership
 
@@ -229,8 +231,14 @@ One process, one reactor thread, no blocking calls in the event loop:
   is a state machine.
 - Frame references are `struct frame { _Atomic uint32_t refs; ... }` so a future
   worker pool can be added without changing clients.
-- No allocation on the hot path after warm-up where practical: frame buffers
-  use size-class pools; connection objects use a free list.
+- No dynamic memory allocation after startup initialization (rule 3, §16.1):
+  frame buffers live in fixed-capacity size-class pools, connection objects in
+  fixed-capacity free lists, both sized from the §13.3 limits at init;
+  exhaustion drops data or refuses new work and never allocates.
+- Dispatch uses no function pointers (rule 9, §16.1): watchers are registered
+  as `(kind, slot)` pairs; on readiness, timer expiry, or signal the loop makes
+  exactly one static call `v380_service_dispatch(kind, id, events)`, which
+  routes events via a bounded `switch` over a closed enum.
 - A slow RTSP client must never stall a camera. Its queue is bounded; P-frames
   may be dropped, keyframes are retained, and a permanently slow client is
   disconnected.
@@ -309,10 +317,15 @@ NEW ─> OPTIONS/DESCRIBE ─> SETUP ─> PLAY ─> STREAMING ─> TEARDOWN/EOF
 - `accept4` with `SOCK_NONBLOCK | SOCK_CLOEXEC`; per-IP connection caps.
 - `TCP_NODELAY` on camera and RTSP sockets; `SO_KEEPALIVE` optional.
 - Level-triggered epoll for clarity; `EPOLLRDHUP` handled.
+- The epoll event cookie is the watcher slot index (an integer), never a pointer.
+- Per-wake drain caps: at most 64 fragments or RTP packets per source per
+  dispatch, so no source starves the loop and every loop is statically
+  bounded (rule 2, §16.1).
 - Read/write helpers use deadlines and return `WOULD_BLOCK` rather than
   blocking; no `recv(..., MSG_WAITALL)`.
-- Timers: min-heap of `{deadline, callback, arg}`; `epoll_wait` timeout is the
-  next deadline; no per-connection timerfd.
+- Timers: fixed-capacity min-heap of `{deadline, kind, id, period}` with
+  iterative (non-recursive) heap operations; `epoll_wait` timeout is the next
+  deadline; no per-connection timerfd.
 - `signalfd` for SIGTERM/SIGINT/SIGHUP; block signals in all threads.
 - `getrandom(2)` for session IDs, SSRC, random password key; fallback to
   `/dev/urandom`.
@@ -322,7 +335,9 @@ NEW ─> OPTIONS/DESCRIBE ─> SETUP ─> PLAY ─> STREAMING ─> TEARDOWN/EOF
   `write` in a loop without checking `EAGAIN`.
 - Camera read buffer 64 KiB; auth 520/256; prelogin 256/16; media 256/32;
   frame payload capped at 1 MiB per fragment and 8 MiB per assembled frame.
-- All lengths validated with `stdckdint.h`; no signed/unsigned truncation.
+- All length arithmetic validated through the checked-arithmetic helpers in
+  `util` (C23 `stdckdint.h` or compiler builtins behind one flagged macro);
+  no signed/unsigned truncation.
 
 ---
 
@@ -639,7 +654,8 @@ Checks:
 
 - `-std=c23`, `-Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wformat=2
   -Wundef -Wcast-qual -Wwrite-strings -Werror`.
-- `clang-tidy`, `scan-build`, `cppcheck` (optional in CI).
+- `cppcheck` or `clang-tidy` clean (zero findings) on every change;
+  `scan-build` periodic (rule 10, §16.1).
 - `valgrind --leak-check=full` on unit/integration tests.
 - `clang -fsanitize=fuzzer,address` for frame/RTSP/XML parsers.
 - `gcov`/`lcov` coverage report; target >= 80% for protocol/crypto/RTSP.
@@ -647,15 +663,64 @@ Checks:
   if practical).
 - Markdown lint for docs; SPDX license check.
 
-Coding rules:
+### 16.1 Power-of-Ten coding rules
 
-- C23, no compiler extensions unless isolated behind `#if defined(__GNUC__)`.
-- No VLAs, no `alloca`, no unbounded stack buffers for network data.
-- `[[nodiscard]]` on functions returning status; explicit error enums.
-- Fixed-width integers; `stdckdint.h` for size arithmetic.
-- No global mutable state except the single service instance owned by `main`.
-- No `strcpy`, `sprintf`, `gets`; use bounds-checked helpers.
-- Every allocation has an owner and a cleanup path; tests run under ASan/LSan.
+The implementation follows the ten Power-of-Ten rules. The rules govern all
+service code (`src/`, `include/`); test, fuzz, and mock harnesses follow them
+where practical and may use standard `assert()` and callbacks.
+
+1. **Simple control flow.** No `goto`, no `setjmp`/`longjmp`, no direct or
+   indirect recursion; heap operations, parsers, and walks are iterative.
+   Early error returns are allowed.
+2. **Bounded loops.** Every loop has a statically provable upper bound. Loops
+   draining runtime data (sockets, queues, timer heaps) carry an explicit
+   iteration cap; exceeding the cap is an assertion failure and the enclosing
+   function returns an error.
+3. **No dynamic allocation after initialization.** Memory is allocated only
+   during startup (config load, pool sizing). Frame pools, queues, and
+   connection storage are fixed-capacity structures sized from the §13.3
+   limits; exhaustion drops data or refuses new work. No VLAs, no `alloca`,
+   no unbounded stack buffers for network data. Every allocation has an
+   owner and a cleanup path; tests run under ASan/LSan.
+4. **Function length.** No function exceeds 60 lines (one printed page).
+5. **Assertions.** Service code uses the side-effect-free `V380_ASSERT(cond)`
+   facility (defined in `include/v380/assert.h`): on failure it logs file,
+   line, and the condition, and evaluates to false so the enclosing function
+   can return an error to its caller, giving every failure an explicit
+   recovery action. Irrecoverable startup invariants abort with a logged
+   message. Service code averages at least two assertions per function;
+   `NDEBUG` does not disable them, and selective disabling on a measured
+   hot path requires review justification.
+6. **Scope.** Data objects are declared at the smallest scope that works; no
+   object is reused for incompatible purposes. No global mutable state except
+   the single service instance owned by `main`.
+7. **Return values and parameters.** Every non-void return value is checked;
+   deliberate ignores are `(void)`-cast with a one-line justification.
+   `[[nodiscard]]` on status-returning functions; explicit error enums.
+   Every function validates its parameters on entry. No `strcpy`, `sprintf`,
+   `gets`; use bounds-checked helpers. Fixed-width integers everywhere.
+8. **Preprocessor.** Only `#include` and simple object-like macros; no token
+   pasting, no variadic or recursive macros. Conditional compilation is
+   limited to the allowlist below; any new directive needs a justification
+   in review.
+9. **Pointers and dispatch.** At most one level of pointer dereference; no
+   `T **` anywhere (cross-references use arrays of handles/indices); no
+   dereference hidden in macros or typedefs. No function pointers: the loop
+   performs exactly one static call `v380_service_dispatch(kind, id, events)`
+   and the service routes with a bounded `switch` over a closed enum, so the
+   call graph stays statically analyzable.
+10. **Warnings and analysis.** Compile from day one with the strict warning
+    set and `-Werror` (zero warnings); keep at least one static analyzer
+    (`cppcheck` or `clang-tidy`) clean at all times. Findings are fixed, not
+    silenced, even when the analyzer is wrong: rewrite the construct.
+
+Conditional-compilation allowlist:
+
+| Directive | Location | Justification |
+|---|---|---|
+| `_POSIX_C_SOURCE=200809L` feature macro | global compile flag | exposes POSIX declarations under `-std=c23` |
+| `#if defined(__GNUC__)` around the printf-format attribute | `include/v380/log.h` | `format` checking is a compiler extension |
+| checked-arithmetic backend selection (one `#if`) | `include/v380/util.h` | C23 `<stdckdint.h>` vs compiler builtins for libc portability |
 
 ---
 
@@ -745,7 +810,8 @@ Coding rules:
 
 - Meson project, `main`, config parser, logging, event loop skeleton, `--check`,
   `--version`, CI, license headers.
-- Exit: builds with `-Werror`; config tests pass; no camera code.
+- Exit: builds with `-Werror` (zero warnings); config tests pass; static
+  analysis clean (rule 10); no camera code.
 
 ### M1 - Authentication
 
@@ -896,6 +962,8 @@ WantedBy=multi-user.target
 
 - GPL-2.0-only license and SPDX headers on every source file.
 - Clean-room provenance documented; no copied/translated prior code.
+- Power-of-Ten rules (§16.1) hold across service code, verified in review
+  and CI.
 - 4 cameras x SD+HD supported; 8 RTSP clients; 24 h mock soak; 1 h real camera.
 - Auth, prelogin, media login, 303, frame assembly, decryption, H.264 RTSP, PCMA.
 - Reconnect/backoff works through camera resets and network loss.

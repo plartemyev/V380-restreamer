@@ -7,9 +7,12 @@ the vendor cloud.
 
 ## Status
 
-Planning. This repository currently contains the implementation plan and the
-normative LAN protocol notes. Service code starts with milestone M0 in
-`PLAN.md`.
+Under development. Milestone **M0** (repository and skeleton) is implemented:
+Meson build with `-Werror`, strict config parser with password-file
+validation, structured logging, the event-loop skeleton with signalfd
+shutdown handling, the CLI with `--check`/`--version`, unit tests, and CI.
+No camera protocol code yet; M1 (authentication) is next. See `PLAN.md` for
+the milestone plan and section 16.1 for the coding rules.
 
 ## Planned capabilities
 
@@ -29,7 +32,26 @@ MJPEG, a web UI, and full ONVIF conformance.
 
 - [PLAN.md](PLAN.md) - architecture, milestones, testing, risks
 - [docs/PROTOCOL.md](docs/PROTOCOL.md) - clean-room LAN wire specification
+- [docs/CONFIGURATION.md](docs/CONFIGURATION.md) - config format and CLI
 - [CONTRIBUTING.md](CONTRIBUTING.md) - clean-room and coding rules
+
+## Building
+
+Requirements: Linux, GCC >= 14 or Clang >= 18, Meson >= 1.4, Ninja.
+
+```bash
+meson setup build -Dwerror=true
+meson compile -C build
+meson test -C build
+./build/src/v380-restreamer --config v380.conf --check
+```
+
+Sanitizer build:
+
+```bash
+meson setup build-asan --buildtype=debug -Db_sanitize=address,undefined
+meson test -C build-asan
+```
 
 ## License
 

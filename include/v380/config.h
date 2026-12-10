@@ -1,0 +1,82 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+
+/* Strict INI-subset configuration (PLAN.md section 13.1). The parser keeps
+ * everything in fixed-size buffers and performs no dynamic allocation. */
+
+#ifndef V380_CONFIG_H
+#define V380_CONFIG_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "v380/log.h"
+
+#define V380_CONFIG_MAX_CAMERAS 16
+#define V380_CONFIG_NAME_MAX 64
+#define V380_CONFIG_USERNAME_MAX 32
+#define V380_CONFIG_PASSWORD_MAX 64
+#define V380_CONFIG_PATH_MAX 1024
+#define V380_CONFIG_ERROR_MAX 512
+
+typedef enum {
+    V380_STREAM_SD = 0,
+    V380_STREAM_HD = 1,
+    V380_STREAM_COUNT = 2
+} v380_stream_kind;
+
+typedef enum {
+    V380_CONFIG_OK = 0,
+    V380_CONFIG_E_OPEN,
+    V380_CONFIG_E_READ,
+    V380_CONFIG_E_SYNTAX,
+    V380_CONFIG_E_UNKNOWN_SECTION,
+    V380_CONFIG_E_UNKNOWN_KEY,
+    V380_CONFIG_E_DUPLICATE,
+    V380_CONFIG_E_VALUE,
+    V380_CONFIG_E_MISSING,
+    V380_CONFIG_E_LIMIT,
+    V380_CONFIG_E_PASSWORD
+} v380_config_err;
+
+const char *v380_config_errstr(v380_config_err err);
+const char *v380_stream_name(v380_stream_kind kind);
+
+typedef struct {
+    char name[V380_CONFIG_NAME_MAX + 1];
+    char username[V380_CONFIG_USERNAME_MAX + 1]; /* defaults to id as decimal */
+    char ip[16];                                 /* INET_ADDRSTRLEN */
+    uint32_t ip_net;                             /* network byte order */
+    uint32_t id;
+    char password_file[V380_CONFIG_PATH_MAX];
+    char password[V380_CONFIG_PASSWORD_MAX + 1]; /* secret; zeroize after use */
+    size_t password_len;
+    bool has_stream[V380_STREAM_COUNT];
+} v380_camera_config;
+
+typedef struct {
+    char bind[16];   /* INET_ADDRSTRLEN */
+    uint32_t bind_net; /* network byte order */
+    uint16_t rtsp_port;
+    uint16_t http_port;
+    v380_log_level log_level;
+    bool always_on; /* stream_mode: on_demand (false) | always (true) */
+} v380_server_config;
+
+typedef struct {
+    v380_server_config server;
+    v380_camera_config cameras[V380_CONFIG_MAX_CAMERAS];
+    size_t camera_count;
+} v380_config;
+
+/* Parses and validates the file, then reads every password file. On any
+ * error *cfg is zeroized (secrets included) before returning. err receives a
+ * "<path>:<line>: message" string when err/errlen are provided. */
+[[nodiscard]] v380_config_err v380_config_load(const char *path,
+                                               v380_config *cfg, char *err,
+                                               size_t errlen);
+
+/* Zeroizes the whole structure, including password material. */
+void v380_config_zero(v380_config *cfg);
+
+#endif /* V380_CONFIG_H */

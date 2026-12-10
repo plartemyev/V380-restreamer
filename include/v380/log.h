@@ -33,4 +33,10 @@ const char *v380_log_level_name(v380_log_level level);
 void v380_log(v380_log_level level, const char *component, const char *event,
               const char *fmt, ...) V380_PRINTF_FMT(4, 5);
 
+/* Low-level single-line sink writer. It performs no level filtering and no
+ * assertions, so the assertion facility can use it without creating a
+ * recursive call graph (rule 1). component, event and fields are optional. */
+void v380_log_emit(v380_log_level level, const char *component,
+                   const char *event, const char *fields);
+
 #endif /* V380_LOG_H */

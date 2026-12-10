@@ -1,9 +1,9 @@
 # Implementation Plan: V380 Restreamer
 
-Status: planning. No service code exists yet. This document defines the
-clean-room implementation plan for a pure C23 Linux service that talks to V380
-cameras over the LAN and republishes their streams over RTSP/ONVIF without any
-cloud dependency.
+Status: M0 (repository and skeleton) is implemented; M1 (authentication) is
+next. This document defines the clean-room implementation plan for a pure C23
+Linux service that talks to V380 cameras over the LAN and republishes their
+streams over RTSP/ONVIF without any cloud dependency.
 
 Normative protocol notes: `docs/PROTOCOL.md`.
 Contributor rules: `CONTRIBUTING.md`.
@@ -152,6 +152,7 @@ Dependency policy:
 │       └── rand.c
 ├── tests/
 │   ├── unit/
+│   ├── cli/
 │   ├── integration/
 │   ├── fuzz/
 │   └── mock/
@@ -369,7 +370,8 @@ mock camera and unit tests are built from the spec, not from copied code.
   home-grown constructions.
 - Password envelope (tested working construction):
   - 16-char random ASCII alphanumeric key.
-  - Password bytes copied into a zeroed 48-byte buffer.
+  - Password bytes copied into a zeroed 48-byte buffer. Config validation
+    caps passwords at 48 bytes; longer input is rejected, never truncated.
   - AES-128-ECB encrypt 48 bytes with `macrovideo+*#!^@` (no padding).
   - AES-128-ECB encrypt 48 bytes with the random key (no padding).
   - Field = random key (16) + encrypted block (48).
@@ -560,9 +562,12 @@ streams = hd
 - Duplicate camera names or IDs are errors.
 - `id` is decimal, 1..2^32-1; `ip` is an IPv4 literal; `streams` is a unique
   subset of `sd,hd`.
-- Password file: first line, trimmed CR/LF, 1..64 bytes, no NUL; must be a
-  regular file not readable by group/other (mode 0600 or 0400). Empty password
-  is an error.
+- Password file: first line, trimmed CR/LF, 1..48 bytes, no NUL; must be a
+  regular file not readable by group/other (for example mode 0600 or 0400).
+  Empty password is an error. The 48-byte bound is the cmd 1167 envelope
+  plaintext size (section 9); longer passwords are rejected at validation,
+  never truncated. Named pipes and other non-regular files are rejected
+  without blocking.
 - No password on the command line, no password in the config file.
 
 ### 13.2 CLI
@@ -654,8 +659,9 @@ Checks:
 
 - `-std=c23`, `-Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wformat=2
   -Wundef -Wcast-qual -Wwrite-strings -Werror`.
-- `cppcheck` or `clang-tidy` clean (zero findings) on every change;
-  `scan-build` periodic (rule 10, §16.1).
+- `cppcheck` and `clang-tidy` clean (zero findings) on every change;
+  `scan-build` periodic (rule 10, §16.1). The reviewed check set lives in
+  `.clang-tidy` and runs in CI.
 - `valgrind --leak-check=full` on unit/integration tests.
 - `clang -fsanitize=fuzzer,address` for frame/RTSP/XML parsers.
 - `gcov`/`lcov` coverage report; target >= 80% for protocol/crypto/RTSP.
@@ -675,7 +681,9 @@ where practical and may use standard `assert()` and callbacks.
 2. **Bounded loops.** Every loop has a statically provable upper bound. Loops
    draining runtime data (sockets, queues, timer heaps) carry an explicit
    iteration cap; exceeding the cap is an assertion failure and the enclosing
-   function returns an error.
+   function returns an error. The single documented exception is the reactor's
+   top-level `epoll_wait` loop, which intentionally runs until a shutdown
+   signal; its per-iteration work is bounded.
 3. **No dynamic allocation after initialization.** Memory is allocated only
    during startup (config load, pool sizing). Frame pools, queues, and
    connection storage are fixed-capacity structures sized from the §13.3
@@ -688,27 +696,40 @@ where practical and may use standard `assert()` and callbacks.
    line, and the condition, and evaluates to false so the enclosing function
    can return an error to its caller, giving every failure an explicit
    recovery action. Irrecoverable startup invariants abort with a logged
-   message. Service code averages at least two assertions per function;
-   `NDEBUG` does not disable them, and selective disabling on a measured
-   hot path requires review justification.
+   message. Service code averages at least two assertions per function
+   (currently >2); `NDEBUG` does not disable them, and selective disabling on
+   a measured hot path requires review justification. The facility is
+   implemented with zero assertions of its own so it cannot re-enter itself
+   (rule 1), and pure character classifiers carry none because they have no
+   meaningful Boolean precondition.
 6. **Scope.** Data objects are declared at the smallest scope that works; no
    object is reused for incompatible purposes. No global mutable state except
-   the single service instance owned by `main`.
+   the single service instance owned by `main` and the logging configuration
+   (level and sink), which is set once at startup; the sink setter exists for
+   unit tests.
 7. **Return values and parameters.** Every non-void return value is checked;
    deliberate ignores are `(void)`-cast with a one-line justification.
    `[[nodiscard]]` on status-returning functions; explicit error enums.
    Every function validates its parameters on entry. No `strcpy`, `sprintf`,
    `gets`; use bounds-checked helpers. Fixed-width integers everywhere.
-8. **Preprocessor.** Only `#include` and simple object-like macros; no token
-   pasting, no variadic or recursive macros. Conditional compilation is
-   limited to the allowlist below; any new directive needs a justification
-   in review.
+8. **Preprocessor.** Only `#include`, include guards, simple object-like
+   macros, and the two reviewed function-like macros below; no token pasting,
+   no variadic or recursive macros. Conditional compilation is limited to the
+   allowlist below; any new directive needs a justification in review.
+   Function-like macros are permitted only for the rule 5 assertion facility
+   (`V380_ASSERT(cond)`, which needs `#cond`, `__FILE__`, and `__LINE__`) and
+   for the printf-format annotation (`V380_PRINTF_FMT(a, b)`); both expand to
+   complete syntactic units and contain no token pasting.
 9. **Pointers and dispatch.** At most one level of pointer dereference; no
    `T **` anywhere (cross-references use arrays of handles/indices); no
-   dereference hidden in macros or typedefs. No function pointers: the loop
-   performs exactly one static call `v380_service_dispatch(kind, id, events)`
-   and the service routes with a bounded `switch` over a closed enum, so the
-   call graph stays statically analyzable.
+   dereference hidden in macros or typedefs. The sole exception is the
+   `argv` chain required by the C `main` signature: `main(int, char **)` and
+   `parse_args(int, char *const argv[], ...)` may pass it; every other API
+   uses spans by value or single-level out-pointers. No function pointers: the
+   loop performs exactly one static call
+   `v380_service_dispatch(kind, id, events)` and the service routes with a
+   bounded `switch` over a closed enum, so the call graph stays statically
+   analyzable.
 10. **Warnings and analysis.** Compile from day one with the strict warning
     set and `-Werror` (zero warnings); keep at least one static analyzer
     (`cppcheck` or `clang-tidy`) clean at all times. Findings are fixed, not
@@ -718,6 +739,7 @@ Conditional-compilation allowlist:
 
 | Directive | Location | Justification |
 |---|---|---|
+| `#ifndef`/`#define`/`#endif` include guards | every header | standard boilerplate that prevents multiple inclusion |
 | `_POSIX_C_SOURCE=200809L` feature macro | global compile flag | exposes POSIX declarations under `-std=c23` |
 | `#if defined(__GNUC__)` around the printf-format attribute | `include/v380/log.h` | `format` checking is a compiler extension |
 | checked-arithmetic backend selection (one `#if`) | `include/v380/util.h` | C23 `<stdckdint.h>` vs compiler builtins for libc portability |
@@ -728,7 +750,11 @@ Conditional-compilation allowlist:
 
 ### Unit tests
 
-- Config parser: valid/invalid, unknown keys, duplicate sections, permissions.
+- Config parser: valid/invalid, unknown keys, duplicate sections, permissions,
+  FIFO/non-regular files (no blocking), the 4096-line and 64-character name
+  boundaries, and equal rtsp/http ports.
+- CLI: `--version`, `--help`, `--check`, option parsing, duplicate options,
+  and exit codes.
 - Endian/buffer helpers, overflow checks.
 - Password envelope: deterministic vector; static-key AES vector; random key
   charset.

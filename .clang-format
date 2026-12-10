@@ -1,0 +1,13 @@
+# Repository style for clang-format (CONTRIBUTING.md, coding standard).
+# The tree predates this file and is not mass-reformatted; apply the style to
+# new and modified code, and keep unrelated formatting out of diffs.
+BasedOnStyle: LLVM
+IndentWidth: 4
+ContinuationIndentWidth: 4
+ColumnLimit: 80
+BreakBeforeBraces: Attach
+AllowShortFunctionsOnASingleLine: None
+AllowShortIfStatementsOnASingleLine: false
+SortIncludes: Never
+PointerAlignment: Right
+AlignAfterOpenBracket: Align

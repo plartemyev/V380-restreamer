@@ -1,0 +1,22 @@
+# Rule 10 (PLAN.md section 16.1): keep at least one static analyzer clean.
+#
+# The default check set is intentionally focused on correctness and
+# portability. Checks that conflict with reviewed project decisions are
+# disabled explicitly so a new finding cannot be silenced ad hoc:
+#   - easily-swappable-parameters: span/meta parameters are reviewed by hand;
+#   - insecureAPI.DeprecatedOrUnsafeBufferHandling: the POSIX C string/stdio
+#     APIs are the intended interface (no Annex K);
+#   - misc-include-cleaner: too noisy for the small explicit include lists.
+Checks: >
+  -*,
+  bugprone-*,
+  cert-*,
+  clang-analyzer-*,
+  performance-*,
+  portability-*,
+  -bugprone-easily-swappable-parameters,
+  -clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,
+  -misc-include-cleaner
+WarningsAsErrors: '*'
+HeaderFilterRegex: '.*'
+FormatStyle: none

@@ -8,12 +8,13 @@
 #include "v380/log.h"
 #include "v380/loop.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 
-#ifndef V380_VERSION
-#define V380_VERSION "unknown"
-#endif
+/* V380_VERSION is supplied unconditionally by the Meson build
+ * (src/meson.build); there is no conditional-compilation fallback because
+ * rule 8 (section 16.1) restricts directives to the reviewed allowlist. */
 
 static const char usage_text[] =
     "usage: v380-restreamer --config <path> [options]\n"
@@ -29,6 +30,9 @@ static const char usage_text[] =
 
 static void print_usage(FILE *out)
 {
+    if (!V380_ASSERT(out != NULL)) {
+        return;
+    }
     /* Diagnostics on a closed stream have no recovery path. */
     (void)fputs(usage_text, out);
 }
@@ -46,29 +50,88 @@ typedef enum {
     OPT_ERROR
 } opt_status;
 
-/* Matches "--name value" and "--name=value"; returns the inline part or
- * NULL. Anything beyond the name (e.g. "--configx") does not match. */
-static bool match_opt(const char *arg, const char *name, const char **inline_val)
+typedef struct {
+    bool matched;
+    const char *inline_val; /* NULL when the value is the next argv entry */
+} opt_match;
+
+/* Matches "--name value" and "--name=value". The result is returned by value
+ * so no pointer-to-pointer parameter is needed (rule 9). Anything beyond the
+ * name (e.g. "--configx") does not match. */
+static opt_match match_opt(const char *arg, const char *name)
 {
+    opt_match m = { .matched = false, .inline_val = NULL };
+    if (!V380_ASSERT(arg != NULL) || !V380_ASSERT(name != NULL)) {
+        return m;
+    }
     size_t n = strlen(name);
+    if (!V380_ASSERT(n > 0)) {
+        return m;
+    }
     if (strncmp(arg, name, n) != 0) {
-        return false;
+        return m;
     }
     if (arg[n] == '=') {
-        *inline_val = arg + n + 1;
-        return true;
+        m.matched = true;
+        m.inline_val = arg + n + 1;
+        return m;
     }
     if (arg[n] == '\0') {
-        *inline_val = NULL;
-        return true;
+        m.matched = true;
     }
-    return false;
+    return m;
 }
 
-static opt_status parse_args(int argc, char **argv, options *o)
+/* Stores the value of one matched value option. next is the following argv
+ * entry or NULL; the caller initializes *consumed to false and skips the
+ * entry when it comes back true. No pointer-to-pointer parameter is used
+ * (rule 9). */
+static opt_status apply_value_option(options *o, bool is_config, opt_match m,
+                                     const char *next, bool *consumed)
 {
+    if (!V380_ASSERT(o != NULL) || !V380_ASSERT(m.matched) ||
+        !V380_ASSERT(consumed != NULL)) {
+        return OPT_ERROR;
+    }
+    const char *name = is_config ? "--config" : "--log-level";
+    if (is_config && (o->config_path != NULL)) {
+        (void)fprintf(stderr, "duplicate %s\n", name);
+        return OPT_ERROR;
+    }
+    if (!is_config && (o->log_level != NULL)) {
+        (void)fprintf(stderr, "duplicate %s\n", name);
+        return OPT_ERROR;
+    }
+    const char *value = m.inline_val;
+    if (value == NULL) {
+        value = next;
+        if (value != NULL) {
+            *consumed = true;
+        }
+    }
+    if (value == NULL) {
+        (void)fprintf(stderr, "missing value for %s\n", name);
+        return OPT_ERROR;
+    }
+    if (is_config) {
+        o->config_path = value;
+    } else {
+        o->log_level = value;
+    }
+    return OPT_OK;
+}
+
+static opt_status parse_args(int argc, char *const argv[], options *o)
+{
+    if (!V380_ASSERT(argc >= 0) || !V380_ASSERT(argv != NULL) ||
+        !V380_ASSERT(o != NULL)) {
+        return OPT_ERROR;
+    }
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
+        if (!V380_ASSERT(a != NULL)) {
+            return OPT_ERROR;
+        }
         if (strcmp(a, "--help") == 0) {
             return OPT_HELP;
         }
@@ -82,27 +145,33 @@ static opt_status parse_args(int argc, char **argv, options *o)
         if (strcmp(a, "--foreground") == 0) {
             continue; /* the service is always foreground */
         }
-        const char *iv = NULL;
-        if (match_opt(a, "--config", &iv) || match_opt(a, "--log-level", &iv)) {
-            bool is_config = (strncmp(a, "--config", 8) == 0);
-            const char **slot = is_config ? &o->config_path : &o->log_level;
-            if (iv != NULL) {
-                *slot = iv;
-            } else if ((i + 1) < argc) {
-                i++;
-                *slot = argv[i];
-            } else {
-                fprintf(stderr, "missing value for %s\n",
-                        is_config ? "--config" : "--log-level");
-                return OPT_ERROR;
+
+        /* stderr write failures have no recovery path (rule 7). */
+        const char *next = ((i + 1) < argc) ? argv[i + 1] : NULL;
+        bool consumed = false;
+        opt_match cm = match_opt(a, "--config");
+        if (cm.matched) {
+            opt_status st = apply_value_option(o, true, cm, next, &consumed);
+            if (st != OPT_OK) {
+                return st;
             }
+            i += consumed ? 1 : 0;
             continue;
         }
-        fprintf(stderr, "unknown option: %s\n", a);
+        opt_match lm = match_opt(a, "--log-level");
+        if (lm.matched) {
+            opt_status st = apply_value_option(o, false, lm, next, &consumed);
+            if (st != OPT_OK) {
+                return st;
+            }
+            i += consumed ? 1 : 0;
+            continue;
+        }
+        (void)fprintf(stderr, "unknown option: %s\n", a);
         return OPT_ERROR;
     }
     if (o->config_path == NULL) {
-        fprintf(stderr, "missing --config <path>\n");
+        (void)fprintf(stderr, "missing --config <path>\n");
         return OPT_ERROR;
     }
     return OPT_OK;
@@ -110,6 +179,11 @@ static opt_status parse_args(int argc, char **argv, options *o)
 
 static void print_summary(const v380_config *cfg)
 {
+    if (!V380_ASSERT(cfg != NULL) ||
+        !V380_ASSERT(cfg->camera_count <= V380_CONFIG_MAX_CAMERAS)) {
+        return;
+    }
+    /* stdout failures have no recovery path (rule 7). */
     (void)printf("config OK: %zu camera(s)\n", cfg->camera_count);
     for (size_t i = 0; i < cfg->camera_count; i++) {
         const v380_camera_config *c = &cfg->cameras[i];
@@ -130,10 +204,15 @@ static void print_summary(const v380_config *cfg)
 
 static int run_service(const v380_config *cfg)
 {
+    if (!V380_ASSERT(cfg != NULL) ||
+        !V380_ASSERT(cfg->camera_count <= V380_CONFIG_MAX_CAMERAS)) {
+        return 1;
+    }
     /* M0 reactor: runs until SIGTERM/SIGINT/SIGHUP; M1 adds camera sessions. */
     v380_loop *loop = v380_loop_new();
-    if (!V380_ASSERT(loop != NULL)) {
-        v380_log(V380_LOG_ERROR, "main", "loop_init_failed", NULL);
+    if (loop == NULL) {
+        int err = errno;
+        v380_log(V380_LOG_ERROR, "main", "loop_init_failed", "errno=%d", err);
         return 1;
     }
     v380_log(V380_LOG_INFO, "main", "started",
@@ -157,6 +236,9 @@ static int run_service(const v380_config *cfg)
 
 int main(int argc, char **argv)
 {
+    if (!V380_ASSERT(argc >= 0) || !V380_ASSERT(argv != NULL)) {
+        return 1;
+    }
     options opts = { NULL, NULL, false };
     opt_status st = parse_args(argc, argv, &opts);
     if (st == OPT_HELP) {
@@ -177,14 +259,14 @@ int main(int argc, char **argv)
     v380_config_err rc = v380_config_load(opts.config_path, &cfg, err,
                                           sizeof(err));
     if (rc != V380_CONFIG_OK) {
-        fprintf(stderr, "config error: %s (%s)\n", err,
-                v380_config_errstr(rc));
+        (void)fprintf(stderr, "config error: %s (%s)\n", err,
+                      v380_config_errstr(rc));
         return 1;
     }
     if (opts.log_level != NULL) {
         v380_log_level lvl;
         if (!v380_log_parse_level(opts.log_level, &lvl)) {
-            fprintf(stderr, "invalid --log-level '%s'\n", opts.log_level);
+            (void)fprintf(stderr, "invalid --log-level '%s'\n", opts.log_level);
             v380_config_zero(&cfg);
             return 1;
         }

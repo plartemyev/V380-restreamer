@@ -323,6 +323,21 @@ static int err_bad_values(void)
         v380_config_zero(&cfg);
     }
 
+    static const char *const bad_ips[] = {
+        "ip = 0.0.0.0\n", "ip = 255.255.255.255\n"
+    };
+    for (size_t i = 0; i < (sizeof(bad_ips) / sizeof(bad_ips[0])); i++) {
+        char ip_body[256];
+        (void)snprintf(ip_body, sizeof(ip_body),
+                       "id = 1\n%sstreams = sd\npassword_file = " PW_PATH
+                       "\n",
+                       bad_ips[i]);
+        CHECK(load_cam(ip_body, &cfg, err, sizeof(err)) ==
+              V380_CONFIG_E_VALUE);
+        CHECK(strstr(err, "unicast") != NULL);
+        v380_config_zero(&cfg);
+    }
+
     CHECK(load_srv("log_level = loud\n", &cfg, err, sizeof(err)) ==
           V380_CONFIG_E_VALUE);
     v380_config_zero(&cfg);
@@ -476,18 +491,24 @@ static int err_password_files(void)
     CHECK(load_cam(body, &cfg, err, sizeof(err)) == V380_CONFIG_E_PASSWORD);
     v380_config_zero(&cfg);
 
-    char pw_64[65];
-    (void)memset(pw_64, 'x', 64);
-    pw_64[64] = '\0';
-    CHECK(write_pw(pw_64, 0600) == 0); /* boundary: exactly 64 bytes */
+    char pw_48[49];
+    (void)memset(pw_48, 'x', 48);
+    pw_48[48] = '\0';
+    CHECK(write_pw(pw_48, 0600) == 0); /* boundary: exactly 48 bytes */
     CHECK(load_cam(body, &cfg, err, sizeof(err)) == V380_CONFIG_OK);
-    CHECK(cfg.cameras[0].password_len == 64);
+    CHECK(cfg.cameras[0].password_len == 48);
     v380_config_zero(&cfg);
 
-    char pw_65[66];
-    (void)memset(pw_65, 'x', 65);
-    pw_65[65] = '\0';
-    CHECK(write_pw(pw_65, 0600) == 0); /* boundary: 65 bytes rejected */
+    CHECK(write_pw("012345678901234567890123456789012345678901234567\n",
+                   0600) == 0); /* 48 bytes plus LF */
+    CHECK(load_cam(body, &cfg, err, sizeof(err)) == V380_CONFIG_OK);
+    CHECK(cfg.cameras[0].password_len == 48);
+    v380_config_zero(&cfg);
+
+    char pw_49[50];
+    (void)memset(pw_49, 'x', 49);
+    pw_49[49] = '\0';
+    CHECK(write_pw(pw_49, 0600) == 0); /* boundary: 49 bytes rejected */
     CHECK(load_cam(body, &cfg, err, sizeof(err)) == V380_CONFIG_E_PASSWORD);
     v380_config_zero(&cfg);
 
@@ -510,6 +531,111 @@ static int err_password_files(void)
     CHECK(v380_config_load(CFG_PATH, &cfg, err, sizeof(err)) ==
           V380_CONFIG_E_PASSWORD); /* directory, not a regular file */
     CHECK(strstr(err, "not a regular file") != NULL);
+    v380_config_zero(&cfg);
+    return 0;
+}
+
+static int err_non_regular(void)
+{
+    v380_config cfg;
+    char err[V380_CONFIG_ERROR_MAX];
+    static const char body[] =
+        "id = 1\nip = 192.0.2.10\nstreams = sd\npassword_file = " PW_PATH "\n";
+
+    /* A FIFO must be rejected immediately, not block the validation. */
+    (void)unlink(PW_PATH);
+    CHECK(mkfifo(PW_PATH, 0600) == 0);
+    CHECK(load_cam(body, &cfg, err, sizeof(err)) == V380_CONFIG_E_PASSWORD);
+    CHECK(strstr(err, "not a regular file") != NULL);
+    v380_config_zero(&cfg);
+    (void)unlink(PW_PATH);
+
+    (void)unlink(CFG_PATH);
+    CHECK(mkfifo(CFG_PATH, 0600) == 0);
+    CHECK(v380_config_load(CFG_PATH, &cfg, err, sizeof(err)) ==
+          V380_CONFIG_E_OPEN);
+    CHECK(strstr(err, "not a regular file") != NULL);
+    v380_config_zero(&cfg);
+    (void)unlink(CFG_PATH);
+    return 0;
+}
+
+static int line_limit(void)
+{
+    CHECK(write_pw("pw", 0600) == 0);
+    static const char head[] =
+        "[camera c1]\nid = 1\nip = 192.0.2.10\nstreams = sd\n"
+        "password_file = " PW_PATH "\n";
+    char text[8192];
+    v380_config cfg;
+    char err[V380_CONFIG_ERROR_MAX];
+    const size_t head_len = sizeof(head) - 1; /* five lines */
+
+    /* Exactly 4096 lines: five config lines plus 4091 blank lines. */
+    (void)memcpy(text, head, head_len);
+    size_t off = head_len;
+    for (int i = 0; i < 4091; i++) {
+        text[off++] = '\n';
+    }
+    text[off] = '\0';
+    CHECK(load_str(text, &cfg, err, sizeof(err)) == V380_CONFIG_OK);
+    v380_config_zero(&cfg);
+
+    /* 4097 lines are rejected. */
+    (void)memcpy(text, head, head_len);
+    off = head_len;
+    for (int i = 0; i < 4092; i++) {
+        text[off++] = '\n';
+    }
+    text[off] = '\0';
+    CHECK(load_str(text, &cfg, err, sizeof(err)) == V380_CONFIG_E_LIMIT);
+    CHECK(strstr(err, "too many lines") != NULL);
+    v380_config_zero(&cfg);
+    return 0;
+}
+
+static int camera_name_bounds(void)
+{
+    CHECK(write_pw("pw", 0600) == 0);
+    char text[512];
+    char name[66];
+    v380_config cfg;
+    char err[V380_CONFIG_ERROR_MAX];
+
+    (void)memset(name, 'a', 64);
+    name[64] = '\0';
+    (void)snprintf(text, sizeof(text),
+                   "[camera %s]\nid = 1\nip = 192.0.2.10\nstreams = sd\n"
+                   "password_file = " PW_PATH "\n",
+                   name);
+    CHECK(load_str(text, &cfg, err, sizeof(err)) == V380_CONFIG_OK);
+    CHECK(strlen(cfg.cameras[0].name) == 64);
+    v380_config_zero(&cfg);
+
+    name[64] = 'a';
+    name[65] = '\0';
+    (void)snprintf(text, sizeof(text),
+                   "[camera %s]\nid = 1\nip = 192.0.2.10\nstreams = sd\n"
+                   "password_file = " PW_PATH "\n",
+                   name);
+    CHECK(load_str(text, &cfg, err, sizeof(err)) == V380_CONFIG_E_VALUE);
+    CHECK(strstr(err, "1..64") != NULL);
+    v380_config_zero(&cfg);
+    return 0;
+}
+
+static int err_equal_ports(void)
+{
+    CHECK(write_pw("pw", 0600) == 0);
+    char text[1024];
+    (void)snprintf(text, sizeof(text),
+                   "[server]\nrtsp_port = 9000\nhttp_port = 9000\n"
+                   "[camera c1]\nid = 1\nip = 192.0.2.10\nstreams = sd\n"
+                   "password_file = " PW_PATH "\n");
+    v380_config cfg;
+    char err[V380_CONFIG_ERROR_MAX];
+    CHECK(load_str(text, &cfg, err, sizeof(err)) == V380_CONFIG_E_VALUE);
+    CHECK(strstr(err, "must differ") != NULL);
     v380_config_zero(&cfg);
     return 0;
 }
@@ -549,6 +675,10 @@ int main(void)
     RUN(err_oversized_input);
     RUN(err_open);
     RUN(err_password_files);
+    RUN(err_non_regular);
+    RUN(line_limit);
+    RUN(camera_name_bounds);
+    RUN(err_equal_ports);
     RUN(error_names);
     (void)unlink(CFG_PATH);
     (void)unlink(PW_PATH);

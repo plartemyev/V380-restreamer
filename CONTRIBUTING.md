@@ -44,11 +44,19 @@ tests.
 - Use fixed-width integers and `stdckdint.h` for size arithmetic.
 - Check every length and allocation; no silent truncation.
 - `[[nodiscard]]` on status-returning functions; explicit error enums.
-- No global mutable state beyond the single service instance.
+- No global mutable state beyond the single service instance and the logging
+  configuration (see PLAN.md section 16.1 rule 6).
 - No `strcpy`, `sprintf`, `gets`, or unchecked string APIs.
 - Keep the hot path allocation-free where practical; use bounded pools.
 - Zeroize secrets with `memset_explicit`.
-- Format with `clang-format` using the repository style; keep includes sorted.
+- Follow PLAN.md section 16.1: no `T **` beyond the `argv` chain, at least two
+  assertions per function on average, and only the reviewed function-like
+  macros (`V380_ASSERT`, `V380_PRINTF_FMT`).
+- Format with `clang-format` using `.clang-format`; keep includes sorted. The
+  tree predates the config and is not mass-reformatted, so apply it to new and
+  modified code and keep unrelated formatting out of diffs.
+- Static analysis uses `.clang-tidy` (plus cppcheck in CI); findings are fixed,
+  not silenced.
 
 ## Tests
 

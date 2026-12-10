@@ -8,10 +8,12 @@ project(
     'c_std=c23',
     'buildtype=release',
     'warning_level=2', # -Wall -Wextra; the rest of the §16 set is added below
+    'werror=true',
   ],
 )
 
-# Strict warning set per PLAN.md section 16; CI builds with -Dwerror=true.
+# Strict warning set per PLAN.md section 16; werror is on by default and CI
+# passes -Dwerror=true explicitly as well.
 add_project_arguments(
   [
     '-D_POSIX_C_SOURCE=200809L',
@@ -22,6 +24,7 @@ add_project_arguments(
 )
 
 v380_inc = include_directories('include')
+v380_threads = dependency('threads') # pthread_sigmask(3) in the loop
 v380_version_define = '-DV380_VERSION="@0@"'.format(meson.project_version())
 
 subdir('src')

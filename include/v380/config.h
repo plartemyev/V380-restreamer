@@ -15,7 +15,9 @@
 #define V380_CONFIG_MAX_CAMERAS 16
 #define V380_CONFIG_NAME_MAX 64
 #define V380_CONFIG_USERNAME_MAX 32
-#define V380_CONFIG_PASSWORD_MAX 64
+/* The cmd 1167 password envelope carries a 48-byte padded plaintext block
+ * (docs/PROTOCOL.md section 3.1); longer passwords cannot be transmitted. */
+#define V380_CONFIG_PASSWORD_MAX 48
 #define V380_CONFIG_PATH_MAX 1024
 #define V380_CONFIG_ERROR_MAX 512
 

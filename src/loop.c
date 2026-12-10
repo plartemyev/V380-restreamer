@@ -25,35 +25,74 @@ struct v380_loop {
     int sigfd;
     bool stop;
     int last_signal;
+    sigset_t saved_mask;
+    bool mask_saved;
 };
 
-static bool v380_loop_block_signals(void)
+/* Builds the tracked-signal mask once; every call site checks the result, so
+ * no sigemptyset()/sigaddset() return value is discarded (rule 7). */
+static bool v380_loop_build_mask(sigset_t *mask)
 {
-    sigset_t mask;
-    if (sigemptyset(&mask) != 0) {
+    if (!V380_ASSERT(mask != NULL)) {
+        return false;
+    }
+    if (sigemptyset(mask) != 0) {
         return false;
     }
     for (size_t i = 0; i < V380_LOOP_SIGNAL_COUNT; i++) {
-        if (sigaddset(&mask, v380_loop_signals[i]) != 0) {
+        if (sigaddset(mask, v380_loop_signals[i]) != 0) {
             return false;
         }
     }
-    return pthread_sigmask(SIG_BLOCK, &mask, NULL) == 0;
+    if (!V380_ASSERT(sigismember(mask, SIGTERM) == 1)) {
+        return false;
+    }
+    return true;
+}
+
+static bool v380_loop_block(const sigset_t *mask, sigset_t *old)
+{
+    if (!V380_ASSERT(mask != NULL) || !V380_ASSERT(old != NULL)) {
+        return false;
+    }
+    return pthread_sigmask(SIG_BLOCK, mask, old) == 0;
+}
+
+/* Restores the mask captured before blocking. Used only on startup failure
+ * paths: after a successful start the mask stays blocked until process exit,
+ * so a shutdown signal cannot terminate the process mid-teardown. */
+static void v380_loop_restore_mask(v380_loop *l)
+{
+    if (!V380_ASSERT(l != NULL)) {
+        return;
+    }
+    if (l->mask_saved) {
+        if (pthread_sigmask(SIG_SETMASK, &l->saved_mask, NULL) != 0) {
+            return; /* teardown path: no recovery and no safe log target */
+        }
+        l->mask_saved = false;
+    }
 }
 
 /* Drains at most a bounded number of queued signal records per wake so the
  * loop stays statically bounded (rule 2); leftovers are picked up next time
- * the signalfd becomes readable. */
+ * the signalfd becomes readable. The first signal is kept as the reason for
+ * the shutdown; later records in the same burst do not overwrite it. */
 static void v380_loop_drain_signals(v380_loop *l)
 {
+    if (!V380_ASSERT(l != NULL) || !V380_ASSERT(l->sigfd >= 0)) {
+        return;
+    }
     for (int i = 0; i < V380_LOOP_MAX_SIGNAL_DRAIN; i++) {
         struct signalfd_siginfo si;
         ssize_t r = read(l->sigfd, &si, sizeof(si));
         if (r != (ssize_t)sizeof(si)) {
             return; /* EAGAIN, partial record, or error: stop draining */
         }
-        l->last_signal = (int)si.ssi_signo;
-        l->stop = true; /* M0: every tracked signal ends the loop */
+        if (l->last_signal == 0) {
+            l->last_signal = (int)si.ssi_signo;
+        }
+        l->stop = true;
     }
 }
 
@@ -68,25 +107,28 @@ v380_loop *v380_loop_new(void)
     l->epfd = -1;
     l->sigfd = -1;
 
-    if (!v380_loop_block_signals()) {
+    sigset_t mask;
+    if (!v380_loop_build_mask(&mask)) {
         free(l);
         return NULL;
     }
+    if (!v380_loop_block(&mask, &l->saved_mask)) {
+        free(l);
+        return NULL;
+    }
+    l->mask_saved = true;
 
     l->epfd = epoll_create1(EPOLL_CLOEXEC);
     if (l->epfd < 0) {
+        v380_loop_restore_mask(l);
         free(l);
         return NULL;
     }
 
-    sigset_t mask;
-    (void)sigemptyset(&mask);
-    for (size_t i = 0; i < V380_LOOP_SIGNAL_COUNT; i++) {
-        (void)sigaddset(&mask, v380_loop_signals[i]);
-    }
     l->sigfd = signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK);
     if (l->sigfd < 0) {
         (void)close(l->epfd);
+        v380_loop_restore_mask(l);
         free(l);
         return NULL;
     }
@@ -98,6 +140,7 @@ v380_loop *v380_loop_new(void)
     if (epoll_ctl(l->epfd, EPOLL_CTL_ADD, l->sigfd, &ev) != 0) {
         (void)close(l->sigfd);
         (void)close(l->epfd);
+        v380_loop_restore_mask(l);
         free(l);
         return NULL;
     }
@@ -106,7 +149,8 @@ v380_loop *v380_loop_new(void)
 
 void v380_loop_free(v380_loop *loop)
 {
-    if (!V380_ASSERT(loop != NULL)) {
+    if (!V380_ASSERT(loop != NULL) || !V380_ASSERT(loop->sigfd >= 0) ||
+        !V380_ASSERT(loop->epfd >= 0)) {
         return;
     }
     /* close() failures on descriptors we own have no recovery path. */
@@ -117,7 +161,8 @@ void v380_loop_free(v380_loop *loop)
 
 int v380_loop_run(v380_loop *loop)
 {
-    if (!V380_ASSERT(loop != NULL)) {
+    if (!V380_ASSERT(loop != NULL) || !V380_ASSERT(loop->epfd >= 0) ||
+        !V380_ASSERT(loop->sigfd >= 0)) {
         return -EINVAL;
     }
     if (loop->stop) {
@@ -128,6 +173,9 @@ int v380_loop_run(v380_loop *loop)
     loop->last_signal = 0;
 
     unsigned eintr_streak = 0;
+    /* Event-loop exception to rule 2: this loop is intentionally
+     * non-terminating until a tracked signal arrives. The per-iteration work
+     * is statically bounded. */
     while (!loop->stop) {
         struct epoll_event evs[V380_LOOP_MAX_EVENTS];
         int n = epoll_wait(loop->epfd, evs, V380_LOOP_MAX_EVENTS, -1);
@@ -154,7 +202,7 @@ int v380_loop_run(v380_loop *loop)
 
 void v380_loop_stop(v380_loop *loop)
 {
-    if (!V380_ASSERT(loop != NULL)) {
+    if (!V380_ASSERT(loop != NULL) || !V380_ASSERT(loop->epfd >= 0)) {
         return;
     }
     loop->stop = true;
@@ -162,7 +210,7 @@ void v380_loop_stop(v380_loop *loop)
 
 int v380_loop_last_signal(const v380_loop *loop)
 {
-    if (!V380_ASSERT(loop != NULL)) {
+    if (!V380_ASSERT(loop != NULL) || !V380_ASSERT(loop->sigfd >= 0)) {
         return 0;
     }
     return loop->last_signal;

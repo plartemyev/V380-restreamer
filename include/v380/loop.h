@@ -15,7 +15,9 @@
 typedef struct v380_loop v380_loop;
 
 /* Creates the reactor, blocks SIGTERM/SIGINT/SIGHUP process-wide, and
- * registers a signalfd. Returns NULL on failure (errno set). */
+ * registers a signalfd. Returns NULL on failure (errno set); startup failure
+ * paths restore the previous signal mask before returning. On success the
+ * mask stays blocked until process exit so shutdown cannot race teardown. */
 [[nodiscard]] v380_loop *v380_loop_new(void);
 
 void v380_loop_free(v380_loop *loop);
@@ -27,7 +29,9 @@ void v380_loop_free(v380_loop *loop);
 /* Safe from the same thread only; takes effect before the next wait. */
 void v380_loop_stop(v380_loop *loop);
 
-/* Signal number that ended the last v380_loop_run, 0 if none. */
+/* First signal number received in the last v380_loop_run, 0 if none. A
+ * queued burst reports the signal that started the shutdown, not the last
+ * record drained. */
 int v380_loop_last_signal(const v380_loop *loop);
 
 #endif /* V380_LOOP_H */

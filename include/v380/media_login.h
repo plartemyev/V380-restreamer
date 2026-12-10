@@ -1,0 +1,72 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+
+/* Media login: cmd 301 request / cmd 401 response and the cmd 303 stream
+ * start (docs/PROTOCOL.md sections 5 and 6, PLAN.md section 8 steps 4-5).
+ * The camera may send a 6-byte all-zero ack before the cmd 401 response;
+ * the parser classifies the byte stream either way. There is no "go" wait
+ * on the LAN path: cmd 303 follows resp401 immediately. No I/O here; the
+ * camera state machine drives it. */
+
+#ifndef V380_MEDIA_LOGIN_H
+#define V380_MEDIA_LOGIN_H
+
+#include "v380/config.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define V380_MEDIA_REQ_SIZE 256
+#define V380_MEDIA_RESP_SIZE 32
+/* Optional all-zero ack the camera may send before cmd 401. */
+#define V380_MEDIA_ACK_SIZE 6
+/* Largest receive needed to classify: ack || response. */
+#define V380_MEDIA_MAX_RX (V380_MEDIA_ACK_SIZE + V380_MEDIA_RESP_SIZE)
+
+#define V380_MEDIA_RESULT_OK 1001u
+/* Request codes (docs/PROTOCOL.md section 5). */
+#define V380_MEDIA_AUDIO_OFF 4096u
+#define V380_MEDIA_AUDIO_ON 4097u
+#define V380_MEDIA_FPS_REQUESTED 20u
+/* Stream-start token at request offset 4 of cmd 303. */
+#define V380_MEDIA_START_TOKEN 0x00003001u
+
+typedef enum {
+    V380_MEDIA_E_OK = 0,
+    V380_MEDIA_E_PARAM,
+    V380_MEDIA_E_SHORT, /* not enough bytes yet to decide; retry with more */
+    V380_MEDIA_E_PARSE  /* the bytes are not [ack] || cmd 401 */
+} v380_media_err;
+
+typedef struct {
+    uint32_t result;
+    uint16_t fps;        /* negotiated FPS (offset 8) */
+    uint32_t width;      /* offset 10 */
+    uint32_t height;     /* offset 14 */
+    uint32_t max_packet; /* offset 18 */
+    uint8_t audio_freq_code; /* offset 22 */
+    uint8_t audio_bits;      /* offset 23 */
+    uint8_t audio_channels;  /* offset 24 */
+} v380_media_response;
+
+/* Lays out the 256-byte cmd 301 request: device id at +4, requested FPS at
+ * +12, auth ticket at +14, audio code at +22 (4096 off / 4097 on), quality
+ * at +26 (0 SD / 1 HD), and the 01 01 01 flag triple at +30. */
+[[nodiscard]] v380_media_err v380_media_build_request(
+    uint32_t device_id, uint32_t ticket, bool audio, v380_stream_kind quality,
+    uint8_t out[V380_MEDIA_REQ_SIZE]);
+
+/* Classifies the bytes received so far as [optional 6-byte zero ack] followed
+ * by the 32-byte cmd 401 response. Returns E_SHORT while more bytes are
+ * needed (feed again once more data arrived); on E_OK, *consumed is 0 or
+ * V380_MEDIA_ACK_SIZE and *resp is parsed. The caller must send cmd 303 only
+ * after E_OK with result V380_MEDIA_RESULT_OK. */
+[[nodiscard]] v380_media_err v380_media_parse_response(
+    const uint8_t *buf, size_t len, v380_media_response *resp,
+    size_t *consumed);
+
+/* Lays out the 256-byte cmd 303 stream start: command at +0, the
+ * V380_MEDIA_START_TOKEN at +4, zero padding to the end. */
+[[nodiscard]] v380_media_err v380_media_build_start(
+    uint8_t out[V380_MEDIA_REQ_SIZE]);
+
+#endif /* V380_MEDIA_LOGIN_H */

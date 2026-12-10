@@ -1,4 +1,4 @@
-foreach t : ['test_config', 'test_log', 'test_loop', 'test_crypto', 'test_auth', 'test_net', 'test_camera']
+foreach t : ['test_config', 'test_log', 'test_loop', 'test_crypto', 'test_auth', 'test_net', 'test_camera', 'test_prelogin', 'test_media_login']
   exe = executable(
     t,
     t + '.c',

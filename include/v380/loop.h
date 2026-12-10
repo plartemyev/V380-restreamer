@@ -16,8 +16,9 @@
 typedef struct v380_loop v380_loop;
 
 /* Closed event-kind enum for dispatch routing (PLAN.md section 16.1
- * rule 9). One camera uses one watcher and at most one outstanding timer,
- * both keyed by the camera index. */
+ * rule 9). Each camera stream (per quality) uses one watcher and at most
+ * one outstanding timer; the id is the stream slot: camera index *
+ * V380_STREAM_COUNT + quality. */
 typedef enum {
     V380_LK_CAMERA = 1, /* camera socket readiness; id = camera index */
     V380_LK_TIMER       /* timer expiry; id = camera index */

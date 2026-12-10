@@ -7,17 +7,16 @@ the vendor cloud.
 
 ## Status
 
-Under development. Milestone **M1** (authentication) is implemented on top of
-M0: AES-128-ECB password envelope (libcrypto EVP, NIST test vectors), the
-cmd 1167/1168 handshake with capability decoding and result classification
-(1001/1011/1012/1018), the epoll/timer event loop with the single static
-dispatch, per-camera connect/response timeouts (5 s), exponential reconnect
-backoff (1 s..30 s, ±20% jitter) with minute-scale backoff for credential
-rejections, and a mock camera with an integration test covering success, all
-rejection codes, broken responses, timeouts, refusal backoff, and a
-no-secrets-in-logs check.
-Next: M2 (prelogin and media login). See `PLAN.md` for the milestone plan and
-section 16.1 for the coding rules.
+Under development. Milestone **M2** (prelogin and media login) is implemented
+on top of M0/M1: the full per-quality login handshake — auth (cmd 1167/1168),
+prelogin (cmd 377/477 on its own TCP connection), media login (cmd 301/401
+with the optional 6-byte zero ack), and the cmd 303 stream start — with SD
+and HD running as independent state machines that reach STREAMING against a
+mock camera, bounded reconnect/backoff at every stage, 5 s stage timeouts, a
+10 s idle-stream watchdog, and actionable logs for camera-specific failures.
+
+Next: M3 (frame assembly, AES-128-ECB media decryption, H.264 validation).
+See `PLAN.md` for the milestone plan and section 16.1 for the coding rules.
 
 ## Planned capabilities
 

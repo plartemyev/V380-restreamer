@@ -73,16 +73,20 @@ void v380_service_dispatch(v380_loop_kind kind, uint32_t id, uint32_t events)
         !V380_ASSERT(v380_svc.loop != NULL)) {
         return;
     }
-    if (!V380_ASSERT(id < (uint32_t)v380_svc.cfg->camera_count)) {
+    /* The loop id is the stream slot: camera index * 2 + quality (see
+     * include/v380/loop.h). */
+    uint32_t camera_index = id / (uint32_t)V380_STREAM_COUNT;
+    size_t qi = (size_t)(id % (uint32_t)V380_STREAM_COUNT);
+    if (!V380_ASSERT(camera_index < (uint32_t)v380_svc.cfg->camera_count)) {
         return;
     }
-    v380_camera *cam = &v380_svc.cameras[id];
+    v380_camera *cam = &v380_svc.cameras[camera_index];
     switch (kind) {
     case V380_LK_CAMERA:
-        v380_camera_on_event(cam, v380_svc.loop, events);
+        v380_camera_on_event(cam, qi, v380_svc.loop, events);
         break;
     case V380_LK_TIMER:
-        v380_camera_on_timer(cam, v380_svc.loop);
+        v380_camera_on_timer(cam, qi, v380_svc.loop);
         break;
     default:
         /* The enum is closed; this is unreachable (rule 5 documents it). */

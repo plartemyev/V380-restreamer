@@ -5,8 +5,10 @@ v380_lib_sources = files(
   'crypto.c',
   'log.c',
   'loop.c',
+  'media_login.c',
   'net.c',
   'camera.c',
+  'prelogin.c',
   'service.c',
 )
 

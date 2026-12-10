@@ -1,0 +1,231 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Integration test: full login handshake against the mock camera (PLAN.md
+# sections 17 and 19, M2 acceptance). Scenarios: per-quality success with
+# negotiated parameters, the optional 6-byte ack, parallel SD+HD on one
+# camera, two cameras in parallel, a prelogin failure result, a missing
+# prelogin response, a media failure result, the media-login timeout, the
+# cmd 303 token check, and recovery when the camera starts serving a valid
+# handshake after failures. Every scenario asserts that no secret material
+# appears in the logs. args: <service binary> <mock camera binary>
+
+set -eu
+
+svc=$1
+mock=$2
+base=$(pwd)/handshake-work
+pwtext='s3cr3t-PW!'
+svc_pid=0
+mock_pid=0
+
+cleanup() {
+    if [ "$svc_pid" -ne 0 ]; then
+        kill "$svc_pid" >/dev/null 2>&1 || true
+    fi
+    if [ "$mock_pid" -ne 0 ]; then
+        kill "$mock_pid" >/dev/null 2>&1 || true
+    fi
+    rm -rf "$base"
+}
+trap cleanup EXIT INT TERM
+
+rm -rf "$base"
+mkdir -p "$base"
+pw=$base/front.password
+printf '%s\n' "$pwtext" > "$pw"
+chmod 600 "$pw"
+
+fail() {
+    echo "FAIL: $1" >&2
+    exit 1
+}
+
+start_mock() { # $1=port (0 = ephemeral)  $2=mode
+    "$mock" "$1" 1001 "${2:-normal}" > "$base/mock.out" 2>&1 &
+    mock_pid=$!
+    i=0
+    while [ $i -lt 50 ]; do
+        if grep -q '^ready ' "$base/mock.out" 2>/dev/null; then
+            break
+        fi
+        i=$((i + 1))
+        sleep 0.1
+    done
+    grep -q '^ready ' "$base/mock.out" || fail "mock did not become ready"
+    mock_port=$(sed -n 's/^ready \([0-9][0-9]*\)$/\1/p' "$base/mock.out")
+    [ -n "$mock_port" ] || fail "mock port not reported"
+}
+
+write_conf() { # $1=port, $2=streams list
+    printf '[camera front]\nid = 12345\nip = 127.0.0.1\nport = %s\nstreams = %s\npassword_file = %s\n' \
+        "$1" "$2" "$pw" > "$base/v380.conf"
+}
+
+write_conf_two_cameras() { # $1=port
+    printf '[camera front]\nid = 12345\nip = 127.0.0.1\nport = %s\nstreams = sd\npassword_file = %s\n[camera drive]\nid = 67890\nip = 127.0.0.1\nport = %s\nstreams = hd\npassword_file = %s\n' \
+        "$1" "$pw" "$1" "$pw" > "$base/v380.conf"
+}
+
+start_svc() {
+    : > "$base/svc.log"
+    "$svc" --config "$base/v380.conf" >> "$base/svc.log" 2>&1 &
+    svc_pid=$!
+}
+
+stop_svc() {
+    kill -TERM "$svc_pid" 2>/dev/null || fail "service already exited"
+    rc=0
+    wait "$svc_pid" || rc=$?
+    svc_pid=0
+    [ "$rc" -eq 0 ] || fail "service did not exit cleanly (rc=$rc)"
+}
+
+stop_mock() {
+    kill "$mock_pid" >/dev/null 2>&1 || true
+    wait "$mock_pid" 2>/dev/null || true
+    mock_pid=0
+}
+
+wait_log() { # $1=extended regex; bounded to ~15 s
+    i=0
+    while [ $i -lt 150 ]; do
+        if grep -qE -- "$1" "$base/svc.log"; then
+            return 0
+        fi
+        i=$((i + 1))
+        sleep 0.1
+    done
+    fail "timeout waiting for log pattern: $1"
+}
+
+check_no_secrets() {
+    if grep -qF -- "$pwtext" "$base/svc.log"; then
+        fail "password text leaked into the log"
+    fi
+    if grep -qE 'ticket=|envelope=|session=' "$base/svc.log"; then
+        fail "ticket, session, or envelope material logged"
+    fi
+}
+
+check_mock_protocol() { # fails when the mock saw a protocol violation
+    if grep -qE '^(bad303|badcmd|badauth|badticket|badquality)' \
+        "$base/mock.out"; then
+        fail "mock observed a protocol violation: $(grep -E '^bad' "$base/mock.out" | head -n 1)"
+    fi
+}
+
+# --- scenario: SD success with negotiated parameters ------------------------
+
+start_mock 0 normal
+write_conf "$mock_port" sd
+start_svc
+wait_log 'event=stream_up camera=front stream=sd width=640 height=360 fps=20'
+check_mock_protocol
+grep -q '^media_done quality=0' "$base/mock.out" ||
+    fail "mock did not validate the cmd 303 stream start"
+check_no_secrets
+stop_svc
+stop_mock
+
+# --- scenario: HD success with the optional 6-byte ack -----------------------
+
+start_mock 0 ack
+write_conf "$mock_port" hd
+start_svc
+wait_log 'event=stream_up camera=front stream=hd width=1280 height=720 fps=20'
+check_mock_protocol
+grep -q '^media_done quality=1' "$base/mock.out" ||
+    fail "mock did not validate the cmd 303 stream start"
+check_no_secrets
+stop_svc
+stop_mock
+
+# --- scenario: parallel SD+HD on one camera ----------------------------------
+
+start_mock 0 normal
+write_conf "$mock_port" sd,hd
+start_svc
+wait_log 'event=stream_up camera=front stream=sd'
+wait_log 'event=stream_up camera=front stream=hd'
+check_mock_protocol
+count=$(grep -c 'event=stream_up' "$base/svc.log" || true)
+[ "$count" -ge 2 ] || fail "expected two stream_up lines (got $count)"
+check_no_secrets
+stop_svc
+stop_mock
+
+# --- scenario: two cameras authenticate and stream in parallel ---------------
+
+start_mock 0 normal
+write_conf_two_cameras "$mock_port"
+start_svc
+wait_log 'event=stream_up camera=front stream=sd'
+wait_log 'event=stream_up camera=drive stream=hd'
+check_mock_protocol
+check_no_secrets
+stop_svc
+stop_mock
+
+# --- scenario: prelogin failure result (camera-specific, bounded retry) ------
+
+start_mock 0 badprelogin
+write_conf "$mock_port" sd
+start_svc
+wait_log 'event=prelogin_error.*result=1002'
+wait_log 'event=reconnect.*reason=prelogin_error'
+check_mock_protocol
+check_no_secrets
+stop_svc
+stop_mock
+
+# --- scenario: missing prelogin response (EOF) -------------------------------
+
+start_mock 0 noprelogin
+write_conf "$mock_port" sd
+start_svc
+wait_log 'event=reconnect.*reason=prelogin_eof'
+check_no_secrets
+stop_svc
+stop_mock
+
+# --- scenario: media login failure result ------------------------------------
+
+start_mock 0 badmedia
+write_conf "$mock_port" sd
+start_svc
+wait_log 'event=media_error.*result=1002'
+wait_log 'event=reconnect.*reason=media_error'
+check_mock_protocol
+check_no_secrets
+stop_svc
+stop_mock
+
+# --- scenario: media login timeout (mock answers too late) -------------------
+
+start_mock 0 mediadelay:8000
+write_conf "$mock_port" sd
+start_svc
+wait_log 'event=reconnect.*reason=media_timeout'
+check_no_secrets
+stop_svc
+stop_mock
+
+# --- scenario: recovery when the camera starts serving ------------------------
+
+# A fixed port so the failing and the working mock look identical to the
+# already-running service.
+fixed_port=18244
+start_mock "$fixed_port" noprelogin
+write_conf "$fixed_port" sd
+start_svc
+wait_log 'event=reconnect.*reason=prelogin_eof'
+stop_mock
+start_mock "$fixed_port" normal
+wait_log 'event=stream_up camera=front stream=sd width=640'
+check_mock_protocol
+check_no_secrets
+stop_svc
+stop_mock
+
+echo "handshake integration tests passed"

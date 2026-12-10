@@ -1,21 +1,30 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* Camera authentication state machine (PLAN.md sections 6.1, 9; M1).
+/* Camera login state machine (PLAN.md sections 6.1, 8; M2). Each configured
+ * quality runs independently:
  *
- * IDLE -> CONNECTING -> AUTH_TX -> AUTH_RX -> AUTH_OK
- *            |             |           |
- *            +-------------+-----------+--> BACKOFF -> CONNECTING ...
+ *   IDLE -> CONNECTING -> AUTH_TX -> AUTH_RX -> PRELOGIN_CONNECTING
+ *        -> PRELOGIN_TX -> PRELOGIN_RX -> MEDIA_CONNECTING -> MEDIA_TX
+ *        -> MEDIA_RX -> STREAM_TX -> STREAMING
+ *            |             |            |             (any error)
+ *            +-------------+------------+---------> BACKOFF -> CONNECTING
  *
- * Network-class failures use exponential backoff (1 s..30 s, +/-20%
- * jitter); result codes 1011/1012/1018 are configuration problems and use
- * a minute-scale backoff with actionable log lines. Secrets (envelope,
- * request copy) are zeroized and never logged. */
+ * AUTH (1167/1168), PRELOGIN (377/477), and MEDIA LOGIN (301/401) each run
+ * on their own TCP connection; the prelogin and auth connections are closed
+ * before the next stage. Network-class failures use exponential backoff
+ * (1 s..30 s, +/-20% jitter); result codes 1011/1012/1018 are configuration
+ * problems and use a minute-scale backoff with actionable log lines; other
+ * 1168/477/401 results are camera-specific and retry with the bounded
+ * network backoff. Secrets (envelope, request copies, tickets) are zeroized
+ * and never logged. */
 
 #include "v380/camera.h"
 
 #include "v380/assert.h"
 #include "v380/crypto.h"
 #include "v380/log.h"
+#include "v380/media_login.h"
+#include "v380/prelogin.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -25,12 +34,28 @@
 #define V380_CAM_JITTER_LO 80u
 #define V380_CAM_JITTER_SPAN 41u /* values in 0..40 -> 80..120 percent */
 #define V380_CAM_MAX_READS_PER_WAKE 8
+#define V380_CAM_REASON_MAX 32
 
 static const char *const v380_cam_state_names[] = {
-    "idle", "connecting", "auth_tx", "auth_rx", "auth_ok", "backoff",
+    "idle",
+    "connecting",
+    "auth_tx",
+    "auth_rx",
+    "prelogin_connecting",
+    "prelogin_tx",
+    "prelogin_rx",
+    "media_connecting",
+    "media_tx",
+    "media_rx",
+    "stream_tx",
+    "streaming",
+    "backoff",
 };
 
-static void handle_response(v380_camera *cam, v380_loop *loop);
+static void handle_auth_response(v380_camera *cam, v380_camera_stream *st,
+                                 v380_loop *loop);
+static void enter_streaming(v380_camera *cam, v380_camera_stream *st,
+                            v380_loop *loop);
 
 static const char *state_name(v380_cam_state state)
 {
@@ -38,6 +63,78 @@ static const char *state_name(v380_cam_state state)
         return "invalid";
     }
     return v380_cam_state_names[(size_t)state];
+}
+
+static const char *quality_name(const v380_camera_stream *st)
+{
+    if (!V380_ASSERT(st != NULL) ||
+        !V380_ASSERT(st->quality < (uint8_t)V380_STREAM_COUNT)) {
+        return "?";
+    }
+    return v380_stream_name((v380_stream_kind)st->quality);
+}
+
+/* Loop watcher/timer id for this stream: camera index * 2 + quality. */
+static uint32_t slot_of(const v380_camera *cam, const v380_camera_stream *st)
+{
+    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(st != NULL) ||
+        !V380_ASSERT(st >= cam->streams) ||
+        !V380_ASSERT(st < (cam->streams + V380_STREAM_COUNT))) {
+        return UINT32_MAX;
+    }
+    size_t qi = (size_t)(st - cam->streams);
+    return (cam->index * (uint32_t)V380_STREAM_COUNT) + (uint32_t)qi;
+}
+
+/* Log-friendly phase prefix for EOF/error reasons ("auth", "prelogin",
+ * "media", "stream"). */
+static const char *phase_of(v380_cam_state state)
+{
+    switch (state) {
+    case V380_CAM_CONNECTING:
+    case V380_CAM_AUTH_TX:
+    case V380_CAM_AUTH_RX:
+        return "auth";
+    case V380_CAM_PRELOGIN_CONNECTING:
+    case V380_CAM_PRELOGIN_TX:
+    case V380_CAM_PRELOGIN_RX:
+        return "prelogin";
+    case V380_CAM_MEDIA_CONNECTING:
+    case V380_CAM_MEDIA_TX:
+    case V380_CAM_MEDIA_RX:
+        return "media";
+    case V380_CAM_STREAM_TX:
+    case V380_CAM_STREAMING:
+        return "stream";
+    default:
+        return "connect";
+    }
+}
+
+/* Timer-expiry reason for the current stage (docs/PROTOCOL.md section 11). */
+static const char *timeout_reason(v380_cam_state state)
+{
+    switch (state) {
+    case V380_CAM_CONNECTING:
+        return "connect_timeout";
+    case V380_CAM_AUTH_TX:
+    case V380_CAM_AUTH_RX:
+        return "auth_timeout";
+    case V380_CAM_PRELOGIN_CONNECTING:
+    case V380_CAM_PRELOGIN_TX:
+    case V380_CAM_PRELOGIN_RX:
+        return "prelogin_timeout";
+    case V380_CAM_MEDIA_CONNECTING:
+    case V380_CAM_MEDIA_TX:
+    case V380_CAM_MEDIA_RX:
+        return "media_timeout";
+    case V380_CAM_STREAM_TX:
+        return "stream_start_timeout";
+    case V380_CAM_STREAMING:
+        return "stream_idle";
+    default:
+        return "state_timeout";
+    }
 }
 
 void v380_camera_init(v380_camera *cam, const v380_camera_config *cfg,
@@ -50,10 +147,15 @@ void v380_camera_init(v380_camera *cam, const v380_camera_config *cfg,
     (void)memset(cam, 0, sizeof(*cam));
     cam->cfg = cfg;
     cam->index = index;
-    cam->fd = -1;
-    cam->watch_slot = -1;
-    cam->timer = -1;
-    cam->state = V380_CAM_IDLE;
+    for (size_t qi = 0; qi < V380_STREAM_COUNT; qi++) {
+        v380_camera_stream *st = &cam->streams[qi];
+        st->quality = (uint8_t)qi;
+        st->configured = cfg->has_stream[qi];
+        st->fd = -1;
+        st->watch_slot = -1;
+        st->timer = -1;
+        st->state = V380_CAM_IDLE;
+    }
 }
 
 /* Base exponential backoff for consecutive network failures, capped at
@@ -86,80 +188,87 @@ static uint32_t jitter_delay(uint32_t base_ms)
 
 /* Closes the socket and cancels the outstanding timer; state decisions stay
  * with the callers. */
-static void close_socket(v380_camera *cam, v380_loop *loop)
+static void close_socket(v380_camera *cam, v380_camera_stream *st,
+                         v380_loop *loop)
 {
-    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(loop != NULL)) {
+    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(st != NULL) ||
+        !V380_ASSERT(loop != NULL)) {
         return;
     }
-    if (cam->timer >= 0) {
-        v380_loop_timer_cancel(loop, cam->timer);
-        cam->timer = -1;
+    if (st->timer >= 0) {
+        v380_loop_timer_cancel(loop, st->timer);
+        st->timer = -1;
     }
-    if (cam->watch_slot >= 0) {
-        v380_loop_unwatch(loop, cam->watch_slot);
-        cam->watch_slot = -1;
+    if (st->watch_slot >= 0) {
+        v380_loop_unwatch(loop, st->watch_slot);
+        st->watch_slot = -1;
     }
-    if (cam->fd >= 0) {
-        if (v380_net_close(cam->fd) != V380_NET_OK) {
+    if (st->fd >= 0) {
+        if (v380_net_close(st->fd) != V380_NET_OK) {
             v380_log(V380_LOG_WARN, V380_CAM_COMPONENT, "close_failed",
-                     "camera=%s", cam->cfg->name);
+                     "camera=%s stream=%s", cam->cfg->name,
+                     quality_name(st));
         }
-        cam->fd = -1;
+        st->fd = -1;
     }
-    /* The response buffer can hold a ticket/session; never leave it behind. */
-    (void)memset_explicit(cam->rx, 0, sizeof(cam->rx));
-    cam->rx_len = 0;
+    /* The response buffer can hold a ticket/session; never leave it
+     * behind. */
+    (void)memset_explicit(st->rx, 0, sizeof(st->rx));
+    st->rx_len = 0;
 }
 
 /* Arms the backoff timer for the next attempt and logs the failure. A timer
  * table exhaustion is fatal for this camera: abort the loop with a non-zero
- * status rather than leaving the service alive with a camera that will
+ * status rather than leaving the service alive with a stream that will
  * never be retried. */
-static void arm_backoff(v380_camera *cam, v380_loop *loop, uint32_t delay_ms,
-                        const char *event, const char *fields)
+static void arm_backoff(v380_camera *cam, v380_camera_stream *st,
+                        v380_loop *loop, uint32_t delay_ms, const char *event,
+                        const char *fields)
 {
-    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(loop != NULL) ||
-        !V380_ASSERT(event != NULL)) {
+    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(st != NULL) ||
+        !V380_ASSERT(loop != NULL) || !V380_ASSERT(event != NULL)) {
         return;
     }
-    int handle =
-        v380_loop_timer(loop, delay_ms, V380_LK_TIMER, cam->index, 0);
+    int handle = v380_loop_timer(loop, delay_ms, V380_LK_TIMER,
+                                 slot_of(cam, st), 0);
     if (handle < 0) {
-        cam->timer = -1;
+        st->timer = -1;
         v380_log(V380_LOG_ERROR, V380_CAM_COMPONENT, "timer_failed",
-                 "camera=%s errno=%d", cam->cfg->name, -handle);
+                 "camera=%s stream=%s errno=%d", cam->cfg->name,
+                 quality_name(st), -handle);
         v380_loop_abort(loop, handle);
         return;
     }
-    cam->timer = handle;
+    st->timer = handle;
     v380_log(V380_LOG_WARN, V380_CAM_COMPONENT, event,
-             "camera=%s delay_ms=%u%s", cam->cfg->name, delay_ms,
-             (fields != NULL) ? fields : "");
+             "camera=%s stream=%s delay_ms=%u%s", cam->cfg->name,
+             quality_name(st), delay_ms, (fields != NULL) ? fields : "");
 }
 
 /* Network-class failure: exponential backoff with jitter. */
-static void enter_backoff(v380_camera *cam, v380_loop *loop, const char *reason)
+static void enter_backoff(v380_camera *cam, v380_camera_stream *st,
+                          v380_loop *loop, const char *reason)
 {
-    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(loop != NULL) ||
-        !V380_ASSERT(reason != NULL)) {
+    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(st != NULL) ||
+        !V380_ASSERT(loop != NULL) || !V380_ASSERT(reason != NULL)) {
         return;
     }
-    cam->failures++;
-    uint32_t delay = jitter_delay(v380_camera_backoff_base_ms(cam->failures));
-    close_socket(cam, loop);
-    cam->state = V380_CAM_BACKOFF;
+    st->failures++;
+    uint32_t delay = jitter_delay(v380_camera_backoff_base_ms(st->failures));
+    close_socket(cam, st, loop);
+    st->state = V380_CAM_BACKOFF;
     char fields[64];
     (void)snprintf(fields, sizeof(fields), " reason=%s", reason);
-    arm_backoff(cam, loop, delay, "reconnect", fields);
+    arm_backoff(cam, st, loop, delay, "reconnect", fields);
 }
 
 /* Auth-level rejection (1011/1012/1018): configuration problem with an
  * actionable hint; minute-scale backoff with the same jitter. */
-static void enter_auth_reject(v380_camera *cam, v380_loop *loop,
-                              const v380_auth_response *resp)
+static void enter_auth_reject(v380_camera *cam, v380_camera_stream *st,
+                              v380_loop *loop, const v380_auth_response *resp)
 {
-    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(loop != NULL) ||
-        !V380_ASSERT(resp != NULL)) {
+    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(st != NULL) ||
+        !V380_ASSERT(loop != NULL) || !V380_ASSERT(resp != NULL)) {
         return;
     }
     v380_auth_class cls = v380_auth_classify(resp->result);
@@ -173,19 +282,37 @@ static void enter_auth_reject(v380_camera *cam, v380_loop *loop,
         hint = "check camera id";
     }
     uint32_t delay = jitter_delay(V380_CAM_AUTH_REJECT_BACKOFF_MS);
-    close_socket(cam, loop);
-    cam->failures = 0;
-    cam->state = V380_CAM_BACKOFF;
+    close_socket(cam, st, loop);
+    st->failures = 0;
+    st->state = V380_CAM_BACKOFF;
     char fields[128];
     (void)snprintf(fields, sizeof(fields), " result=%s hint=\"%s\"", name,
                    hint);
-    arm_backoff(cam, loop, delay, "auth_rejected", fields);
+    arm_backoff(cam, st, loop, delay, "auth_rejected", fields);
 }
 
-void v380_camera_start(v380_camera *cam, v380_loop *loop)
+/* Maps a read failure in the current stage to its reason string
+ * ("<phase>_eof" / "<phase>_read_error") and enters the backoff. */
+static void io_failed(v380_camera *cam, v380_camera_stream *st,
+                      v380_loop *loop, v380_net_err rc)
 {
-    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(loop != NULL) ||
-        !V380_ASSERT(cam->cfg != NULL) || !V380_ASSERT(cam->fd < 0)) {
+    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(st != NULL) ||
+        !V380_ASSERT(loop != NULL)) {
+        return;
+    }
+    char reason[V380_CAM_REASON_MAX];
+    (void)snprintf(reason, sizeof(reason), "%s_%s", phase_of(st->state),
+                   (rc == V380_NET_EOF) ? "eof" : "read_error");
+    enter_backoff(cam, st, loop, reason);
+}
+
+/* Opens a TCP connection for the next handshake stage (the request for that
+ * stage is already laid out in st->tx when one is needed). */
+static void connect_next(v380_camera *cam, v380_camera_stream *st,
+                         v380_loop *loop, v380_cam_state next)
+{
+    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(st != NULL) ||
+        !V380_ASSERT(loop != NULL) || !V380_ASSERT(st->fd < 0)) {
         return;
     }
     int fd = -1;
@@ -193,229 +320,563 @@ void v380_camera_start(v380_camera *cam, v380_loop *loop)
         V380_NET_OK) {
         /* Immediate failure (e.g. connection refused): the same bounded
          * retry path as late failures, driven by the backoff timer. */
-        enter_backoff(cam, loop, "connect_refused");
+        enter_backoff(cam, st, loop, "connect_refused");
         return;
     }
-    cam->fd = fd;
-    cam->watch_slot = v380_loop_watch(loop, fd, V380_LK_CAMERA, cam->index,
-                                      V380_LO_OUT);
-    if (cam->watch_slot < 0) {
+    st->fd = fd;
+    st->watch_slot = v380_loop_watch(loop, fd, V380_LK_CAMERA, slot_of(cam, st),
+                                     V380_LO_OUT);
+    if (st->watch_slot < 0) {
         (void)v380_net_close(fd);
-        cam->fd = -1;
-        enter_backoff(cam, loop, "watch_failed");
+        st->fd = -1;
+        enter_backoff(cam, st, loop, "watch_failed");
         return;
     }
-    cam->timer = v380_loop_timer(loop, V380_CAM_CONNECT_TIMEOUT_MS,
-                                 V380_LK_TIMER, cam->index, 0);
-    if (cam->timer < 0) {
-        enter_backoff(cam, loop, "timer_failed");
+    st->timer = v380_loop_timer(loop, V380_CAM_CONNECT_TIMEOUT_MS,
+                                V380_LK_TIMER, slot_of(cam, st), 0);
+    if (st->timer < 0) {
+        st->timer = -1;
+        enter_backoff(cam, st, loop, "timer_failed");
         return;
     }
-    cam->state = V380_CAM_CONNECTING;
+    st->state = next;
     v380_log(V380_LOG_DEBUG, V380_CAM_COMPONENT, "connecting",
-             "camera=%s state=%s", cam->cfg->name, state_name(cam->state));
+             "camera=%s stream=%s state=%s", cam->cfg->name, quality_name(st),
+             state_name(st->state));
 }
 
-/* CONNECTING: socket became writable -> verify, build and send the request. */
-static void on_connected(v380_camera *cam, v380_loop *loop)
+void v380_camera_start(v380_camera *cam, v380_loop *loop)
 {
     if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(loop != NULL) ||
         !V380_ASSERT(cam->cfg != NULL)) {
         return;
     }
-    if (v380_net_connect_finish(cam->fd) != V380_NET_OK) {
-        enter_backoff(cam, loop, "connect_failed");
-        return;
-    }
-    if (v380_crypto_rand_alnum((char *)cam->envelope, V380_AUTH_KEY_LEN) !=
-        V380_CRYPTO_OK) {
-        enter_backoff(cam, loop, "rng_failed");
-        return;
-    }
-    if (v380_auth_build_envelope(cam->cfg->password, cam->cfg->password_len,
-                                 cam->envelope, cam->envelope) !=
-        V380_AUTH_E_OK) {
-        enter_backoff(cam, loop, "envelope_failed");
-        return;
-    }
-    if (v380_auth_build_request(cam->cfg->id, cam->cfg->username, cam->envelope,
-                                cam->tx) != V380_AUTH_E_OK) {
-        enter_backoff(cam, loop, "request_failed");
-        return;
-    }
-    cam->tx_left = V380_AUTH_REQ_SIZE;
-    cam->state = V380_CAM_AUTH_TX;
-    /* Keep OUT interest until the whole 520-byte request is written. */
-    if (v380_loop_watch_set(loop, cam->watch_slot, V380_LO_OUT) != 0) {
-        enter_backoff(cam, loop, "watch_failed");
+    for (size_t qi = 0; qi < V380_STREAM_COUNT; qi++) {
+        v380_camera_stream *st = &cam->streams[qi];
+        if (st->configured && (st->state == V380_CAM_IDLE)) {
+            connect_next(cam, st, loop, V380_CAM_CONNECTING);
+        }
     }
 }
 
-/* AUTH_TX: write remaining request bytes, then wait for the response. */
-static void on_writable(v380_camera *cam, v380_loop *loop)
+/* Replaces the outstanding timer with a fresh timeout; used on every stage
+ * transition that keeps the connection (docs/PROTOCOL.md section 11). */
+static void rearm_timer(v380_camera *cam, v380_camera_stream *st,
+                        v380_loop *loop, uint32_t timeout_ms)
 {
-    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(loop != NULL)) {
+    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(st != NULL) ||
+        !V380_ASSERT(loop != NULL)) {
         return;
     }
-    size_t sent = V380_AUTH_REQ_SIZE - cam->tx_left;
-    size_t remaining = cam->tx_left;
-    v380_net_err rc = v380_net_write(cam->fd, cam->tx + sent, &remaining);
-    cam->tx_left = remaining;
+    if (st->timer >= 0) {
+        v380_loop_timer_cancel(loop, st->timer);
+    }
+    st->timer = v380_loop_timer(loop, timeout_ms, V380_LK_TIMER,
+                                slot_of(cam, st), 0);
+    if (st->timer < 0) {
+        st->timer = -1;
+        enter_backoff(cam, st, loop, "timer_failed");
+    }
+}
+
+/* Moves the watcher to IN interest and re-arms the stage timer; used when a
+ * request is fully written and the response is pending. */
+static void watch_response(v380_camera *cam, v380_camera_stream *st,
+                           v380_loop *loop, uint32_t timeout_ms)
+{
+    if (v380_loop_watch_set(loop, st->watch_slot, V380_LO_IN) != 0) {
+        enter_backoff(cam, st, loop, "watch_failed");
+        return;
+    }
+    rearm_timer(cam, st, loop, timeout_ms);
+}
+
+/* Request size for the current TX stage. The 377, 301, and 303 requests
+ * all use the same 256-byte login buffer (docs/PROTOCOL.md sections 4-6),
+ * so one case covers the three equal-sized constants. */
+static size_t tx_total(v380_cam_state state)
+{
+    switch (state) {
+    case V380_CAM_AUTH_TX:
+        return V380_AUTH_REQ_SIZE;
+    case V380_CAM_PRELOGIN_TX:
+    case V380_CAM_MEDIA_TX:
+    case V380_CAM_STREAM_TX:
+        return V380_MEDIA_REQ_SIZE;
+    default:
+        return 0;
+    }
+}
+
+/* CONNECTING/PRELOGIN_CONNECTING/MEDIA_CONNECTING: socket became writable
+ * -> verify and move into the TX stage; the auth stage also builds the
+ * envelope and the 1167 request here. */
+static void on_connected(v380_camera *cam, v380_camera_stream *st,
+                         v380_loop *loop)
+{
+    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(st != NULL) ||
+        !V380_ASSERT(loop != NULL) || !V380_ASSERT(cam->cfg != NULL)) {
+        return;
+    }
+    if (v380_net_connect_finish(st->fd) != V380_NET_OK) {
+        enter_backoff(cam, st, loop, "connect_failed");
+        return;
+    }
+    switch (st->state) {
+    case V380_CAM_CONNECTING:
+        if (v380_crypto_rand_alnum((char *)st->envelope, V380_AUTH_KEY_LEN) !=
+            V380_CRYPTO_OK) {
+            enter_backoff(cam, st, loop, "rng_failed");
+            return;
+        }
+        if ((v380_auth_build_envelope(cam->cfg->password,
+                                      cam->cfg->password_len, st->envelope,
+                                      st->envelope) != V380_AUTH_E_OK) ||
+            (v380_auth_build_request(cam->cfg->id, cam->cfg->username,
+                                     st->envelope, st->tx) != V380_AUTH_E_OK)) {
+            enter_backoff(cam, st, loop, "request_failed");
+            return;
+        }
+        st->tx_left = V380_AUTH_REQ_SIZE;
+        st->state = V380_CAM_AUTH_TX;
+        break;
+    case V380_CAM_PRELOGIN_CONNECTING:
+        st->state = V380_CAM_PRELOGIN_TX;
+        break;
+    case V380_CAM_MEDIA_CONNECTING:
+        st->state = V380_CAM_MEDIA_TX;
+        break;
+    default:
+        if (!V380_ASSERT(false)) {
+            enter_backoff(cam, st, loop, "state_error");
+        }
+        return;
+    }
+    /* Keep OUT interest until the whole request is written. */
+    if (v380_loop_watch_set(loop, st->watch_slot, V380_LO_OUT) != 0) {
+        enter_backoff(cam, st, loop, "watch_failed");
+    }
+}
+
+/* TX stage finished: advance to the response wait (or to STREAMING for the
+ * cmd 303 write). */
+static void tx_complete(v380_camera *cam, v380_camera_stream *st,
+                        v380_loop *loop)
+{
+    switch (st->state) {
+    case V380_CAM_AUTH_TX:
+        st->state = V380_CAM_AUTH_RX;
+        st->rx_len = 0;
+        watch_response(cam, st, loop, V380_CAM_AUTH_TIMEOUT_MS);
+        break;
+    case V380_CAM_PRELOGIN_TX:
+        st->state = V380_CAM_PRELOGIN_RX;
+        st->rx_len = 0;
+        watch_response(cam, st, loop, V380_CAM_PRELOGIN_TIMEOUT_MS);
+        break;
+    case V380_CAM_MEDIA_TX:
+        st->state = V380_CAM_MEDIA_RX;
+        st->rx_len = 0;
+        watch_response(cam, st, loop, V380_CAM_MEDIA_TIMEOUT_MS);
+        break;
+    case V380_CAM_STREAM_TX:
+        enter_streaming(cam, st, loop);
+        break;
+    default:
+        if (!V380_ASSERT(false)) {
+            enter_backoff(cam, st, loop, "state_error");
+        }
+        break;
+    }
+}
+
+/* TX stages: write remaining request bytes, then wait for the response. */
+static void on_writable(v380_camera *cam, v380_camera_stream *st,
+                        v380_loop *loop)
+{
+    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(st != NULL) ||
+        !V380_ASSERT(loop != NULL)) {
+        return;
+    }
+    size_t total = tx_total(st->state);
+    if (!V380_ASSERT(total > 0) || !V380_ASSERT(st->tx_left <= total)) {
+        enter_backoff(cam, st, loop, "state_error");
+        return;
+    }
+    size_t sent = total - st->tx_left;
+    size_t remaining = st->tx_left;
+    v380_net_err rc = v380_net_write(st->fd, st->tx + sent, &remaining);
+    st->tx_left = remaining;
     if (rc == V380_NET_WOULD_BLOCK) {
         return; /* the loop re-reports writability */
     }
     if (rc != V380_NET_OK) {
-        enter_backoff(cam, loop, "send_failed");
+        enter_backoff(cam, st, loop, "send_failed");
         return;
     }
-    v380_crypto_zero(cam->tx, sizeof(cam->tx)); /* sent; wipe the copy */
-    cam->rx_len = 0;
-    cam->state = V380_CAM_AUTH_RX;
-    if (v380_loop_watch_set(loop, cam->watch_slot, V380_LO_IN) != 0) {
-        enter_backoff(cam, loop, "watch_failed");
+    v380_crypto_zero(st->tx, sizeof(st->tx)); /* sent; wipe the copy */
+    tx_complete(cam, st, loop);
+}
+
+/* AUTH_RX success path: keep the ticket/session for 377/301, close the auth
+ * connection, and continue with the prelogin. The parsed ticket/session are
+ * copied into the stream state, which is wiped on shutdown. */
+static void start_prelogin(v380_camera *cam, v380_camera_stream *st,
+                           v380_loop *loop)
+{
+    if (v380_prelogin_build_request(cam->cfg->id, st->ticket, st->tx) !=
+        V380_PRELOGIN_E_OK) {
+        enter_backoff(cam, st, loop, "prelogin_build");
         return;
     }
-    /* Replace the connect timer with the auth-response timer. */
-    if (cam->timer >= 0) {
-        v380_loop_timer_cancel(loop, cam->timer);
+    st->tx_left = V380_PRELOGIN_REQ_SIZE;
+    st->rx_len = 0;
+    connect_next(cam, st, loop, V380_CAM_PRELOGIN_CONNECTING);
+}
+
+/* PRELOGIN_RX success path: close the prelogin connection (the spec closes
+ * it before the media login) and start the media login. */
+static void start_media(v380_camera *cam, v380_camera_stream *st,
+                        v380_loop *loop)
+{
+    bool audio = st->audio_cap;
+    v380_media_err mrc = v380_media_build_request(
+        cam->cfg->id, st->ticket, audio, (v380_stream_kind)st->quality,
+        st->tx);
+    if (mrc != V380_MEDIA_E_OK) {
+        enter_backoff(cam, st, loop, "media_build");
+        return;
     }
-    cam->timer = v380_loop_timer(loop, V380_CAM_AUTH_TIMEOUT_MS, V380_LK_TIMER,
-                                 cam->index, 0);
-    if (cam->timer < 0) {
-        cam->timer = -1;
-        enter_backoff(cam, loop, "timer_failed");
+    st->tx_left = V380_MEDIA_REQ_SIZE;
+    st->rx_len = 0;
+    connect_next(cam, st, loop, V380_CAM_MEDIA_CONNECTING);
+}
+
+/* MEDIA_RX success path: remember the negotiated parameters and send cmd
+ * 303 immediately (no "go" wait on the LAN path, docs/PROTOCOL.md
+ * section 5). */
+static void handle_media_ok(v380_camera *cam, v380_camera_stream *st,
+                            v380_loop *loop, const v380_media_response *resp)
+{
+    st->fps = resp->fps;
+    st->width = resp->width;
+    st->height = resp->height;
+    st->max_packet = resp->max_packet;
+    st->audio_freq_code = resp->audio_freq_code;
+    st->audio_bits = resp->audio_bits;
+    st->audio_channels = resp->audio_channels;
+    if (v380_media_build_start(st->tx) != V380_MEDIA_E_OK) {
+        enter_backoff(cam, st, loop, "stream_build");
+        return;
+    }
+    st->tx_left = V380_MEDIA_REQ_SIZE;
+    st->rx_len = 0;
+    st->state = V380_CAM_STREAM_TX;
+    /* Keep OUT interest until the whole 256-byte start is written. */
+    if (v380_loop_watch_set(loop, st->watch_slot, V380_LO_OUT) != 0) {
+        enter_backoff(cam, st, loop, "watch_failed");
+        return;
+    }
+    rearm_timer(cam, st, loop, V380_CAM_MEDIA_TIMEOUT_MS);
+}
+
+/* STREAM_TX done: the camera now sends media. Arm the idle watchdog and
+ * log the negotiated parameters. M2 drains the bytes; M3 parses frames. */
+static void enter_streaming(v380_camera *cam, v380_camera_stream *st,
+                            v380_loop *loop)
+{
+    st->failures = 0;
+    st->state = V380_CAM_STREAMING;
+    if (v380_loop_watch_set(loop, st->watch_slot, V380_LO_IN) != 0) {
+        enter_backoff(cam, st, loop, "watch_failed");
+        return;
+    }
+    rearm_timer(cam, st, loop, V380_CAM_STREAM_IDLE_MS);
+    v380_log(V380_LOG_INFO, V380_CAM_COMPONENT, "stream_up",
+             "camera=%s stream=%s width=%u height=%u fps=%u max_packet=%u "
+             "audio=%u/%u/%u",
+             cam->cfg->name, quality_name(st), st->width, st->height,
+             st->fps, st->max_packet, st->audio_freq_code, st->audio_bits,
+             st->audio_channels);
+}
+
+/* Handles a fully received cmd 1168 response. The parsed ticket/session are
+ * copied into the stream state; the response struct is wiped before
+ * return. */
+static void handle_auth_response(v380_camera *cam, v380_camera_stream *st,
+                                 v380_loop *loop)
+{
+    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(st != NULL) ||
+        !V380_ASSERT(loop != NULL)) {
+        return;
+    }
+    v380_auth_response resp;
+    (void)memset(&resp, 0, sizeof(resp));
+    bool parsed = v380_auth_parse_response(st->rx, &resp) == V380_AUTH_E_OK;
+    v380_auth_class cls = parsed ? v380_auth_classify(resp.result)
+                                 : V380_AUTH_CLASS_OTHER;
+    if (!parsed) {
+        enter_backoff(cam, st, loop, "auth_bad_response");
+    } else if (cls == V380_AUTH_CLASS_OTHER) {
+        /* Camera-specific failure: bounded retry like network errors. */
+        v380_log(V380_LOG_WARN, V380_CAM_COMPONENT, "auth_error",
+                 "camera=%s stream=%s result=%u", cam->cfg->name,
+                 quality_name(st), resp.result);
+        enter_backoff(cam, st, loop, "auth_error");
+    } else if (cls != V380_AUTH_CLASS_OK) {
+        enter_auth_reject(cam, st, loop, &resp);
+    } else {
+        st->ticket = resp.ticket;
+        st->session = resp.session;
+        st->audio_cap = resp.caps.audio;
+        /* close_socket() wipes the response buffer including the ticket. */
+        close_socket(cam, st, loop);
+        st->failures = 0;
+        v380_crypto_zero(st->envelope, sizeof(st->envelope));
+        v380_log(V380_LOG_INFO, V380_CAM_COMPONENT, "auth_ok",
+                 "camera=%s stream=%s channels=%u audio=%d ptz=%d",
+                 cam->cfg->name, quality_name(st), resp.caps.channels,
+                 resp.caps.audio ? 1 : 0, resp.caps.ptz ? 1 : 0);
+        start_prelogin(cam, st, loop);
+    }
+    (void)memset_explicit(&resp, 0, sizeof(resp));
+}
+
+/* Handles a fully received cmd 477 response. Any result other than 1001 is
+ * a camera-specific failure with a bounded retry. */
+static void handle_prelogin_response(v380_camera *cam,
+                                     v380_camera_stream *st, v380_loop *loop)
+{
+    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(st != NULL) ||
+        !V380_ASSERT(loop != NULL)) {
+        return;
+    }
+    uint32_t result = 0;
+    bool parsed =
+        v380_prelogin_parse_response(st->rx, &result) == V380_PRELOGIN_E_OK;
+    if (!parsed) {
+        enter_backoff(cam, st, loop, "prelogin_bad_response");
+    } else if (result != V380_PRELOGIN_RESULT_OK) {
+        v380_log(V380_LOG_WARN, V380_CAM_COMPONENT, "prelogin_error",
+                 "camera=%s stream=%s result=%u", cam->cfg->name,
+                 quality_name(st), result);
+        enter_backoff(cam, st, loop, "prelogin_error");
+    } else {
+        /* The prelogin connection closes before the media login. */
+        close_socket(cam, st, loop);
+        start_media(cam, st, loop);
     }
 }
 
-/* AUTH_RX: bounded drain loop until the full 256-byte response arrives. */
-static void on_readable(v380_camera *cam, v380_loop *loop)
+/* Handles a fully received (ack-classified) cmd 401 response. */
+static void handle_media_response(v380_camera *cam, v380_camera_stream *st,
+                                  v380_loop *loop,
+                                  const v380_media_response *resp)
 {
-    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(loop != NULL)) {
+    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(st != NULL) ||
+        !V380_ASSERT(loop != NULL) || !V380_ASSERT(resp != NULL)) {
         return;
     }
+    if (resp->result != V380_MEDIA_RESULT_OK) {
+        v380_log(V380_LOG_WARN, V380_CAM_COMPONENT, "media_error",
+                 "camera=%s stream=%s result=%u", cam->cfg->name,
+                 quality_name(st), resp->result);
+        enter_backoff(cam, st, loop, "media_error");
+        return;
+    }
+    handle_media_ok(cam, st, loop, resp);
+}
+
+/* AUTH_RX/PRELOGIN_RX: bounded drain loop until the fixed-size response
+ * arrives, then dispatch to the stage handler. */
+static void drain_fixed(v380_camera *cam, v380_camera_stream *st,
+                        v380_loop *loop)
+{
+    bool auth = (st->state == V380_CAM_AUTH_RX);
+    size_t total = auth ? V380_AUTH_RESP_SIZE : V380_PRELOGIN_RESP_SIZE;
     for (int i = 0; i < V380_CAM_MAX_READS_PER_WAKE; i++) {
-        v380_net_err rc =
-            v380_net_read(cam->fd, cam->rx, V380_AUTH_RESP_SIZE, &cam->rx_len);
+        v380_net_err rc = v380_net_read(st->fd, st->rx, total, &st->rx_len);
         if (rc == V380_NET_WOULD_BLOCK) {
             return; /* drained for now */
         }
-        if (rc == V380_NET_EOF) {
-            enter_backoff(cam, loop, "auth_eof");
-            return;
-        }
         if (rc != V380_NET_OK) {
-            enter_backoff(cam, loop, "auth_read_error");
+            io_failed(cam, st, loop, rc);
             return;
         }
-        if (cam->rx_len >= V380_AUTH_RESP_SIZE) {
-            handle_response(cam, loop);
+        if (st->rx_len >= total) {
+            if (auth) {
+                handle_auth_response(cam, st, loop);
+            } else {
+                handle_prelogin_response(cam, st, loop);
+            }
             return;
         }
     }
     /* Cap reached with an incomplete response: wait for the next wake. */
 }
 
-/* Handles a fully received cmd 1168 response. The parsed ticket/session are
- * copied only into the local response struct, which is wiped before return. */
-static void handle_response(v380_camera *cam, v380_loop *loop)
+/* MEDIA_RX: bounded drain loop; the optional 6-byte zero ack makes the
+ * required length variable, so classification runs once at least 32 bytes
+ * are buffered (v380_media_parse_response reports E_SHORT while more bytes
+ * are needed). */
+static void drain_media(v380_camera *cam, v380_camera_stream *st,
+                        v380_loop *loop)
 {
-    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(loop != NULL)) {
-        return;
-    }
-    v380_auth_response resp;
-    (void)memset(&resp, 0, sizeof(resp));
-    bool parsed = v380_auth_parse_response(cam->rx, &resp) == V380_AUTH_E_OK;
-    v380_auth_class cls = parsed ? v380_auth_classify(resp.result)
-                                 : V380_AUTH_CLASS_OTHER;
-    if (!parsed) {
-        enter_backoff(cam, loop, "auth_bad_response");
-    } else if (cls == V380_AUTH_CLASS_OTHER) {
-        /* Camera-specific failure: bounded retry like network errors. */
-        v380_log(V380_LOG_WARN, V380_CAM_COMPONENT, "auth_error",
-                 "camera=%s result=%u", cam->cfg->name, resp.result);
-        enter_backoff(cam, loop, "auth_error");
-    } else if (cls != V380_AUTH_CLASS_OK) {
-        enter_auth_reject(cam, loop, &resp);
-    } else {
-        /* close_socket() wipes the response buffer including the ticket. */
-        close_socket(cam, loop);
-        cam->failures = 0;
-        cam->state = V380_CAM_AUTH_OK;
-        v380_crypto_zero(cam->envelope, sizeof(cam->envelope));
-        v380_crypto_zero(cam->tx, sizeof(cam->tx));
-        v380_log(V380_LOG_INFO, V380_CAM_COMPONENT, "auth_ok",
-                 "camera=%s channels=%u audio=%d ptz=%d", cam->cfg->name,
-                 resp.caps.channels, resp.caps.audio ? 1 : 0,
-                 resp.caps.ptz ? 1 : 0);
-    }
-    (void)memset_explicit(&resp, 0, sizeof(resp));
-}
-
-void v380_camera_on_timer(v380_camera *cam, v380_loop *loop)
-{
-    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(loop != NULL)) {
-        return;
-    }
-    cam->timer = -1; /* the fired handle is spent */
-    switch (cam->state) {
-    case V380_CAM_CONNECTING:
-        enter_backoff(cam, loop, "connect_timeout");
-        break;
-    case V380_CAM_AUTH_TX:
-    case V380_CAM_AUTH_RX:
-        enter_backoff(cam, loop, "auth_timeout");
-        break;
-    case V380_CAM_BACKOFF:
-        v380_camera_start(cam, loop);
-        break;
-    case V380_CAM_IDLE:
-    case V380_CAM_AUTH_OK:
-    default:
-        break; /* nothing outstanding */
-    }
-}
-
-void v380_camera_on_event(v380_camera *cam, v380_loop *loop, uint32_t events)
-{
-    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(loop != NULL)) {
-        return;
-    }
-    if ((events & V380_LO_ERROR) != 0) {
-        if (cam->state == V380_CAM_CONNECTING) {
-            /* The asynchronous connect failed (e.g. ECONNREFUSED reported
-             * through SO_ERROR); classify it precisely. */
-            enter_backoff(cam, loop, "connect_failed");
+    for (int i = 0; i < V380_CAM_MAX_READS_PER_WAKE; i++) {
+        v380_net_err rc = v380_net_read(st->fd, st->rx, V380_MEDIA_MAX_RX,
+                                        &st->rx_len);
+        if (rc == V380_NET_WOULD_BLOCK) {
             return;
         }
-        if ((cam->state == V380_CAM_BACKOFF) ||
-            (cam->state == V380_CAM_AUTH_OK) ||
-            (cam->state == V380_CAM_IDLE)) {
-            return; /* socket already closed by the state transition */
+        if (rc != V380_NET_OK) {
+            io_failed(cam, st, loop, rc);
+            return;
         }
-        enter_backoff(cam, loop, "connection_lost");
+        if (st->rx_len < V380_MEDIA_RESP_SIZE) {
+            continue;
+        }
+        v380_media_response resp;
+        size_t consumed = 0;
+        v380_media_err mrc = v380_media_parse_response(st->rx, st->rx_len,
+                                                       &resp, &consumed);
+        if (mrc == V380_MEDIA_E_SHORT) {
+            if (st->rx_len < V380_MEDIA_MAX_RX) {
+                continue; /* still waiting for the full response */
+            }
+            mrc = V380_MEDIA_E_PARSE;
+        }
+        if (mrc != V380_MEDIA_E_OK) {
+            enter_backoff(cam, st, loop, "media_bad_response");
+            return;
+        }
+        if (st->rx_len != consumed + V380_MEDIA_RESP_SIZE) {
+            /* Bytes beyond [ack] || resp401 are a protocol violation. */
+            v380_log(V380_LOG_WARN, V380_CAM_COMPONENT, "media_extra_bytes",
+                     "camera=%s stream=%s len=%zu", cam->cfg->name,
+                     quality_name(st), st->rx_len);
+            enter_backoff(cam, st, loop, "media_extra_bytes");
+            return;
+        }
+        handle_media_response(cam, st, loop, &resp);
         return;
     }
-    switch (cam->state) {
+}
+
+/* STREAMING (M2): the camera sends media; drain and discard the bytes and
+ * refresh the idle watchdog on progress. Frame assembly and decryption
+ * replace this sink in M3. */
+static void drain_stream(v380_camera *cam, v380_camera_stream *st,
+                         v380_loop *loop)
+{
+    bool progressed = false;
+    for (int i = 0; i < V380_CAM_MAX_READS_PER_WAKE; i++) {
+        v380_net_err rc =
+            v380_net_read(st->fd, st->rx, sizeof(st->rx), &st->rx_len);
+        if (rc == V380_NET_WOULD_BLOCK) {
+            break;
+        }
+        if (rc != V380_NET_OK) {
+            io_failed(cam, st, loop, rc);
+            return;
+        }
+        st->rx_len = 0; /* discard; M3 parses frames here */
+        progressed = true;
+    }
+    if (progressed) {
+        rearm_timer(cam, st, loop, V380_CAM_STREAM_IDLE_MS);
+    }
+}
+
+/* RX stages: bounded drain loops until the stage response arrives. */
+static void on_readable(v380_camera *cam, v380_camera_stream *st,
+                        v380_loop *loop)
+{
+    switch (st->state) {
+    case V380_CAM_AUTH_RX:
+    case V380_CAM_PRELOGIN_RX:
+        drain_fixed(cam, st, loop);
+        break;
+    case V380_CAM_MEDIA_RX:
+        drain_media(cam, st, loop);
+        break;
+    case V380_CAM_STREAMING:
+        drain_stream(cam, st, loop);
+        break;
+    default:
+        if (!V380_ASSERT(false)) {
+            enter_backoff(cam, st, loop, "state_error");
+        }
+        break;
+    }
+}
+
+void v380_camera_on_timer(v380_camera *cam, size_t qi, v380_loop *loop)
+{
+    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(loop != NULL) ||
+        !V380_ASSERT(qi < V380_STREAM_COUNT)) {
+        return;
+    }
+    v380_camera_stream *st = &cam->streams[qi];
+    st->timer = -1; /* the fired handle is spent */
+    if (st->state == V380_CAM_BACKOFF) {
+        connect_next(cam, st, loop, V380_CAM_CONNECTING);
+        return;
+    }
+    if (st->state == V380_CAM_IDLE) {
+        return; /* nothing outstanding */
+    }
+    enter_backoff(cam, st, loop, timeout_reason(st->state));
+}
+
+void v380_camera_on_event(v380_camera *cam, size_t qi, v380_loop *loop,
+                          uint32_t events)
+{
+    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(loop != NULL) ||
+        !V380_ASSERT(qi < V380_STREAM_COUNT)) {
+        return;
+    }
+    v380_camera_stream *st = &cam->streams[qi];
+    if ((events & V380_LO_ERROR) != 0) {
+        if (st->state == V380_CAM_CONNECTING) {
+            /* The asynchronous connect failed (e.g. ECONNREFUSED reported
+             * through SO_ERROR); classify it precisely. */
+            enter_backoff(cam, st, loop, "connect_failed");
+            return;
+        }
+        if ((st->state == V380_CAM_BACKOFF) || (st->state == V380_CAM_IDLE)) {
+            return; /* socket already closed by the state transition */
+        }
+        enter_backoff(cam, st, loop, "connection_lost");
+        return;
+    }
+    switch (st->state) {
     case V380_CAM_CONNECTING:
+    case V380_CAM_PRELOGIN_CONNECTING:
+    case V380_CAM_MEDIA_CONNECTING:
         if ((events & V380_LO_OUT) != 0) {
-            on_connected(cam, loop);
+            on_connected(cam, st, loop);
         }
         break;
     case V380_CAM_AUTH_TX:
+    case V380_CAM_PRELOGIN_TX:
+    case V380_CAM_MEDIA_TX:
+    case V380_CAM_STREAM_TX:
         if ((events & V380_LO_OUT) != 0) {
-            on_writable(cam, loop);
+            on_writable(cam, st, loop);
         } else if ((events & V380_LO_IN) != 0) {
             /* Peer closed while the request was still being written. */
-            enter_backoff(cam, loop, "auth_eof");
+            io_failed(cam, st, loop, V380_NET_EOF);
         }
         break;
     case V380_CAM_AUTH_RX:
+    case V380_CAM_PRELOGIN_RX:
+    case V380_CAM_MEDIA_RX:
+    case V380_CAM_STREAMING:
         if ((events & V380_LO_IN) != 0) {
-            on_readable(cam, loop);
+            on_readable(cam, st, loop);
         }
         break;
     case V380_CAM_IDLE:
-    case V380_CAM_AUTH_OK:
     case V380_CAM_BACKOFF:
     default:
         break; /* no socket in these states */
@@ -427,8 +888,11 @@ void v380_camera_shutdown(v380_camera *cam, v380_loop *loop)
     if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(loop != NULL)) {
         return;
     }
-    close_socket(cam, loop);
-    cam->state = V380_CAM_IDLE;
-    v380_crypto_zero(cam->envelope, sizeof(cam->envelope));
-    v380_crypto_zero(cam->tx, sizeof(cam->tx));
+    for (size_t qi = 0; qi < V380_STREAM_COUNT; qi++) {
+        v380_camera_stream *st = &cam->streams[qi];
+        close_socket(cam, st, loop);
+        st->state = V380_CAM_IDLE;
+        v380_crypto_zero(st->envelope, sizeof(st->envelope));
+        v380_crypto_zero(st->tx, sizeof(st->tx));
+    }
 }

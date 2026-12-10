@@ -1,9 +1,12 @@
 # Implementation Plan: V380 Restreamer
 
-Status: M0 (repository and skeleton) and M1 (authentication: cmd 1167/1168,
+Status: M0 (repository and skeleton), M1 (authentication: cmd 1167/1168,
 password envelope, capability decode, result classification, connect/
-timeout/backoff, mock camera) are implemented; M2 (prelogin and media login)
-is next. This document defines the clean-room implementation plan for a pure
+timeout/backoff, mock camera), and M2 (prelogin cmd 377/477 on its own
+connection, media login cmd 301/401 with the optional 6-byte ack, cmd 303
+stream start, and an independent per-quality state machine reaching
+STREAMING) are implemented; M3 (frames and decryption) is next. This
+document defines the clean-room implementation plan for a pure
 C23 Linux service that talks to V380 cameras over the LAN and republishes
 their streams over RTSP/ONVIF without any cloud dependency.
 

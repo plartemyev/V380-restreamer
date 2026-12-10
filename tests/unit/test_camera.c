@@ -41,10 +41,11 @@ static void fill_camera_config(v380_camera_config *cfg)
     cfg->id = 1u;
     cfg->ip_net = htonl(INADDR_LOOPBACK);
     cfg->port = 1u; /* refusal or a pending connect: either way no timer */
+    cfg->has_stream[V380_STREAM_SD] = true;
 }
 
-/* Drives the timeout transition directly: CONNECTING/AUTH_TX/AUTH_RX must
- * enter BACKOFF and arm the retry timer. */
+/* Drives the timeout transition directly: every stage from CONNECTING
+ * through STREAMING must enter BACKOFF and arm the retry timer. */
 static int timer_enters_backoff(v380_cam_state state)
 {
     v380_loop *l = v380_loop_new();
@@ -53,11 +54,11 @@ static int timer_enters_backoff(v380_cam_state state)
     fill_camera_config(&cfg);
     v380_camera cam;
     v380_camera_init(&cam, &cfg, 0u);
-    cam.state = state;
-    cam.timer = -1; /* the fired handle is spent */
-    v380_camera_on_timer(&cam, l);
-    CHECK(cam.state == V380_CAM_BACKOFF);
-    CHECK(cam.timer >= 0);
+    cam.streams[0].state = state;
+    cam.streams[0].timer = -1; /* the fired handle is spent */
+    v380_camera_on_timer(&cam, 0u, l);
+    CHECK(cam.streams[0].state == V380_CAM_BACKOFF);
+    CHECK(cam.streams[0].timer >= 0);
     v380_camera_shutdown(&cam, l);
     v380_loop_free(l);
     return 0;
@@ -71,6 +72,49 @@ static int connect_timeout_path(void)
 static int auth_timeout_path(void)
 {
     return timer_enters_backoff(V380_CAM_AUTH_RX);
+}
+
+static int prelogin_timeout_path(void)
+{
+    return timer_enters_backoff(V380_CAM_PRELOGIN_RX);
+}
+
+static int media_timeout_path(void)
+{
+    return timer_enters_backoff(V380_CAM_MEDIA_RX);
+}
+
+static int stream_start_timeout_path(void)
+{
+    return timer_enters_backoff(V380_CAM_STREAM_TX);
+}
+
+/* A streaming connection that stays silent must be recycled: the idle
+ * watchdog enters BACKOFF like any other timeout. */
+static int stream_idle_timeout_path(void)
+{
+    return timer_enters_backoff(V380_CAM_STREAMING);
+}
+
+/* An unconfigured quality must stay in IDLE: start() skips it and no timer
+ * is armed for it. */
+static int unconfigured_stream_stays_idle(void)
+{
+    v380_loop *l = v380_loop_new();
+    CHECK(l != NULL);
+    v380_camera_config cfg;
+    fill_camera_config(&cfg); /* only SD is configured */
+    v380_camera cam;
+    v380_camera_init(&cam, &cfg, 3u);
+    CHECK(cam.streams[0].configured);
+    CHECK(!cam.streams[1].configured);
+    v380_camera_start(&cam, l);
+    CHECK(cam.streams[0].state == V380_CAM_CONNECTING);
+    CHECK(cam.streams[1].state == V380_CAM_IDLE);
+    CHECK(cam.streams[1].timer < 0);
+    v380_camera_shutdown(&cam, l);
+    v380_loop_free(l);
+    return 0;
 }
 
 /* A camera that cannot arm its retry timer must abort the loop with the
@@ -93,7 +137,7 @@ static int timer_exhaustion_aborts(void)
     v380_camera_start(&cam, l); /* aborts the loop on timer exhaustion */
 
     CHECK(v380_loop_run(l) == -ENOSPC);
-    CHECK(cam.state == V380_CAM_BACKOFF);
+    CHECK(cam.streams[0].state == V380_CAM_BACKOFF);
     v380_camera_shutdown(&cam, l);
     v380_loop_free(l);
     return 0;
@@ -104,6 +148,11 @@ int main(void)
     RUN(backoff_sequence);
     RUN(connect_timeout_path);
     RUN(auth_timeout_path);
+    RUN(prelogin_timeout_path);
+    RUN(media_timeout_path);
+    RUN(stream_start_timeout_path);
+    RUN(stream_idle_timeout_path);
+    RUN(unconfigured_stream_stays_idle);
     RUN(timer_exhaustion_aborts);
     return test_report();
 }

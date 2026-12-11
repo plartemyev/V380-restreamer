@@ -32,6 +32,7 @@
 #include "v380/frame.h"
 #include "v380/loop.h"
 #include "v380/net.h"
+#include "v380/ptz.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -170,6 +171,14 @@ typedef struct {
 typedef struct {
     const v380_camera_config *cfg;
     uint32_t index; /* position in the service camera table */
+    /* Capabilities decoded from cmd 1168 (docs/PROTOCOL.md section 3.2). */
+    bool caps_known;
+    bool ptz_cap;
+    uint8_t ptz_type;
+    /* Per-camera PTZ queue and auto-stop timer (PLAN.md section 12.3). */
+    v380_ptz_queue ptz;
+    int ptz_timer;
+    int ptz_stream; /* streaming quality index carrying PTZ, or -1 */
     v380_camera_stream streams[V380_STREAM_COUNT];
 } v380_camera;
 
@@ -216,6 +225,22 @@ void v380_camera_on_event(v380_camera *cam, size_t qi, v380_loop *loop,
 
 /* Handles the expiry of the outstanding timer of stream quality qi. */
 void v380_camera_on_timer(v380_camera *cam, size_t qi, v380_loop *loop);
+
+/* Enqueues a PTZ command onto an active STREAMING session of cam, subject to
+ * capability check, 5 cmd/s rate limit, and depth-8 queue cap. A move arms
+ * the auto-stop timer (stop_ms == 0 uses V380_PTZ_STOP_DEFAULT_MS). */
+[[nodiscard]] v380_ptz_err v380_camera_ptz_move(v380_camera *cam,
+                                                v380_loop *loop,
+                                                v380_ptz_cmd cmd,
+                                                uint32_t stop_ms);
+
+/* Enqueues an explicit PTZ stop and cancels any pending auto-stop timer. */
+[[nodiscard]] v380_ptz_err v380_camera_ptz_stop(v380_camera *cam,
+                                                v380_loop *loop);
+
+/* Handles expiry of cam's PTZ auto-stop timer: sends PTZ_STOP on the active
+ * media connection. */
+void v380_camera_on_ptz_timer(v380_camera *cam, v380_loop *loop);
 
 /* Closes sockets, cancels timers, frees the frame buffers and AES contexts,
  * and zeroizes secret material. Safe to call after a failed init. */

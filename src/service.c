@@ -9,6 +9,7 @@
 
 #include "v380/assert.h"
 #include "v380/camera.h"
+#include "v380/http.h"
 #include "v380/log.h"
 #include "v380/rtsp.h"
 
@@ -22,6 +23,7 @@ typedef struct {
     int stats_timer;
     v380_camera cameras[V380_CONFIG_MAX_CAMERAS];
     v380_rtsp_server rtsp;
+    v380_http_server http;
 } v380_service;
 
 /* The single service instance owned by main (rule 6 exception, PLAN.md
@@ -94,6 +96,39 @@ static void shutdown_cameras(size_t count, v380_loop *loop)
     }
 }
 
+static int init_servers(v380_loop *loop, const v380_config *cfg)
+{
+    if (!V380_ASSERT((loop != NULL) && (cfg != NULL))) {
+        return -EINVAL;
+    }
+    int rc = v380_rtsp_init(&v380_svc.rtsp, loop, &cfg->server,
+                            v380_svc.cameras, cfg->camera_count);
+    if (rc != 0) {
+        v380_log(V380_LOG_ERROR, "service", "rtsp_init_failed", "rc=%d", rc);
+        return rc;
+    }
+    rc = v380_http_init(&v380_svc.http, loop, &cfg->server, v380_svc.cameras,
+                        cfg->camera_count, &v380_svc.rtsp);
+    if (rc != 0) {
+        v380_svc.started = false;
+        v380_rtsp_shutdown(&v380_svc.rtsp, loop);
+        v380_log(V380_LOG_ERROR, "service", "http_init_failed", "rc=%d", rc);
+        return rc;
+    }
+    v380_svc.stats_timer = v380_loop_timer(
+        loop, V380_SERVICE_STATS_INTERVAL_MS, V380_LK_STATS_TIMER, 0u,
+        V380_SERVICE_STATS_INTERVAL_MS);
+    if (v380_svc.stats_timer < 0) {
+        rc = v380_svc.stats_timer;
+        v380_svc.started = false;
+        v380_http_shutdown(&v380_svc.http, loop);
+        v380_rtsp_shutdown(&v380_svc.rtsp, loop);
+        v380_log(V380_LOG_ERROR, "service", "stats_timer_failed", "rc=%d", rc);
+        return rc;
+    }
+    return 0;
+}
+
 int v380_service_init(v380_loop *loop, const v380_config *cfg)
 {
     if (!V380_ASSERT(loop != NULL) || !V380_ASSERT(cfg != NULL) ||
@@ -122,22 +157,10 @@ int v380_service_init(v380_loop *loop, const v380_config *cfg)
         }
         v380_camera_start(cam, loop);
     }
-    int rc = v380_rtsp_init(&v380_svc.rtsp, loop, &cfg->server,
-                            v380_svc.cameras, cfg->camera_count);
-    if (rc == 0) {
-        v380_svc.stats_timer = v380_loop_timer(
-            loop, V380_SERVICE_STATS_INTERVAL_MS, V380_LK_STATS_TIMER, 0u,
-            V380_SERVICE_STATS_INTERVAL_MS);
-        if (v380_svc.stats_timer < 0) {
-            rc = v380_svc.stats_timer;
-            v380_svc.started = false;
-            v380_rtsp_shutdown(&v380_svc.rtsp, loop);
-        }
-    }
+    int rc = init_servers(loop, cfg);
     if (rc != 0) {
         shutdown_cameras(cfg->camera_count, loop);
         (void)memset(&v380_svc, 0, sizeof(v380_svc));
-        v380_log(V380_LOG_ERROR, "service", "rtsp_init_failed", "rc=%d", rc);
         return rc;
     }
     v380_log(V380_LOG_INFO, "service", "started", "cameras=%zu mode=%s",
@@ -163,7 +186,8 @@ void v380_service_shutdown(void)
     /* Prevent client_close() from pushing demand updates to cameras that are
      * about to shut down. */
     v380_svc.started = false;
-    /* Clients first: nothing is published to them once the cameras stop. */
+    /* Servers first: nothing is published or commanded once cameras stop. */
+    v380_http_shutdown(&v380_svc.http, v380_svc.loop);
     v380_rtsp_shutdown(&v380_svc.rtsp, v380_svc.loop);
     shutdown_cameras(v380_svc.cfg->camera_count, v380_svc.loop);
     (void)memset(&v380_svc, 0, sizeof(v380_svc));
@@ -208,6 +232,20 @@ void v380_service_dispatch(v380_loop_kind kind, uint32_t id, uint32_t events)
         break;
     case V380_LK_RTSP_TIMER:
         v380_rtsp_on_timer(&v380_svc.rtsp, id, v380_svc.loop);
+        break;
+    case V380_LK_HTTP_LISTENER:
+        v380_http_accept(&v380_svc.http, v380_svc.loop);
+        break;
+    case V380_LK_HTTP_CLIENT:
+        v380_http_on_event(&v380_svc.http, id, v380_svc.loop, events);
+        break;
+    case V380_LK_HTTP_TIMER:
+        v380_http_on_timer(&v380_svc.http, id, v380_svc.loop);
+        break;
+    case V380_LK_PTZ_TIMER:
+        if (V380_ASSERT(id < (uint32_t)v380_svc.cfg->camera_count)) {
+            v380_camera_on_ptz_timer(&v380_svc.cameras[id], v380_svc.loop);
+        }
         break;
     case V380_LK_CAMERA:
     case V380_LK_TIMER:
@@ -313,4 +351,32 @@ void v380_service_stream_touch(uint32_t camera_index,
     }
     v380_camera_touch(&v380_svc.cameras[camera_index], (size_t)quality,
                       v380_svc.loop);
+}
+
+v380_ptz_err v380_service_ptz_move(uint32_t camera_index, v380_ptz_cmd cmd,
+                                   uint32_t stop_ms)
+{
+    if (!v380_svc.started) {
+        return V380_PTZ_E_NO_STREAM;
+    }
+    if (!V380_ASSERT(v380_svc.loop != NULL) ||
+        !V380_ASSERT(v380_svc.cfg != NULL) ||
+        !V380_ASSERT(camera_index < (uint32_t)v380_svc.cfg->camera_count)) {
+        return V380_PTZ_E_PARAM;
+    }
+    return v380_camera_ptz_move(&v380_svc.cameras[camera_index], v380_svc.loop,
+                                cmd, stop_ms);
+}
+
+v380_ptz_err v380_service_ptz_stop(uint32_t camera_index)
+{
+    if (!v380_svc.started) {
+        return V380_PTZ_E_NO_STREAM;
+    }
+    if (!V380_ASSERT(v380_svc.loop != NULL) ||
+        !V380_ASSERT(v380_svc.cfg != NULL) ||
+        !V380_ASSERT(camera_index < (uint32_t)v380_svc.cfg->camera_count)) {
+        return V380_PTZ_E_PARAM;
+    }
+    return v380_camera_ptz_stop(&v380_svc.cameras[camera_index], v380_svc.loop);
 }

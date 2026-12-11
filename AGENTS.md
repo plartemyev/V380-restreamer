@@ -46,6 +46,9 @@ first.
 - The integration scripts export `MOCK_PASSWORD`; when set, the mock camera
   decrypts the cmd 1167 password envelope and prints `badpassword` on a
   mismatch. Manual mock runs without the variable only check the layout.
+  Exporting `MOCK_NO_PTZ=1` clears the cmd 1168 PTZ capability bytes for
+  testing non-PTZ capability gating; in `stream`/`heavy` modes the mock also
+  reads incoming 16-byte PTZ command frames and prints `ptz <cmd>` or `badptz`.
 
 ## Intentional state
 

@@ -243,6 +243,9 @@ int v380_camera_init(v380_camera *cam, const v380_camera_config *cfg,
     (void)memset(cam, 0, sizeof(*cam));
     cam->cfg = cfg;
     cam->index = index;
+    cam->ptz_timer = -1;
+    cam->ptz_stream = -1;
+    v380_ptz_queue_init(&cam->ptz);
     for (size_t qi = 0; qi < V380_STREAM_COUNT; qi++) {
         v380_camera_stream *st = &cam->streams[qi];
         st->quality = (uint8_t)qi;
@@ -396,6 +399,33 @@ static void notify_stream_down(const v380_camera *cam,
     v380_service_stream_down(cam->index, (v380_stream_kind)st->quality);
 }
 
+/* Cancels any pending per-camera PTZ auto-stop timer. */
+static void cancel_ptz_timer(v380_camera *cam, v380_loop *loop)
+{
+    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(loop != NULL)) {
+        return;
+    }
+    if (cam->ptz_timer >= 0) {
+        v380_loop_timer_cancel(loop, cam->ptz_timer);
+        cam->ptz_timer = -1;
+    }
+}
+
+/* Drops pending PTZ frames when the stream carrying them leaves STREAMING. */
+static void detach_ptz_stream(v380_camera *cam, const v380_camera_stream *st,
+                              v380_loop *loop)
+{
+    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(st != NULL) ||
+        !V380_ASSERT(loop != NULL)) {
+        return;
+    }
+    if (cam->ptz_stream == (int)st->quality) {
+        cancel_ptz_timer(cam, loop);
+        v380_ptz_queue_clear(&cam->ptz);
+        cam->ptz_stream = -1;
+    }
+}
+
 /* Stops an on_demand stream cleanly and returns it to IDLE once no
  * subscribers remain and the linger period has elapsed. */
 static void enter_idle(v380_camera *cam, v380_camera_stream *st,
@@ -408,6 +438,7 @@ static void enter_idle(v380_camera *cam, v380_camera_stream *st,
     if (st->state == V380_CAM_STREAMING) {
         notify_stream_down(cam, st, reason);
     }
+    detach_ptz_stream(cam, st, loop);
     close_socket(cam, st, loop);
     wipe_session_secrets(st);
     st->state = V380_CAM_IDLE;
@@ -452,6 +483,7 @@ static void enter_backoff(v380_camera *cam, v380_camera_stream *st,
     if (st->state == V380_CAM_STREAMING) {
         notify_stream_down(cam, st, reason);
     }
+    detach_ptz_stream(cam, st, loop);
     st->failures++;
     st->stats.reconnects++;
     uint32_t delay = jitter_delay(v380_camera_backoff_base_ms(st->failures));
@@ -976,6 +1008,9 @@ static void handle_auth_response(v380_camera *cam, v380_camera_stream *st,
         st->session = resp.session;
         st->device_version = resp.device_version;
         st->audio_cap = resp.caps.audio;
+        cam->caps_known = true;
+        cam->ptz_cap = resp.caps.ptz;
+        cam->ptz_type = resp.caps.ptz_type;
         /* close_socket() wipes the response and secret buffers. The failure
          * counter survives: a camera that authenticates but fails a later
          * stage must still back off exponentially (PLAN.md section 6.1). */
@@ -1481,6 +1516,136 @@ void v380_camera_on_timer(v380_camera *cam, size_t qi, v380_loop *loop)
     enter_backoff(cam, st, loop, timeout_reason(st->state));
 }
 
+/* Picks an active STREAMING quality index on cam, or -1 when none streams. */
+static int find_streaming_quality(const v380_camera *cam)
+{
+    if (!V380_ASSERT(cam != NULL)) {
+        return -1;
+    }
+    for (size_t qi = 0; qi < V380_STREAM_COUNT; qi++) {
+        const v380_camera_stream *st = &cam->streams[qi];
+        if ((st->state == V380_CAM_STREAMING) && (st->fd >= 0)) {
+            return (int)qi;
+        }
+    }
+    return -1;
+}
+
+/* Flushes queued 16-byte PTZ command frames onto the active media socket. */
+static void flush_ptz(v380_camera *cam, v380_loop *loop)
+{
+    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(loop != NULL)) {
+        return;
+    }
+    int qi = cam->ptz_stream;
+    if ((qi < 0) || (qi >= (int)V380_STREAM_COUNT) ||
+        (cam->streams[qi].state != V380_CAM_STREAMING) ||
+        (cam->streams[qi].fd < 0)) {
+        qi = find_streaming_quality(cam);
+        cam->ptz_stream = qi;
+    }
+    if (qi < 0) {
+        cancel_ptz_timer(cam, loop);
+        v380_ptz_queue_clear(&cam->ptz);
+        return;
+    }
+    v380_camera_stream *st = &cam->streams[qi];
+    for (uint32_t step = 0u; step <= V380_PTZ_QUEUE_DEPTH; step++) {
+        if (!v380_ptz_queue_prepare_tx(&cam->ptz)) {
+            break;
+        }
+        size_t rem = cam->ptz.tx_len - cam->ptz.tx_off;
+        size_t before = rem;
+        v380_net_err rc =
+            v380_net_write(st->fd, cam->ptz.tx_buf + cam->ptz.tx_off, &rem);
+        v380_ptz_queue_advance_tx(&cam->ptz, before - rem);
+        if (rc == V380_NET_WOULD_BLOCK) {
+            if (v380_loop_watch_set(loop, st->watch_slot,
+                                    V380_LO_IN | V380_LO_OUT) != 0) {
+                enter_backoff(cam, st, loop, "watch_failed");
+            }
+            return;
+        }
+        if (rc != V380_NET_OK) {
+            enter_backoff(cam, st, loop, "ptz_send_failed");
+            return;
+        }
+    }
+    if (!v380_ptz_queue_has_pending(&cam->ptz) && (st->watch_slot >= 0)) {
+        if (v380_loop_watch_set(loop, st->watch_slot, V380_LO_IN) != 0) {
+            enter_backoff(cam, st, loop, "watch_failed");
+        }
+    }
+}
+
+v380_ptz_err v380_camera_ptz_move(v380_camera *cam, v380_loop *loop,
+                                  v380_ptz_cmd cmd, uint32_t stop_ms)
+{
+    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(loop != NULL) ||
+        !V380_ASSERT(cam->cfg != NULL) ||
+        !V380_ASSERT((cmd >= V380_PTZ_STOP) && (cmd < V380_PTZ_CMD_COUNT))) {
+        return V380_PTZ_E_PARAM;
+    }
+    if (!cam->ptz_cap) {
+        return V380_PTZ_E_UNSUPPORTED;
+    }
+    int qi = find_streaming_quality(cam);
+    if (qi < 0) {
+        return V380_PTZ_E_NO_STREAM;
+    }
+    uint32_t hold = (stop_ms == 0u) ? V380_PTZ_STOP_DEFAULT_MS : stop_ms;
+    if (hold < V380_PTZ_STOP_MIN_MS) {
+        hold = V380_PTZ_STOP_MIN_MS;
+    } else if (hold > V380_PTZ_STOP_MAX_MS) {
+        hold = V380_PTZ_STOP_MAX_MS;
+    }
+    v380_ptz_err rc = v380_ptz_queue_push(&cam->ptz, cmd, monotonic_ms());
+    if (rc != V380_PTZ_OK) {
+        return rc;
+    }
+    if (cam->ptz_stream < 0) {
+        cam->ptz_stream = qi;
+    }
+    cancel_ptz_timer(cam, loop);
+    if (cmd != V380_PTZ_STOP) {
+        int h = v380_loop_timer(loop, hold, V380_LK_PTZ_TIMER, cam->index, 0u);
+        if (h < 0) {
+            v380_log(V380_LOG_WARN, V380_CAM_COMPONENT, "ptz_timer_failed",
+                     "camera=%s errno=%d", cam->cfg->name, -h);
+        } else {
+            cam->ptz_timer = h;
+        }
+    }
+    v380_log(V380_LOG_INFO, V380_CAM_COMPONENT, "ptz_cmd",
+             "camera=%s cmd=%s stop_ms=%u", cam->cfg->name,
+             v380_ptz_cmd_name(cmd), (cmd == V380_PTZ_STOP) ? 0u : hold);
+    flush_ptz(cam, loop);
+    return V380_PTZ_OK;
+}
+
+v380_ptz_err v380_camera_ptz_stop(v380_camera *cam, v380_loop *loop)
+{
+    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(loop != NULL)) {
+        return V380_PTZ_E_PARAM;
+    }
+    return v380_camera_ptz_move(cam, loop, V380_PTZ_STOP, 0u);
+}
+
+void v380_camera_on_ptz_timer(v380_camera *cam, v380_loop *loop)
+{
+    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(loop != NULL)) {
+        return;
+    }
+    cam->ptz_timer = -1; /* the fired handle is spent */
+    if (find_streaming_quality(cam) < 0) {
+        v380_ptz_queue_clear(&cam->ptz);
+        cam->ptz_stream = -1;
+        return;
+    }
+    v380_ptz_queue_push_autostop(&cam->ptz);
+    flush_ptz(cam, loop);
+}
+
 void v380_camera_on_event(v380_camera *cam, size_t qi, v380_loop *loop,
                           uint32_t events)
 {
@@ -1524,9 +1689,17 @@ void v380_camera_on_event(v380_camera *cam, size_t qi, v380_loop *loop,
     case V380_CAM_AUTH_RX:
     case V380_CAM_PRELOGIN_RX:
     case V380_CAM_MEDIA_RX:
+        if ((events & V380_LO_IN) != 0) {
+            on_readable(cam, st, loop);
+        }
+        break;
     case V380_CAM_STREAMING:
         if ((events & V380_LO_IN) != 0) {
             on_readable(cam, st, loop);
+        }
+        if ((st->state == V380_CAM_STREAMING) &&
+            ((events & V380_LO_OUT) != 0) && (cam->ptz_stream == (int)qi)) {
+            flush_ptz(cam, loop);
         }
         break;
     case V380_CAM_IDLE:
@@ -1541,6 +1714,9 @@ void v380_camera_shutdown(v380_camera *cam, v380_loop *loop)
     if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(loop != NULL)) {
         return;
     }
+    cancel_ptz_timer(cam, loop);
+    v380_ptz_queue_clear(&cam->ptz);
+    cam->ptz_stream = -1;
     for (size_t qi = 0; qi < V380_STREAM_COUNT; qi++) {
         v380_camera_stream *st = &cam->streams[qi];
         close_socket(cam, st, loop);

@@ -22,7 +22,12 @@ per-stream and RTSP server stats logged every 30 s and at shutdown, TCP
 interleaved partial-write framing preservation under backpressure and
 camera reconnects, multi-camera/backpressure/reconnect integration tests,
 and the 4-camera x SD+HD x 8-client mock soak harness; the unattended 24 h
-soak run remains pending) are implemented; M7 (HTTP/ONVIF/PTZ) is next.
+soak run remains pending), and M7 (nonblocking HTTP/1.1 server for `/healthz`,
+`/readyz`, Prometheus `/metrics`, bounded iterative XML tokenizer rejecting
+DTD/entities, ONVIF SOAP 1.2 Device/Media/PTZ endpoints consistent with SDP
+audio and cmd 1168 PTZ capabilities, rate-limited depth-8 PTZ queue with
+500 ms auto-stop, and the libFuzzer XML/HTTP harnesses) are implemented; M8
+(hardening and packaging) is next.
 This document defines the clean-room implementation plan for a pure C23
 Linux service that talks to V380 cameras over the LAN and republishes
 their streams over RTSP/ONVIF without any cloud dependency.
@@ -210,11 +215,12 @@ Dependency policy:
 ```
 
 Source files are added per milestone; the layout is fixed early to prevent
-architectural drift. As implemented through M5, the camera stream state
-machine lives in `src/camera.c` (there is no `src/stream.c`), the shared
-helpers are `src/util.c` with `include/v380/endian.h` (no `src/util/`
-directory), and the RTSP code is in `src/rtsp/`; the `src/http/`,
-`packaging/systemd/`, `man/`, and `docs/DEPLOYMENT.md` entries remain M7/M8
+architectural drift. As implemented through M7, the camera stream state
+machine lives in `src/camera.c` (with PTZ framing/queueing in `src/ptz.c` and
+no `src/stream.c`), the shared helpers are `src/util.c` with
+`include/v380/endian.h` (no `src/util/` directory), the RTSP code is in
+`src/rtsp/`, and the HTTP/ONVIF/XML code is in `src/http/`; the
+`packaging/systemd/`, `man/`, and `docs/DEPLOYMENT.md` entries remain M8
 deliverables.
 
 ---
@@ -1093,6 +1099,8 @@ in this table. Every row but the last runs at startup or shutdown.
 | `free_frame_pipeline` | `src/camera.c` | shutdown and the init error path |
 | `v380_rtsp_init` | `src/rtsp/rtsp.c` | startup: the client table and the packet pool |
 | `v380_rtsp_shutdown` | `src/rtsp/rtsp.c` | shutdown |
+| `v380_http_init` | `src/http/http.c` | startup: the HTTP/ONVIF client table |
+| `v380_http_shutdown` | `src/http/http.c` | shutdown |
 | `v380_crypto_ecb_new` | `src/crypto.c` | startup: one cipher context per stream |
 | `v380_crypto_ecb_free` | `src/crypto.c` | shutdown |
 | `aes128_ecb` | `src/crypto.c` | the reviewed exception: libcrypto's per-call context for the one-shot password envelope |
@@ -1351,6 +1359,22 @@ clean neighbours are not.
 - Exit: ONVIF GetProfiles/GetStreamUri and audio configurations; PCMA track
   matches the SDP; ContinuousMove/Stop reaches mock; malformed XML rejected;
   PTZ rate limit.
+- Done. Implemented the nonblocking HTTP/1.1 listener (`src/http/http.c`)
+  serving `/healthz`, `/readyz` (503 while idle, 200 when any stream is
+  streaming), Prometheus `/metrics` (camera names only, never device IDs), and
+  `/onvif/{device,media,ptz}_service`; the bounded zero-allocation iterative
+  XML tokenizer (`src/http/xml.c`, depth 32, name 128, attrs 16, text 4 KiB,
+  DTD/ENTITY and unknown-entity rejection); ONVIF SOAP 1.2 Device, Media, and
+  PTZ services (`src/http/onvif.c`) with G711/PCMA audio configurations kept
+  consistent with SDP and PTZ advertisement gated on cmd 1168 capability byte
+  67; and the 16-byte wire PTZ framer, depth-8 queue, 5 cmd/s sliding-window
+  rate limiter, and 500 ms auto-stop timer (`src/ptz.c`, `src/camera.c`).
+  Verified with `test_ptz`, `test_xml`, `test_onvif`, `test_http`,
+  `http-onvif-mock` against `mock_camera` (including 16-byte PTZ wire checks,
+  auto-stop, rate limit 429, `MOCK_NO_PTZ=1` capability gating, SDP/ONVIF audio
+  parity via `rtsp_probe`, DTD/XXE rejection, and chunked 501), `fuzz_xml` and
+  `fuzz_http` under Clang libFuzzer+ASan, ASan/UBSan, valgrind, cppcheck,
+  clang-tidy, and the Power-of-Ten coding-rules gate.
 
 ### M8 - Hardening and packaging
 

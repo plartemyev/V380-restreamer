@@ -108,10 +108,13 @@ stop_mock_idx() { # $1=1 or 2
 
 write_two_cam_conf() { # $1=stream_mode (always|on_demand), $2=port1, $3=port2
     rtsp_port=$("$probe" --free-port)
+    http_port=$("$probe" --free-port)
+    while [ "$http_port" = "$rtsp_port" ]; do http_port=$("$probe" --free-port); done
     cat > "$base/v380.conf" <<EOF
 [server]
 bind = 127.0.0.1
 rtsp_port = $rtsp_port
+http_port = $http_port
 stream_mode = $1
 
 [camera front]

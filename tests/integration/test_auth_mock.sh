@@ -59,9 +59,12 @@ start_mock() { # $1=result  $2=mode (optional)
     [ -n "$mock_port" ] || fail "mock port not reported"
 }
 
-server_section() { # listener on loopback, on a port nothing else holds
-    printf '[server]\nbind = 127.0.0.1\nrtsp_port = %s\nstream_mode = always\n' \
-        "$("$probe" --free-port)"
+server_section() { # listeners on loopback, on ports nothing else holds
+    rp=$("$probe" --free-port)
+    hp=$("$probe" --free-port)
+    while [ "$hp" = "$rp" ]; do hp=$("$probe" --free-port); done
+    printf '[server]\nbind = 127.0.0.1\nrtsp_port = %s\nhttp_port = %s\nstream_mode = always\n' \
+        "$rp" "$hp"
 }
 
 write_conf() { # $1=camera port

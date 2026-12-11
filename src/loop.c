@@ -388,13 +388,13 @@ static void heap_remove_idx(v380_loop *l, uint16_t idx)
     }
 }
 
-/* Timer handle layout: 7-bit slot (V380_LOOP_MAX_TIMERS <= 128) and 24-bit
- * generation. The generation wraps after ~16.7 million cancels per slot; a
+/* Timer handle layout: 8-bit slot (V380_LOOP_MAX_TIMERS <= 256) and 23-bit
+ * generation. The generation wraps after ~8.3 million cancels per slot; a
  * wrapped stale handle can then be ignored silently, which is the documented
- * worst case. The shifted generation stays below INT_MAX (0xffffff << 7). */
-#define V380_TIMER_SLOT_BITS 7u
-#define V380_TIMER_SLOT_MASK 0x7fu
-#define V380_TIMER_GEN_MAX 0xffffffu
+ * worst case. The shifted generation stays below INT_MAX (0x7fffff << 8). */
+#define V380_TIMER_SLOT_BITS 8u
+#define V380_TIMER_SLOT_MASK 0xffu
+#define V380_TIMER_GEN_MAX 0x7fffffu
 
 int v380_loop_timer(v380_loop *loop, uint32_t delay_ms, v380_loop_kind kind,
                     uint32_t id, uint32_t period_ms)

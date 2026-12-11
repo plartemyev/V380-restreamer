@@ -96,6 +96,7 @@ static const char mock_envelope_key[AUTH_KEY_LEN + 1] = "macrovideo+*#!^@";
  * integration scripts export the synthetic password they placed in the
  * password file; without it only the layout is checked. */
 static const char *mock_password = NULL;
+static bool mock_no_ptz = false;
 static volatile sig_atomic_t g_stop = 0;
 
 static void on_signal(int signo)
@@ -222,11 +223,11 @@ static void build_auth_response(uint8_t *r, uint32_t result, uint32_t device_id)
     r[64] = 1u; /* audio capable */
     r[65] = 1u; /* video capable */
     r[66] = 0u; /* no speak */
-    r[67] = 1u; /* ptz capable */
+    r[67] = (uint8_t)(mock_no_ptz ? 0u : 1u); /* ptz capable */
     r[71 + 7] = 3u;   /* light bits */
     r[71 + 9] = 1u;   /* starlight */
     r[71 + 12] = 10u; /* zoom */
-    r[71 + 14] = 2u;  /* ptz type */
+    r[71 + 14] = (uint8_t)(mock_no_ptz ? 0u : 2u); /* ptz type */
 }
 
 static void build_media_response(uint8_t *r, uint32_t result,
@@ -581,6 +582,49 @@ static int send_h265_frame(int fd, const uint8_t key[V380_CRYPTO_MEDIA_KEY_LEN])
                            MEDIA_HEADER_SIZE + sizeof(h265_au));
 }
 
+/* Drains any 16-byte PTZ command frames sent on the live media stream and
+ * prints "ptz <cmd>" (or "badptz" if the bytes do not match PROTOCOL.md §9). */
+static void drain_ptz(int fd, uint8_t buf[16], size_t *have)
+{
+    static const uint8_t cmds[5][16] = {
+        {0xaa, 0x00, 0x00, 0x00, 0xe8, 0x03, 0xe8, 0x03,
+         0xe8, 0x03, 0xe8, 0x03, 0x00, 0x00, 0x01, 0x00},
+        {0xaa, 0x00, 0x00, 0x00, 0xe8, 0x03, 0xe8, 0x03,
+         0xe9, 0x03, 0xe8, 0x03, 0x00, 0x00, 0x01, 0x00},
+        {0xaa, 0x00, 0x00, 0x00, 0xe8, 0x03, 0xe8, 0x03,
+         0xea, 0x03, 0xe8, 0x03, 0x00, 0x00, 0x01, 0x00},
+        {0xaa, 0x00, 0x00, 0x00, 0xe8, 0x03, 0xe8, 0x03,
+         0xe8, 0x03, 0xeb, 0x03, 0x00, 0x00, 0x01, 0x00},
+        {0xaa, 0x00, 0x00, 0x00, 0xe8, 0x03, 0xe8, 0x03,
+         0xe8, 0x03, 0xec, 0x03, 0x00, 0x00, 0x01, 0x00},
+    };
+    static const char *const names[5] = {"stop", "right", "left", "up", "down"};
+    for (int step = 0; step < 16; step++) {
+        ssize_t n = recv(fd, buf + *have, 16u - *have, MSG_DONTWAIT);
+        if (n <= 0) {
+            return;
+        }
+        *have += (size_t)n;
+        if (*have < 16u) {
+            return;
+        }
+        *have = 0u;
+        const char *matched = NULL;
+        for (int k = 0; k < 5; k++) {
+            if (memcmp(buf, cmds[k], 16u) == 0) {
+                matched = names[k];
+                break;
+            }
+        }
+        if (matched != NULL) {
+            printf("ptz %s\n", matched);
+        } else {
+            printf("badptz\n");
+        }
+        fflush(stdout);
+    }
+}
+
 /* Media phase: cmd 303 arrived after resp401; validate the token and send
  * synthetic encrypted frames. */
 static void serve_stream(int fd, uint32_t quality)
@@ -632,10 +676,13 @@ static void serve_stream(int fd, uint32_t quality)
         uint64_t start_ms = monotonic_ms();
         uint32_t video_sent = 0u;
         uint32_t audio_sent = 0u;
+        uint8_t ptz_buf[16];
+        size_t ptz_have = 0u;
         bool infinite = (stream_frames == 0);
         uint64_t total_ticks = (uint64_t)stream_frames * 5u;
         for (uint64_t tick = 0u;
              (g_stop == 0) && (infinite || (tick < total_ticks)); tick++) {
+            drain_ptz(fd, ptz_buf, &ptz_have);
             uint64_t tick_ms = tick * 10u;
             if ((tick % 5u) == 0u) {
                 bool is_key = false;
@@ -896,6 +943,8 @@ int main(int argc, char **argv)
     assert(port >= 0 && port <= 65535);
     uint32_t result = (uint32_t)strtoul(argv[2], NULL, 10);
     mock_password = getenv("MOCK_PASSWORD");
+    const char *noptz = getenv("MOCK_NO_PTZ");
+    mock_no_ptz = (noptz != NULL) && (strcmp(noptz, "1") == 0);
     if (argc >= 4) {
         const char *m = argv[3];
         if (strcmp(m, "ack") == 0) {

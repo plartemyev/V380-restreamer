@@ -80,7 +80,10 @@ For the example above: `rtsp://192.0.2.1:8554/cam/front/sd` and
 transport are accepted. There is no RTSP authentication in v1: bind to a
 trusted interface, a VPN, or a firewall, and allow `rtsp_port`/tcp (and,
 for UDP clients, the ephemeral server port pair they negotiate) only from
-trusted hosts. `http_port` is reserved for the M7 health/metrics endpoint.
+trusted hosts. `http_port` serves `/healthz`, `/readyz`, Prometheus `/metrics`,
+and ONVIF SOAP 1.2 POST endpoints (`/onvif/device_service`,
+`/onvif/media_service`, `/onvif/ptz_service`) with no authentication in v1;
+allow `http_port`/tcp only from trusted hosts as well.
 
 ## Syntax rules
 

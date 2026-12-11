@@ -11,16 +11,19 @@ v380_lib_sources = files(
   'net.c',
   'camera.c',
   'prelogin.c',
+  'ptz.c',
   'service.c',
   'util.c',
 )
 
 subdir('rtsp')
+subdir('http')
 
 v380_lib = static_library(
   'v380',
   v380_lib_sources,
   include_directories: v380_inc,
+  c_args: [v380_version_define],
   dependencies: [v380_threads, v380_crypto],
 )
 

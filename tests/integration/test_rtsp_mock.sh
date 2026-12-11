@@ -92,8 +92,10 @@ stop_svc() {
 
 write_conf() { # $1=camera port, [$2=audio on|off]
     rtsp_port=$("$probe" --free-port)
-    printf '[server]\nbind = 127.0.0.1\nrtsp_port = %s\nstream_mode = always\n[camera front]\nid = 12345\nip = 127.0.0.1\nport = %s\nstreams = sd\npassword_file = %s\n' \
-        "$rtsp_port" "$1" "$pw" > "$base/v380.conf"
+    http_port=$("$probe" --free-port)
+    while [ "$http_port" = "$rtsp_port" ]; do http_port=$("$probe" --free-port); done
+    printf '[server]\nbind = 127.0.0.1\nrtsp_port = %s\nhttp_port = %s\nstream_mode = always\n[camera front]\nid = 12345\nip = 127.0.0.1\nport = %s\nstreams = sd\npassword_file = %s\n' \
+        "$rtsp_port" "$http_port" "$1" "$pw" > "$base/v380.conf"
     if [ -n "${2:-}" ]; then
         printf 'audio = %s\n' "$2" >> "$base/v380.conf"
     fi

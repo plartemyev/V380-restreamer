@@ -11,6 +11,7 @@
 #include "v380/config.h"
 #include "v380/frame.h"
 #include "v380/loop.h"
+#include "v380/ptz.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -72,5 +73,15 @@ void v380_service_stream_demand(uint32_t camera_index,
  * service is not running. */
 void v380_service_stream_touch(uint32_t camera_index,
                                v380_stream_kind quality);
+
+/* Enqueues a PTZ move command onto an active STREAMING session of the named
+ * camera. Returns V380_PTZ_E_NO_STREAM while the service is not running or
+ * when the camera has no active stream. */
+[[nodiscard]] v380_ptz_err v380_service_ptz_move(uint32_t camera_index,
+                                                 v380_ptz_cmd cmd,
+                                                 uint32_t stop_ms);
+
+/* Enqueues an explicit PTZ stop onto the named camera. */
+[[nodiscard]] v380_ptz_err v380_service_ptz_stop(uint32_t camera_index);
 
 #endif /* V380_SERVICE_H */

@@ -96,11 +96,14 @@ start_mock_cam 2; p2=$mock_port
 start_mock_cam 3; p3=$mock_port
 start_mock_cam 4; p4=$mock_port
 rtsp_port=$("$probe" --free-port)
+http_port=$("$probe" --free-port)
+while [ "$http_port" = "$rtsp_port" ]; do http_port=$("$probe" --free-port); done
 
 cat > "$base/v380.conf" <<EOF
 [server]
 bind = 127.0.0.1
 rtsp_port = $rtsp_port
+http_port = $http_port
 stream_mode = always
 
 [camera cam1]

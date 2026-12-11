@@ -25,10 +25,14 @@ typedef struct v380_loop v380_loop;
 typedef enum {
     V380_LK_CAMERA = 1,     /* camera socket readiness; id = stream slot */
     V380_LK_TIMER,          /* camera timer expiry; id = stream slot */
+    V380_LK_PTZ_TIMER,      /* camera PTZ auto-stop timer; id = camera index */
     V380_LK_RTSP_LISTENER,  /* RTSP listener readiness; id = 0 */
     V380_LK_RTSP_CLIENT,    /* RTSP control socket; id = client slot */
     V380_LK_RTSP_RTCP,      /* RTSP UDP RTCP socket (any track); id = client slot */
     V380_LK_RTSP_TIMER,     /* RTSP client timer expiry; id = client slot */
+    V380_LK_HTTP_LISTENER,  /* HTTP/ONVIF listener readiness; id = 0 */
+    V380_LK_HTTP_CLIENT,    /* HTTP/ONVIF client socket; id = client slot */
+    V380_LK_HTTP_TIMER,     /* HTTP/ONVIF client timeout; id = client slot */
     V380_LK_STATS_TIMER     /* periodic service stats summary; id = 0 */
 } v380_loop_kind;
 
@@ -42,11 +46,11 @@ typedef enum {
 /* Capacities sized from the PLAN.md section 13.3 limits: 16 cameras x 2
  * stream sockets (32) + 64 RTSP clients with a control socket and up to
  * two UDP RTCP sockets for video and audio (192) + 32 HTTP connections +
- * 2 listeners = 258 watchers, with headroom. 128 timer slots cover one
- * keepalive or backoff timer per stream/client plus service housekeeping
- * (32 streams + 64 RTSP clients). */
+ * 2 listeners = 258 watchers, with headroom. 256 timer slots cover 32 camera
+ * streams + 16 PTZ auto-stop timers + 64 RTSP clients + 32 HTTP clients +
+ * periodic stats housekeeping (145) with headroom. */
 #define V380_LOOP_MAX_WATCHERS 320
-#define V380_LOOP_MAX_TIMERS 128
+#define V380_LOOP_MAX_TIMERS 256
 #define V380_LOOP_MAX_TIMERS_PER_WAKE 64
 
 /* Creates the reactor, blocks SIGTERM/SIGINT/SIGHUP process-wide, ignores

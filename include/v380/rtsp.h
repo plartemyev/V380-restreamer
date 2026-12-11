@@ -12,10 +12,12 @@
  * Fan-out: every published access unit is packetized into each
  * subscriber's own media queue, a ring of 64 KiB chunks taken from a pool
  * shared by all clients and holding interleaved frames ("$" channel
- * length packet) for both transports. The queue is bounded (PLAN.md
- * section 10.4): a client whose queue stays non-empty for more than 2 s
- * loses non-keyframes, one that cannot drain within 10 s is disconnected,
- * and a slow client never delays the camera or the other clients.
+ * length packet) for both transports. Each chunk records its own fill
+ * level, so a chunk closed on a frame boundary is sent without padding.
+ * The queue is bounded (PLAN.md section 10.4): a client whose queue stays
+ * non-empty for more than 2 s loses non-keyframes, one that cannot drain
+ * within 10 s is disconnected, and a slow client never delays the camera
+ * or the other clients.
  *
  * Liveness: each client owns one loop timer. A session is closed after
  * 60 s without an RTSP request or RTCP packet from the client; a
@@ -38,7 +40,10 @@
 /* Half the table: an NVR may record every camera of a 16-camera setup,
  * while one address can never take all the client slots. */
 #define V380_RTSP_MAX_PER_IP 32
-#define V380_RTSP_QUEUE_MAX (8u * 1024u * 1024u)
+/* Headroom over the 8 MiB frame cap: the RTP/FU-A headers and the
+ * interleaved prefixes make the wire form of a maximum frame ~8.1 MiB,
+ * so an 8 MiB queue would reject the largest documented frame. */
+#define V380_RTSP_QUEUE_MAX (9u * 1024u * 1024u)
 #define V380_RTSP_RX_SIZE 16384u
 #define V380_RTSP_HEAD_MAX 8192u
 #define V380_RTSP_MAX_HEADERS 64
@@ -48,8 +53,8 @@
 #define V380_RTSP_FRAME_RX_MAX 8192u
 /* Control send queue: RTSP responses (a DESCRIBE answer is ~2.5 KiB). */
 #define V380_RTSP_CTRL_MAX 8192u
-/* Media queues are rings of pool chunks, so the 8 MiB limit per client
- * costs 64 MiB once instead of 512 MiB of per-client buffers. A full
+/* Media queues are rings of pool chunks, so the 9 MiB limit per client
+ * costs 64 MiB once instead of 576 MiB of per-client buffers. A full
  * chunk always holds more than CHUNK_SIZE - V380_RTP_WIRE_MAX bytes
  * because frames are never split. */
 #define V380_RTSP_CHUNK_SIZE 65536u
@@ -123,13 +128,17 @@ typedef struct {
     uint32_t skip_left;  /* body or oversized frame bytes to drop */
     uint32_t q_head;     /* ring index of the oldest media chunk */
     uint32_t q_count;    /* media chunks held */
+    /* Fill level of every ring slot: non-newest chunks are closed on a
+     * frame boundary and are usually not full. */
+    uint32_t q_used_ring[V380_RTSP_QUEUE_CHUNKS];
     /* Addresses. */
     struct sockaddr_in peer;      /* control peer; with UDP its port is
                                    * replaced by the client's RTP port */
     struct sockaddr_in rtcp_peer; /* UDP RTCP target */
     uint16_t server_port;         /* server RTP port (UDP transport) */
     /* Media send queue: ring of pool chunks holding whole interleaved
-     * frames; only the newest chunk is partly filled (q_used). */
+     * frames; only the newest chunk is open for appends (q_used), and
+     * q_used_ring records every chunk's fill level. */
     uint16_t q_chunks[V380_RTSP_QUEUE_CHUNKS];
     /* Bytes. */
     uint8_t rtp_channel;

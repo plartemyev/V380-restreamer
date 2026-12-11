@@ -488,7 +488,12 @@ static bool parse_stream_path(v380_rtsp_span url, size_t pos,
     if (pos >= url.n) {
         return true; /* trailing slash */
     }
+    /* One trailing slash after the track token is the optional path
+     * terminator documented for this URL shape. */
     v380_rtsp_span track = {url.s + pos, url.n - pos};
+    if ((track.n > 0u) && (track.s[track.n - 1u] == '/')) {
+        track.n--;
+    }
     const char prefix[] = "trackID=";
     if ((track.n <= sizeof(prefix) - 1u) ||
         (memcmp(track.s, prefix, sizeof(prefix) - 1u) != 0)) {

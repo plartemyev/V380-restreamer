@@ -363,11 +363,14 @@ static size_t find_start_code(const uint8_t *p, size_t len)
     return len;
 }
 
-/* Records one NAL unit in *info; returns false for invalid NAL headers. */
+/* Records one NAL unit in *info; returns false for invalid NAL headers.
+ * A zero-length unit is malformed input from the camera, not a programming
+ * error, so it must not raise an assertion (which would bypass the
+ * rate-limited frame-drop logging). */
 static bool record_nal(v380_h264_info *info, const uint8_t *nal, size_t len)
 {
     if (!V380_ASSERT(info != NULL) || !V380_ASSERT(nal != NULL) ||
-        !V380_ASSERT(len > 0u)) {
+        (len == 0u)) {
         return false;
     }
     uint8_t header = nal[0];
@@ -424,6 +427,55 @@ v380_frame_err v380_frame_h264_parse(const uint8_t *buf, size_t len,
         off += next;
     }
     return (info->nal_count > 0u) ? V380_FRAME_OK : V380_FRAME_E_MALFORMED;
+}
+
+bool v380_frame_looks_h265(const uint8_t *buf, size_t len)
+{
+    if (!V380_ASSERT((buf != NULL) || (len == 0u))) {
+        return false;
+    }
+    bool vps = false;
+    bool sps = false;
+    bool pps = false;
+    size_t off = 0;
+    for (uint32_t nal = 0; (off < len) && (nal < V380_H264_MAX_NALS); nal++) {
+        size_t sc = start_code_len(buf + off, len - off);
+        if ((sc == 0u) || (sc >= (len - off))) {
+            return false; /* not Annex-B or a start code without a NAL */
+        }
+        off += sc;
+        size_t next = find_start_code(buf + off, len - off);
+        if (next == 0u) {
+            return false; /* an empty NAL unit is not a codec header */
+        }
+        size_t nal_len = next;
+        while ((nal_len > 0u) && (buf[off + nal_len - 1u] == 0u)) {
+            nal_len--;
+        }
+        if (nal_len >= 2u) {
+            /* Explicit unsigned promotion keeps the bitwise tests clear
+             * of the signed-integer analyzer rule. */
+            uint32_t b0 = buf[off];
+            uint32_t b1 = buf[off + 1u];
+            /* H.265 NAL header: forbidden bit, type 32..34 (VPS/SPS/PPS),
+             * layer id 0, and a non-zero temporal_id_plus1. VPS (type 32)
+             * cannot appear in valid H.264: its first byte would be type 0,
+             * which H.264 rejects. */
+            uint32_t type = (b0 >> 1u) & 0x3fu;
+            if (((b0 & 0x80u) == 0u) && ((b0 & 0x01u) == 0u) &&
+                ((b1 & 0x07u) != 0u) && ((b1 >> 3u) == 0u)) {
+                if (type == 32u) {
+                    vps = true;
+                } else if (type == 33u) {
+                    sps = true;
+                } else if (type == 34u) {
+                    pps = true;
+                }
+            }
+        }
+        off += next;
+    }
+    return vps || (sps && pps);
 }
 
 void v380_h264_cache_update(v380_h264_cache *cache, const v380_h264_info *info,

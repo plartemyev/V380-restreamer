@@ -36,6 +36,10 @@ streams = sd,hd
 | `log_level` | `debug`, `info`, `warn`, `error` | `info` |
 | `stream_mode` | `on_demand`, `always` | `on_demand` |
 
+`stream_mode` is reserved until M6. Both values currently leave every
+configured stream connected at startup; when the key is present the service
+logs `stream_mode_reserved` so the no-op is visible in the journal.
+
 ### [camera <name>] (at least one required, max 16)
 
 Camera names are 1..64 characters of `[A-Za-z0-9_-]`, starting with a letter

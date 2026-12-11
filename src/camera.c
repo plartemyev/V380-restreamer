@@ -675,6 +675,7 @@ static void enter_streaming(v380_camera *cam, v380_camera_stream *st,
     st->state = V380_CAM_STREAMING;
     v380_frame_parser_reset(&st->parser);
     st->frame_error_logged = false;
+    st->h265_detected = false;
     if (v380_loop_watch_set(loop, st->watch_slot, V380_LO_IN) != 0) {
         enter_backoff(cam, st, loop, "watch_failed");
         return;
@@ -902,6 +903,20 @@ static void handle_stream_frame(v380_camera *cam, v380_camera_stream *st,
      * strided decryption left untouched at the front of the buffer. */
     const uint8_t *au = fr->data + V380_FRAME_MEDIA_HEADER_SIZE;
     size_t au_len = fr->len - V380_FRAME_MEDIA_HEADER_SIZE;
+    /* Check for H.265 before H.264 validation: some H.265 parameter-set
+     * headers look like valid H.264 NAL types and must not be published.
+     * Once the codec is identified, the rest of the session is dropped
+     * without rescanning every frame. */
+    if (st->h265_detected) {
+        return;
+    }
+    if (v380_frame_looks_h265(au, au_len)) {
+        st->h265_detected = true;
+        v380_log(V380_LOG_ERROR, V380_CAM_COMPONENT, "codec_unsupported",
+                 "camera=%s stream=%s codec=h265", cam->cfg->name,
+                 quality_name(st));
+        return;
+    }
     v380_h264_info info;
     rc = v380_frame_h264_parse(au, au_len, &info);
     if (rc != V380_FRAME_OK) {

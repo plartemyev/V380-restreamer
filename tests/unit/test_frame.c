@@ -464,6 +464,34 @@ static int h264_parse_rejects(void)
     return 0;
 }
 
+/* H.265 parameter-set headers are recognized so the camera module can log
+ * the codec as unsupported instead of a generic H.264 failure. */
+static int h265_detection(void)
+{
+    static const uint8_t vps[] = {0x00, 0x00, 0x01u, 0x40u, 0x01u, 0xaau};
+    static const uint8_t sps[] = {0x00, 0x00, 0x01u, 0x42u, 0x01u, 0xbbu};
+    static const uint8_t pps[] = {0x00, 0x00, 0x01u, 0x44u, 0x01u, 0xccu};
+    static const uint8_t layer1[] = {0x00, 0x00, 0x01u, 0x41u, 0x01u, 0x00u};
+    uint8_t params[sizeof(sps) + sizeof(pps)];
+    uint8_t h264[128];
+    v380_h264_info info;
+    (void)memcpy(params, sps, sizeof(sps));
+    (void)memcpy(params + sizeof(sps), pps, sizeof(pps));
+    CHECK(v380_frame_looks_h265(vps, sizeof(vps)));
+    CHECK(v380_frame_looks_h265(params, sizeof(params)));
+    CHECK(!v380_frame_looks_h265(sps, sizeof(sps)));
+    CHECK(!v380_frame_looks_h265(layer1, sizeof(layer1)));
+    CHECK(!v380_frame_looks_h265(NULL, 0u));
+    size_t n = build_annexb(h264, sizeof(h264));
+    CHECK(n > 0u);
+    CHECK(!v380_frame_looks_h265(h264, n));
+    /* A VPS is invalid H.264 (NAL type 0), so the validator rejects it
+     * while the detector identifies the codec. */
+    CHECK(v380_frame_h264_parse(vps, sizeof(vps), &info) ==
+          V380_FRAME_E_MALFORMED);
+    return 0;
+}
+
 /* The cache becomes valid only once both parameter sets were seen, keeps
  * the SPS profile bytes, and tracks the last IDR access unit. */
 static int h264_cache_update(void)
@@ -524,6 +552,7 @@ int main(void)
     RUN(decrypt_skips_media_header);
     RUN(h264_parse_valid);
     RUN(h264_parse_rejects);
+    RUN(h265_detection);
     RUN(h264_cache_update);
     RUN(h264_cache_rejects_oversize_sps);
     return test_report();

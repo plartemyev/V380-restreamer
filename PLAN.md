@@ -260,14 +260,15 @@ One process, one reactor thread, no blocking calls in the event loop:
   chunk pool are fixed-capacity structures sized from the §13.3 limits at
   init; exhaustion drops data or refuses new work and never allocates.
 - As implemented in M4, each RTSP client owns a bounded media queue (a ring
-  of 64 KiB chunks taken from a shared pool, capped at 8 MiB per client)
-  and a small control queue for responses. The camera's frame buffer is
-  only valid until its next frame, and holding shared, reference-counted
-  frames for up to two seconds per client (§10.4) would need a frame pool
-  with per-client cursors; copying packetized bytes into per-client
-  queues is simpler, isolates slow clients completely, and costs one
-  memcpy per client. One pool serves all clients so the 8 MiB per-client
-  ceiling costs 64 MiB once instead of 8 MiB per client slot.
+  of 64 KiB chunks taken from a shared pool, capped at 9 MiB per client,
+  enough for the RTP form of a maximum 8 MiB frame) and a small control
+  queue for responses. The camera's frame buffer is only valid until its
+  next frame, and holding shared, reference-counted frames for up to two
+  seconds per client (§10.4) would need a frame pool with per-client
+  cursors; copying packetized bytes into per-client queues is simpler,
+  isolates slow clients completely, and costs one memcpy per client. One
+  pool serves all clients so the 9 MiB per-client ceiling costs 64 MiB
+  once instead of 576 MiB for 64 client slots.
 - Dispatch uses no function pointers (rule 9, §16.1): watchers are registered
   as `(kind, slot)` pairs; on readiness, timer expiry, or signal the loop makes
   exactly one static call `v380_service_dispatch(kind, id, events)`, which
@@ -312,7 +313,9 @@ Rules:
   non-retryable classification; network failures use exponential backoff
   (1 s, 2 s, 4 s ... cap 30 s, +/- 20% jitter).
 - A stream with no subscribers may be stopped in `on_demand` mode; `always`
-  keeps it running for NVRs.
+  keeps it running for NVRs. Until M6 the `stream_mode` key is reserved:
+  both values leave every configured stream connected at startup, and the
+  parser logs `stream_mode_reserved` when the key is set.
 - PTZ requires an active stream; if none, ONVIF returns a clear 503/SOAP fault.
 
 ### 6.2 RTSP client
@@ -493,7 +496,12 @@ mock camera and unit tests are built from the spec, not from copied code.
 - Access unit = one assembled camera frame; marker bit on the last NAL of the
   unit.
 - No transcoding. Pass bytes through unchanged after decryption.
-- H.265 is detected and logged as unsupported in v1; the stream is not exposed.
+- H.265 is detected and logged as unsupported in v1; the stream is not
+  exposed. The detector recognizes H.265 VPS/SPS/PPS NAL headers
+  (nal_unit_type 32..34, layer id 0, temporal_id_plus1 non-zero) before
+  H.264 validation, so parameter sets that resemble H.264 NAL types are not
+  published either. After the first detection the remaining frames of that
+  streaming session are dropped without rescanning.
 
 ### 10.3 Audio
 
@@ -504,8 +512,10 @@ mock camera and unit tests are built from the spec, not from copied code.
 
 ### 10.4 Backpressure
 
-- Per-client media queue: at most 8 MiB (a ring of 64 KiB chunks from a
-  pool shared by all clients), and an access unit is only queued whole.
+- Per-client media queue: at most 9 MiB (a ring of 64 KiB chunks from a
+  pool shared by all clients; the headroom over the 8 MiB frame cap holds
+  the RTP/FU-A and interleaved framing), and an access unit is only queued
+  whole.
 - While a client's queue has stayed non-empty for more than 2 s,
   non-keyframes are dropped and counted; keyframes are still queued.
 - If a client's queue has stayed non-empty for 10 s, it is closed and
@@ -683,7 +693,9 @@ streams = hd
 - Duplicate camera names or IDs are errors.
 - `id` is decimal, 1..2^32-1; `ip` is an IPv4 literal; `port` is the camera
   LAN command port (1..65535, default 8800); `streams` is a unique
-  subset of `sd,hd`.
+  subset of `sd,hd`. `stream_mode` is reserved until M6: it is parsed and
+  logged as `stream_mode_reserved`, but both values currently keep every
+  configured stream connected at startup.
 - Password file: first line, trimmed CR/LF, 1..48 bytes, no NUL; must be a
   regular file with no permission bits for group or other (for example mode
   0600 or 0400).
@@ -714,8 +726,10 @@ v380-restreamer --help
 - Max streams per camera: 2 (sd/hd).
 - Max RTSP clients: 64.
 - Max ONVIF/HTTP connections: 32.
-- Max queued bytes per client: 8 MiB (RTSP media chunks come from a
-  shared pool of 1024 x 64 KiB, 64 MiB in total).
+- Max queued bytes per client: 9 MiB (RTSP media chunks come from a
+  shared pool of 1024 x 64 KiB, 64 MiB in total). The extra MiB over the
+  frame cap holds the RTP/FU-A and interleaved framing of a maximum-size
+  access unit.
 - Max frame: 8 MiB; max fragment: 64 KiB.
 
 ---
@@ -748,7 +762,7 @@ v380-restreamer --help
 Structured logs to stderr/journald:
 
 ```
-ts=... level=info component=camera camera=front event=auth_ok ticket=...
+ts=... level=info component=camera camera=front event=auth_ok channels=1
 ts=... level=warn component=camera camera=front event=reconnect delay_ms=...
 ts=... level=info component=rtsp client=... event=play path=/cam/front/hd
 ```

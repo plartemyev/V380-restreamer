@@ -103,6 +103,7 @@ typedef struct {
     v380_crypto_ecb *media_ecb;
     v380_h264_cache h264;
     bool frame_error_logged; /* first drop of this streaming session logged */
+    bool h265_detected;      /* H.265 identified; video frames are dropped */
     uint64_t frames;         /* decrypted and validated video frames */
     uint64_t other_frames;   /* non-video fragment types (audio and others) */
 } v380_camera_stream;

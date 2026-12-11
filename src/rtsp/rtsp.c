@@ -180,19 +180,23 @@ static bool media_append(v380_rtsp_server *rs, v380_rtsp_client *c,
     if (!fits) {
         uint16_t idx = 0;
         if ((c->q_count >= V380_RTSP_QUEUE_CHUNKS) || !pool_take(rs, &idx)) {
-            return false; /* this client's 8 MiB, or the pool, is used up */
+            return false; /* this client's 9 MiB, or the pool, is used up */
         }
-        c->q_chunks[(c->q_head + c->q_count) % V380_RTSP_QUEUE_CHUNKS] = idx;
+        uint32_t slot = (c->q_head + c->q_count) % V380_RTSP_QUEUE_CHUNKS;
+        c->q_chunks[slot] = idx;
+        c->q_used_ring[slot] = 0u;
         c->q_count++;
         c->q_used = 0u;
     }
-    uint16_t last =
-        c->q_chunks[(c->q_head + c->q_count - 1u) % V380_RTSP_QUEUE_CHUNKS];
+    uint32_t last_slot =
+        (c->q_head + c->q_count - 1u) % V380_RTSP_QUEUE_CHUNKS;
+    uint16_t last = c->q_chunks[last_slot];
     if (c->q_bytes == 0u) {
         c->queued_since_ms = now_ms(); /* the queue went non-empty */
     }
     (void)memcpy(chunk_ptr(rs, last) + c->q_used, frame, len);
     c->q_used += len;
+    c->q_used_ring[last_slot] = (uint32_t)c->q_used;
     c->q_bytes += len;
     return true;
 }
@@ -205,11 +209,13 @@ static void media_pop(v380_rtsp_server *rs, v380_rtsp_client *c)
         return; /* nothing queued: a pop would free a chunk twice */
     }
     pool_give(rs, c->q_chunks[c->q_head]);
+    c->q_used_ring[c->q_head] = 0u;
     c->q_head = (c->q_head + 1u) % V380_RTSP_QUEUE_CHUNKS;
     c->q_count--;
     c->q_first = 0u;
     if (c->q_count == 0u) {
         c->q_used = 0u;
+        c->q_bytes = 0u; /* the queue is empty; keep the accounting exact */
     }
 }
 
@@ -228,13 +234,15 @@ static void media_drop(v380_rtsp_server *rs, v380_rtsp_client *c)
     c->q_bytes = 0u;
 }
 
-/* Bytes held by the head chunk: only the newest chunk is partly filled. */
+/* Bytes held by the head chunk, recorded when that chunk was filled. A
+ * non-newest chunk is closed on a frame boundary and is usually not full,
+ * so it must not be measured as a full chunk. */
 static size_t media_head_used(const v380_rtsp_client *c)
 {
     if (!V380_ASSERT(c != NULL) || !V380_ASSERT(c->q_count > 0u)) {
         return 0u; /* callers only ask while a chunk is queued */
     }
-    return (c->q_count == 1u) ? c->q_used : (size_t)V380_RTSP_CHUNK_SIZE;
+    return (size_t)c->q_used_ring[c->q_head];
 }
 
 static flush_err media_flush_tcp(v380_rtsp_server *rs, v380_rtsp_client *c)
@@ -253,6 +261,9 @@ static flush_err media_flush_tcp(v380_rtsp_server *rs, v380_rtsp_client *c)
             return V380_RTSP_FLUSH_ERROR;
         }
         size_t sent = (used - c->q_first) - remaining;
+        if (!V380_ASSERT(sent <= c->q_bytes)) {
+            return V380_RTSP_FLUSH_ERROR;
+        }
         c->q_first += sent;
         c->q_bytes -= sent;
         if (rc == V380_NET_ERROR) {
@@ -295,6 +306,9 @@ static flush_err media_flush_udp(v380_rtsp_server *rs, v380_rtsp_client *c)
         }
         /* A datagram is sent whole or not at all. */
         if (!V380_ASSERT((size_t)n == len)) {
+            return V380_RTSP_FLUSH_ERROR;
+        }
+        if (!V380_ASSERT(total <= c->q_bytes)) {
             return V380_RTSP_FLUSH_ERROR;
         }
         c->q_first += total;
@@ -539,7 +553,11 @@ static void flush(v380_rtsp_server *rs, uint32_t idx, v380_loop *loop)
         return;
     }
     flush_err rc = ctrl_flush(c);
-    if ((rc == V380_RTSP_FLUSH_OK) && (c->q_count > 0u)) {
+    /* Media must never enter the stream until the complete RTSP response
+     * is on the wire: a partial write may not fill the socket buffer, and
+     * a `$` frame spliced into the response would break its framing. */
+    if ((rc == V380_RTSP_FLUSH_OK) && (c->ctrl_len == 0u) &&
+        (c->q_count > 0u)) {
         rc = tcp ? media_flush_tcp(rs, c) : media_flush_udp(rs, c);
     }
     if (rc != V380_RTSP_FLUSH_OK) {
@@ -753,7 +771,7 @@ static enq_err enqueue_au(v380_rtsp_server *rs, v380_rtsp_client *c,
                           const uint8_t *au, size_t len,
                           const v380_h264_info *info, uint32_t ts)
 {
-    if (!V380_ASSERT(c->camera < V380_CONFIG_MAX_CAMERAS) &&
+    if (!V380_ASSERT(c->camera < V380_CONFIG_MAX_CAMERAS) ||
         !V380_ASSERT(c->quality < V380_STREAM_COUNT)) {
         return V380_RTSP_ENQ_BAD;
     }
@@ -1521,6 +1539,12 @@ static void handle_request(v380_rtsp_server *rs, uint32_t id, v380_loop *loop,
         return;
     }
     c->last_activity_ms = now_ms();
+    /* RFC 2326 session validation applies to every method, not only the
+     * media methods: a request that names another session gets 454. */
+    if (session_mismatch(c, req)) {
+        respond_simple(rs, id, loop, req, 454, "Session Not Found");
+        return;
+    }
     if (c->wait_sdp && !keeps_pending_describe(req->method)) {
         respond_simple(rs, id, loop, req, 503, "Service Unavailable");
         return;

@@ -37,9 +37,16 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             if ((v380_crypto_media_key(0x5a5a5a5au, key) == V380_CRYPTO_OK) &&
                 (ecb != NULL)) {
                 (void)v380_crypto_ecb_set_key(ecb, key);
-                (void)v380_frame_decrypt(ecb, frame.data, frame.len);
-                v380_h264_info info;
-                (void)v380_frame_h264_parse(frame.data, frame.len, &info);
+                if (v380_frame_decrypt(ecb, frame.data, frame.len) ==
+                        V380_FRAME_OK) {
+                    v380_h264_info info;
+                    (void)v380_frame_h264_parse(
+                        frame.data + V380_FRAME_MEDIA_HEADER_SIZE,
+                        frame.len - V380_FRAME_MEDIA_HEADER_SIZE, &info);
+                    (void)v380_frame_looks_h265(
+                        frame.data + V380_FRAME_MEDIA_HEADER_SIZE,
+                        frame.len - V380_FRAME_MEDIA_HEADER_SIZE);
+                }
             }
             v380_crypto_zero(key, sizeof(key));
             v380_crypto_ecb_free(ecb);

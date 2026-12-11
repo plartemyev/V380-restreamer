@@ -135,6 +135,38 @@ static int ok_full(void)
     return 0;
 }
 
+/* stream_mode is reserved until M6: parsing it must warn that both values
+ * currently leave every configured stream connected at startup. */
+static int stream_mode_warns(void)
+{
+    CHECK(write_pw("pw", 0600) == 0);
+    char text[1024];
+    (void)snprintf(text, sizeof(text),
+                   "[server]\nstream_mode = always\n[camera front]\n%s",
+                   full_body);
+    FILE *sink = tmpfile();
+    CHECK(sink != NULL);
+    v380_log_set_sink(sink);
+    v380_config cfg;
+    char err[V380_CONFIG_ERROR_MAX];
+    v380_config_err rc = load_str(text, &cfg, err, sizeof(err));
+    v380_log_set_sink(NULL);
+    CHECK(rc == V380_CONFIG_OK);
+    bool found = false;
+    rewind(sink);
+    char line[512];
+    while (fgets(line, sizeof(line), sink) != NULL) {
+        if (strstr(line, "event=stream_mode_reserved") != NULL) {
+            found = true;
+            CHECK(strstr(line, "value=always") != NULL);
+        }
+    }
+    CHECK(fclose(sink) == 0);
+    CHECK(found);
+    v380_config_zero(&cfg);
+    return 0;
+}
+
 static int ok_defaults(void)
 {
     CHECK(write_pw("pw", 0400) == 0);
@@ -705,6 +737,7 @@ static int camera_port(void)
 int main(void)
 {
     RUN(ok_full);
+    RUN(stream_mode_warns);
     RUN(ok_defaults);
     RUN(ok_comments_and_crlf);
     RUN(ok_pw_variants);

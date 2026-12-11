@@ -256,7 +256,10 @@ The decrypted payload is H.264 Annex-B. Accept three- and four-byte start
 codes, require at least one non-empty NAL unit, and reject a NAL unit whose
 forbidden bit is set or whose type is 0. Detect SPS (type 7), PPS (type 8),
 IDR (type 5), and non-IDR (type 1) slices. Do not transcode. Cache the last
-SPS/PPS and keyframe metadata for late RTSP clients. H.265 is not supported.
+SPS/PPS and keyframe metadata for late RTSP clients. H.265 is not supported:
+its VPS/SPS/PPS NAL headers are detected before H.264 validation, logged as
+an unsupported codec once per session, and never published; the rest of that
+session's frames are dropped as well.
 
 The 64/80-byte pattern must start at the beginning of the payload after the
 16-byte media header. Decrypting the media header as payload, or starting at

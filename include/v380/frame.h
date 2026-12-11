@@ -136,6 +136,13 @@ typedef struct {
 [[nodiscard]] v380_frame_err
 v380_frame_h264_parse(const uint8_t *buf, size_t len, v380_h264_info *info);
 
+/* True when the Annex-B buffer carries an H.265 parameter-set header: a
+ * valid VPS, or both an SPS and a PPS (nal_unit_type 32..34, layer id 0,
+ * temporal_id_plus1 non-zero). H.265 is not decoded in v1; the frame layer
+ * uses this only to report the stream as unsupported instead of a generic
+ * H.264 validation failure. A buffer of length 0 is not H.265. */
+[[nodiscard]] bool v380_frame_looks_h265(const uint8_t *buf, size_t len);
+
 /* SPS/PPS and keyframe metadata cache for late RTSP clients (PLAN.md
  * section 10.1). valid means both parameter sets were seen and fit. */
 typedef struct {

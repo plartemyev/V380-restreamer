@@ -476,6 +476,21 @@ static int tc_request(tclient *tc, const char *req)
     return tc_exchange(tc, req, strlen(req));
 }
 
+/* First occurrence of text in a binary buffer, or NULL. The receive buffer
+ * holds interleaved media (which may contain NUL bytes), so strstr() is not
+ * usable there. */
+static const uint8_t *find_bytes(const uint8_t *buf, size_t len,
+                                 const char *text)
+{
+    size_t n = strlen(text);
+    for (size_t i = 0; (i + n) <= len; i++) {
+        if (memcmp(buf + i, text, n) == 0) {
+            return buf + i;
+        }
+    }
+    return NULL;
+}
+
 /* Value of a response header line into out, or NULL when absent. */
 static const char *header_value(const tclient *tc, const char *name, char *out,
                                 size_t cap)
@@ -719,6 +734,7 @@ static int request_flow(void)
 static int error_answers(void)
 {
     tclient *tc = &g_tc[0];
+    char req[512];
     server_start(true);
     tc_open(tc);
     CHECK(tc_request(tc, "FOO * RTSP/1.0\r\nCSeq: 1\r\n\r\n") == 405);
@@ -744,10 +760,21 @@ static int error_answers(void)
               "SETUP /cam/front/sd RTSP/1.0\r\nCSeq: 7\r\n"
               "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n") == 200);
     remember_session(tc);
-    CHECK(
-        tc_request(tc, "PLAY * RTSP/1.0\r\nCSeq: 8\r\nSession: nope\r\n\r\n") ==
-        454);
-    teardown(tc, 9u);
+    /* The Session header is validated for every method, not only PLAY. */
+    CHECK(tc_request(
+              tc, "OPTIONS * RTSP/1.0\r\nCSeq: 8\r\nSession: nope\r\n\r\n") ==
+          454);
+    snprintf(req, sizeof(req),
+             "GET_PARAMETER * RTSP/1.0\r\nCSeq: 9\r\nSession: %s\r\n\r\n",
+             tc->session);
+    CHECK(tc_request(tc, req) == 200);
+    CHECK(tc_request(tc,
+                     "GET_PARAMETER * RTSP/1.0\r\nCSeq: 10\r\n"
+                     "Session: nope\r\n\r\n") == 454);
+    CHECK(tc_request(tc,
+                     "PLAY * RTSP/1.0\r\nCSeq: 11\r\n"
+                     "Session: nope\r\n\r\n") == 454);
+    teardown(tc, 12u);
     CHECK(tc_at_eof(tc));
     tc_close(tc);
     /* Malformed input gets a 400 and the connection is dropped. */
@@ -1009,6 +1036,147 @@ static int describe_waits_for_params(void)
     CHECK(strstr(tc->resp, "sprop-parameter-sets") == NULL);
     CHECK(tc_request(tc, "TEARDOWN * RTSP/1.0\r\nCSeq: 9\r\n\r\n") == 200);
     CHECK(tc_at_eof(tc));
+    tc_close(tc);
+    table_is_idle();
+    server_stop();
+    return 0;
+}
+
+/* One access unit larger than a queue chunk must arrive as an unbroken
+ * run of interleaved frames: every chunk records its own fill level, and
+ * the queue accounting returns to empty once the burst is sent. */
+static int chunk_rollover(void)
+{
+    /* SPS (21) + PPS (19) + a 200001-byte IDR in 145 FU-A packets
+     * (202610 interleaved bytes, including every RTP/FU header). */
+    static const size_t expected = 202650u;
+    tclient *tc = &g_tc[0];
+    uint32_t slot;
+    size_t off = 0;
+    unsigned frames = 0;
+    server_start(true);
+    tc_open(tc);
+    (void)play_tcp(tc, 0u, 1u);
+    slot = active_slot();
+    build_au(true, true, 200000u);
+    publish();
+    for (int i = 0; (i < 100) && (tc->len < expected); i++) {
+        pump(PUMP_MS);
+        tc_collect(tc);
+    }
+    CHECK(tc->len >= expected);
+    CHECK(g_rs->clients[slot].q_count == 0u);
+    CHECK(g_rs->clients[slot].q_bytes == 0u);
+    CHECK(!g_rs->clients[slot].want_out);
+    while ((tc->len - off) >= V380_RTP_INTERLEAVED_HEADER) {
+        size_t total;
+        CHECK(tc->buf[off] == V380_RTP_MAGIC);
+        total = V380_RTP_INTERLEAVED_HEADER +
+                (size_t)v380_rtp_frame_len(tc->buf + off);
+        if (total > (tc->len - off)) {
+            break;
+        }
+        off += total;
+        frames++;
+    }
+    CHECK(frames == 147u);
+    CHECK(off == tc->len);
+    teardown(tc, 4u);
+    table_is_idle();
+    server_stop();
+    return 0;
+}
+
+/* The UDP path reads the same interleaved chunk layout: a frame crossing a
+ * chunk boundary must not turn the padding into bogus datagrams. */
+static int chunk_rollover_udp(void)
+{
+    tclient *tc = &g_tc[0];
+    unsigned first = 0;
+    unsigned server_port = 0;
+    uint32_t slot;
+    static uint8_t datagram[2048];
+    size_t len = 0;
+    size_t payload = 0;
+    unsigned packets = 0;
+    server_start(true);
+    tc_open(tc);
+    first = play_udp(tc, &server_port);
+    slot = active_slot();
+    build_au(true, true, 70000u);
+    publish();
+    while (udp_read(tc->rtp, datagram, sizeof(datagram), &len)) {
+        CHECK((datagram[0] == 0x80u) &&
+              ((datagram[1] & 0x7fu) == V380_RTP_PT_H264));
+        CHECK(be16(datagram + 2) == (uint16_t)(first + packets));
+        CHECK(be32(datagram + 8) == tc->ssrc);
+        payload += len - V380_RTP_HEADER_LEN;
+        packets++;
+        if (packets == 53u) {
+            break;
+        }
+    }
+    /* SPS + PPS + 51 FU-A fragments of a 70001-byte IDR; each fragment
+     * carries a two-byte FU indicator/header in the RTP payload. */
+    CHECK(packets == 53u);
+    CHECK(payload == sizeof(sps) + sizeof(pps) + 70000u + (2u * 51u));
+    CHECK(g_rs->clients[slot].q_count == 0u);
+    CHECK(g_rs->clients[slot].q_bytes == 0u);
+    teardown(tc, 4u);
+    CHECK(tc_at_eof(tc));
+    tc_close(tc);
+    table_is_idle();
+    server_stop();
+    return 0;
+}
+
+/* A response queued behind a large media backlog must appear as one
+ * contiguous RTSP head: interleaved frames may precede or follow it, but
+ * never split it. */
+static int response_while_backlogged(void)
+{
+    tclient *tc = &g_tc[0];
+    char req[512];
+    uint32_t slot;
+    int sndbuf = 4096;
+    const uint8_t *head = NULL;
+    server_start(true);
+    tc_open_with_rcvbuf(tc, 4096);
+    (void)play_tcp(tc, 0u, 1u);
+    slot = active_slot();
+    CHECK(setsockopt(g_rs->clients[slot].fd, SOL_SOCKET, SO_SNDBUF, &sndbuf,
+                     sizeof(sndbuf)) == 0);
+    build_au(true, true, 200000u);
+    publish();
+    (void)snprintf(req, sizeof(req),
+                   "GET_PARAMETER * RTSP/1.0\r\nCSeq: 4\r\nSession: %s\r\n\r\n",
+                   tc->session);
+    tc_send(tc, req, strlen(req));
+    for (int i = 0; (i < 200) &&
+                    ((head = find_bytes(tc->buf, tc->len,
+                                        "RTSP/1.0 200 OK")) == NULL);
+         i++) {
+        pump(PUMP_MS);
+        tc_collect(tc);
+    }
+    CHECK(head != NULL);
+    if (head != NULL) {
+        size_t off = (size_t)(head - tc->buf);
+        const uint8_t *end =
+            find_bytes(head, tc->len - off, "\r\n\r\n");
+        CHECK(end != NULL);
+        if (end != NULL) {
+            size_t head_len = (size_t)(end - head) + 4u;
+            for (size_t i = 0; i < head_len; i++) {
+                CHECK(head[i] != (uint8_t)V380_RTP_MAGIC);
+            }
+            CHECK(find_bytes(head, head_len, "CSeq: 4\r\n") != NULL);
+            CHECK(find_bytes(head, head_len, "Session: ") != NULL);
+        }
+    }
+    /* The receive buffer may end inside an interleaved frame; the TCP
+     * teardown helper would try to parse it as a response. Closing the
+     * control connection reaches the same cleanup path. */
     tc_close(tc);
     table_is_idle();
     server_stop();
@@ -1287,6 +1455,9 @@ int main(void)
     RUN(udp_transport);
     RUN(describe_waits_for_params);
     RUN(backpressure);
+    RUN(chunk_rollover);
+    RUN(chunk_rollover_udp);
+    RUN(response_while_backlogged);
     RUN(liveness_and_limits);
     RUN(framing);
     RUN(request_limits);

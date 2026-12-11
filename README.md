@@ -15,6 +15,8 @@ reaches STREAMING against a mock camera; media bytes are assembled from
 12-byte fragments, stripped of the 16-byte media header, decrypted with
 AES-128-ECB over 64 of every 80 bytes (one reused EVP context per stream),
 validated as H.264 Annex-B, and reduced to an SPS/PPS/keyframe cache.
+H.265 parameter-set headers are detected and the stream is logged as an
+unsupported codec instead of being published.
 RTSP clients (TCP interleaved or unicast UDP) receive the H.264 stream
 over RTP: every client starts from the next keyframe with the parameter
 sets ahead of it, sender reports go out every five seconds, and a client

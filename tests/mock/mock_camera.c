@@ -16,11 +16,12 @@
  *     fragments.
  *
  * Modes: normal | ack | close | truncate | early | noprelogin |
- * badprelogin | badmedia | badframe | delay:<ms> | mediadelay:<ms> |
+ * badprelogin | badmedia | badframe | h265 | delay:<ms> | mediadelay:<ms> |
  * stream[:<frames>]. The default modes send three frames at 100 ms and
  * close; "stream" plays the clip looped at 20 fps for 400 frames (or the
  * given count, 1..2000) so RTSP clients can attach, then closes and the
- * service reconnects. Prints
+ * service reconnects. "h265" sends one synthetic H.265 parameter-set
+ * access unit instead, for the unsupported-codec path. Prints
  * "ready <port>" once bound (port 0 picks an ephemeral port), "media_done
  * quality=<n>" after each validated cmd 303, "frames_done quality=<n>"
  * after the synthetic frames, and "bad<what>" lines on protocol
@@ -77,6 +78,7 @@ typedef enum {
     MODE_BAD_PRELOGIN,  /* 477 with a failure result */
     MODE_BAD_MEDIA,     /* 401 with a failure result */
     MODE_BAD_FRAME,     /* one invalid fragment header before the frames */
+    MODE_H265,          /* one synthetic H.265 parameter-set access unit */
     MODE_STREAM,        /* play the clip looped at 20 fps, then close */
 } mock_mode;
 
@@ -316,6 +318,31 @@ static int send_fragmented(int fd, uint8_t type, const uint8_t *frame,
     return 0;
 }
 
+/* Synthetic H.265 parameter-set access unit: VPS, SPS, PPS. The NAL
+ * headers use nal_unit_type 32..34 with layer id 0 and temporal_id_plus1
+ * 1; the payload bytes are arbitrary. */
+static const uint8_t h265_au[] = {
+    0x00, 0x00, 0x01, 0x40, 0x01, 0xaa, 0xbb, 0x00, 0x00, 0x01, 0x42,
+    0x01, 0xcc, 0xdd, 0x00, 0x00, 0x01, 0x44, 0x01, 0xee, 0xff,
+};
+
+/* Sends the synthetic H.265 unit behind the media header, encrypted the
+ * same way as the H.264 frames. */
+static int send_h265_frame(int fd, const uint8_t key[V380_CRYPTO_MEDIA_KEY_LEN])
+{
+    uint8_t frame[FRAME_SCRATCH];
+    for (size_t k = 0; k < MEDIA_HEADER_SIZE; k++) {
+        frame[k] = (uint8_t)(0x11u + k);
+    }
+    memcpy(frame + MEDIA_HEADER_SIZE, h265_au, sizeof(h265_au));
+    if (encrypt_frame_payload(frame + MEDIA_HEADER_SIZE, sizeof(h265_au),
+                              key) != 0) {
+        return -1;
+    }
+    return send_fragmented(fd, 0x00u, frame,
+                           MEDIA_HEADER_SIZE + sizeof(h265_au));
+}
+
 /* Media phase: cmd 303 arrived after resp401; validate the token and send
  * synthetic encrypted frames. */
 static void serve_stream(int fd, uint32_t quality)
@@ -345,6 +372,15 @@ static void serve_stream(int fd, uint32_t quality)
         if (write_all(fd, bad, sizeof(bad)) != 0) {
             return;
         }
+    }
+    if (mode == MODE_H265) {
+        if (send_h265_frame(fd, key) != 0) {
+            return;
+        }
+        printf("frames_done quality=%u\n", (unsigned)quality);
+        fflush(stdout);
+        sleep_ms(500);
+        return;
     }
     int frames = (mode == MODE_STREAM) ? stream_frames : FRAMES_SENT;
     for (int i = 0; i < frames; i++) {
@@ -422,7 +458,7 @@ int main(int argc, char **argv)
         fprintf(stderr,
                 "usage: mock_camera <port> <auth-result> [normal|ack|close|"
                 "truncate|early|noprelogin|badprelogin|badmedia|badframe|"
-                "delay:<ms>|mediadelay:<ms>|stream[:<frames>]]\n");
+                "h265|delay:<ms>|mediadelay:<ms>|stream[:<frames>]]\n");
         return 2;
     }
     int port = atoi(argv[1]);
@@ -446,6 +482,8 @@ int main(int argc, char **argv)
             mode = MODE_BAD_MEDIA;
         } else if (strcmp(m, "badframe") == 0) {
             mode = MODE_BAD_FRAME;
+        } else if (strcmp(m, "h265") == 0) {
+            mode = MODE_H265;
         } else if (strcmp(m, "stream") == 0) {
             mode = MODE_STREAM;
         } else if (strncmp(m, "stream:", 7) == 0) {

@@ -227,6 +227,7 @@ static int url_shapes(void)
     static const char full[] = "rtsp://192.0.2.1:8554/cam/front/sd";
     static const char hd[] = "rtsp://host/cam/drive/hd/";
     static const char track[] = "rtsp://host/cam/a-1_b/sd/trackID=0";
+    static const char track_slash[] = "rtsp://host/cam/a-1_b/sd/trackID=0/";
     static const char path[] = "/cam/x/hd/trackID=0";
     v380_rtsp_url u;
     CHECK(v380_rtsp_parse_url(sp(full), &u));
@@ -236,6 +237,8 @@ static int url_shapes(void)
     CHECK((span_eq(u.authority, "host") && span_eq(u.name, "drive") &&
            (u.quality == V380_STREAM_HD) && !u.has_track));
     CHECK(v380_rtsp_parse_url(sp(track), &u));
+    CHECK((span_eq(u.name, "a-1_b") && u.has_track && (u.track == 0u)));
+    CHECK(v380_rtsp_parse_url(sp(track_slash), &u));
     CHECK((span_eq(u.name, "a-1_b") && u.has_track && (u.track == 0u)));
     CHECK(v380_rtsp_parse_url(sp(path), &u));
     CHECK((u.authority.n == 0u) && (u.quality == V380_STREAM_HD));
@@ -253,6 +256,7 @@ static int url_rejects(void)
         "/cam/front/4k",
         "/cam/front/sd/trackID=",
         "/cam/front/sd/trackID=0/extra",
+        "/cam/front/sd/trackID=0//",
         "/cam/front/sd/other",
         "/cam//sd",
         "/cams/front/sd",

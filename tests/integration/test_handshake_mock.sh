@@ -7,9 +7,10 @@
 # the optional 6-byte ack, parallel SD+HD on one camera, two cameras in
 # parallel, a prelogin failure result, a missing prelogin response, a media
 # failure result, the media-login timeout, invalid fragment headers with
-# resynchronization, the cmd 303 token check, and recovery when the camera
-# starts serving a valid handshake after failures. Every scenario asserts
-# that no secret material appears in the logs.
+# resynchronization, H.265 detection (never exposed as H.264), the cmd 303
+# token check, and recovery when the camera starts serving a valid handshake
+# after failures. Every scenario asserts that no secret material appears in
+# the logs.
 # args: <service binary> <mock camera binary> <rtsp probe binary>
 
 set -eu
@@ -180,6 +181,21 @@ check_no_frame_errors
 check_mock_protocol
 grep -q '^media_done quality=1' "$base/mock.out" ||
     fail "mock did not validate the cmd 303 stream start"
+check_no_secrets
+stop_svc
+stop_mock
+
+# --- scenario: H.265 is detected and never exposed ---------------------------
+
+start_mock 0 h265
+write_conf "$mock_port" sd
+start_svc
+wait_log 'event=codec_unsupported camera=front stream=sd codec=h265'
+if grep -q 'event=h264_ready' "$base/svc.log"; then
+    fail "an H.265 stream was reported as H.264-ready"
+fi
+check_mock_protocol
+wait_mock '^frames_done quality=0'
 check_no_secrets
 stop_svc
 stop_mock

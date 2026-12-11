@@ -7,6 +7,14 @@ device IDs, IP addresses, passwords, hostnames, or capture files.
 All multi-byte integers are little-endian unless stated otherwise. Offsets are
 decimal. Fields not listed are zero/reserved in the tested firmware.
 
+Revision 2026-12-11: reviewed against the v31 LAN captures. This revision adds
+the missing audio specification (type `0x1a`, PCMA, contiguous AES-128-ECB,
+60 ms frames), documents the 16-byte media header and shared millisecond
+timestamp, corrects the auth-response domain offset, corrects the cmd 301
+reserved field, records that the cmd 301 audio selector does not gate audio
+(`0`, `0x1000`, and `0x1001` all streamed audio on 2026-12-11), and fixes the PTZ
+left/right byte values.
+
 Terminology:
 
 - **decoder** - this service.
@@ -97,17 +105,24 @@ Read exactly 256 bytes.
 | 22 | 1 | camera type |
 | 23 | 2 | vendor ID |
 | 25 | 1 | domain-exists flag |
-| 26 | 32 | domain string (not needed for LAN) |
-| 58 | 1 | record/device ID? (model-specific) |
+| 26 | 1 | reserved (`0`) |
+| 27 | 32 | domain string (for example `<id>.nvdvr.net`; not needed for LAN) |
 | 59 | 4 | device ID |
 | 63 | 1 | channel count |
 | 64 | 1 | audio capability |
+| 65 | 1 | video capability |
 | 66 | 1 | speak capability |
 | 67 | 1 | PTZ capability |
 | 68 | 1 | reverse capability |
 | 69 | 1 | PTZ-X capability |
 | 70 | 1 | PTZ-X count |
 | 71 | 32 | capability/settings block |
+
+The field positions above were re-checked against v31 LAN captures. In those
+captures `deviceType=1`, `camType=0`, `vendorId=1`, `domainExists=1`, and the
+domain string starts at offset 27, not 26. Offset 58 finishes the 32-byte domain
+field; it is not a separate record-device ID. Earlier notes that placed the
+domain at +26 or a record ID at +58 are off by one for this firmware.
 
 Capability/settings block (offsets within the 32-byte block):
 
@@ -136,8 +151,10 @@ Error results:
 | `1018` | invalid device ID |
 | other | camera-specific failure; log and back off |
 
-The auth ticket is required by the media login. Treat it as opaque; do not
-assume it is stable across connections or sessions.
+Close the auth connection after reading the 256-byte response; the prelogin and
+media logins use new TCP connections. The auth ticket is required by the media
+login. Treat it as opaque; do not assume it is stable across connections or
+sessions.
 
 ## 4. Prelogin: cmd 377 / 477 (separate connection)
 
@@ -173,10 +190,31 @@ Open another new TCP connection. Send 256 bytes:
 | 8 | 4 | reserved (`0`) |
 | 12 | 2 | requested FPS (normally `20`) |
 | 14 | 4 | auth ticket |
-| 22 | 4 | audio: `4096` off, `4097` on |
+| 18 | 4 | reserved (`0`) |
+| 22 | 4 | audio-related selector: `0x1000` (`4096`) matches the app; does **not** gate audio on the tested firmware |
 | 26 | 4 | quality: `0` SD, `1` HD |
 | 30 | 3 | flags `01 01 01` in the tested app capture |
 | 33 | 223 | zero padding |
+
+The 4 bytes at offset 18 are reserved and were zero in the tested firmware; do
+not omit them when building the 256-byte request.
+
+The field at offset 22 is audio-related but **does not gate audio** on the
+tested v31 LAN firmware. Three 10-second sessions were run on 2026-12-11 with
+the same camera and credentials:
+
+| cmd301 offset 22 | Audio frames in 10 s |
+|---:|---:|
+| `0` | 165 |
+| `0x1000` (4096) | 165 |
+| `0x1001` (4097) | 165 |
+
+All three produced identical type-`0x1a`, 496-byte audio frames. The earlier
+notes that labeled `4096` as "audio off" were wrong, and `0` does not turn audio
+off either. Send `0x1000` to match the official app, but assume the camera will
+stream audio regardless. To produce a video-only stream, **drop type-`0x1a`
+frames in the service and omit the audio track from SDP/ONVIF**; do not rely on
+this field. What the field actually controls (if anything) remains unknown.
 
 The camera may send a **6-byte all-zero ack** before the response. Consume it if
 present. Then read exactly 32 bytes:
@@ -189,10 +227,16 @@ present. Then read exactly 32 bytes:
 | 10 | 4 | width |
 | 14 | 4 | height |
 | 18 | 4 | max packet size |
-| 22 | 1 | audio frequency code |
-| 23 | 1 | audio bits |
-| 24 | 1 | audio channels |
+| 22 | 1 | audio frequency code (`0` observed with 8 kHz A-law) |
+| 23 | 1 | audio bits (`16` observed; not the 8-bit A-law payload width) |
+| 24 | 1 | audio channels (`1`) |
 | 25 | 7 | reserved |
+
+The 32-byte response is a header plus a 16-byte zero tail. A 6-byte zero ack may
+precede it; consume that first. The response reports the requested FPS (20), not
+the long-term measured frame rate: captures of the same session show roughly 16.7
+video frames per second, so use media timestamps rather than the FPS field for
+pacing.
 
 There is **no 12-byte "go" message** on the LAN path. Send cmd 303 immediately
 after resp401. Waiting for a go message causes the camera to drop the session.
@@ -207,42 +251,101 @@ Send a 256-byte buffer:
 | 4 | 4 | stream-start token `0x00003001` |
 | 8 | 248 | zero padding |
 
-The camera begins sending media. The first bytes are a frame header; do not
-read an "ack" after cmd 303.
+The camera may begin sending media as soon as it has answered cmd 301, even
+before cmd 303 is transmitted; do not require a response boundary. Send cmd 303
+immediately after resp401 and then parse whatever follows. Do not wait for or
+read an "ack" after cmd 303; the first media bytes are a 12-byte frame header
+(magic `0x7f`), possibly preceded by a short control packet that the resync
+logic must skip.
 
-## 7. Video frames
+Two optional details from the official app's LAN capture:
 
-Each fragment starts with a 12-byte header:
+- The app also sends a 16-byte **channel-select** packet after cmd 303:
+  `01 21 00 00 00 00 00 00 00 10 00 00 00 00 00 00`. The tested working client
+  omits it and the camera still streams, so it is not required for one-channel
+  operation.
+- There is no cmd 5005 acknowledgement traffic on the LAN path (that is a cloud
+  bulk-channel detail). Do not send it.
+
+## 7. Media frames
+
+### 7.1 Outer fragment header
+
+Every fragment starts with a 12-byte outer header:
 
 | Offset | Size | Field |
 |---:|---:|---|
 | 0 | 1 | magic `0x7f` |
-| 1 | 1 | frame type: `0x00` I-frame, `0x01` P-frame |
-| 2 | 1 | channel |
+| 1 | 1 | frame type: `0x00` I-frame, `0x01` P-frame, `0x1a` audio |
+| 2 | 1 | channel: `1` video, `2` audio (informational) |
 | 3 | 2 | total fragments |
 | 5 | 2 | current fragment index (0-based) |
 | 7 | 2 | payload length |
-| 9 | 3 | reserved/flags |
+| 9 | 3 | reserved/flags (zero) |
 
-Assemble fragments by `total`/`current` until `current == total - 1`. Validate:
+Known outer frame types:
+
+| Type | Meaning | v1 behavior |
+|---:|---|---|
+| `0x00` | video I-frame | assemble, decrypt, H.264 |
+| `0x01` | video P-frame | assemble, decrypt, H.264 |
+| `0x1a` | audio (G.711 A-law on the tested v31 firmware) | see §8 |
+| `0x5b` | non-media/control (seen by the working client) | consume payload and discard |
+| `0x16` | legacy audio (reported ADPCM on older firmware) | log unsupported, keep video |
+| `0x18`, `0x28`, `0x29`, `0x5c` | H.265/other video on some firmware | detect and log unsupported |
+
+Any other type must have its payload consumed and discarded; never feed it to
+the video decoder.
+
+Assemble fragments by `total`/`current` until `current == total - 1`. A fragment
+with `current == 0` starts a new frame and aborts any partial frame. Audio frames
+are single-fragment (`total == 1`). Validate:
 
 - `total` in `1..4096`;
 - `current < total`;
-- payload length <= 64 KiB;
+- payload length <= 64 KiB (the 16-bit field caps it at 65535);
 - assembled frame <= 8 MiB;
 - fragment timeout <= 2 s.
 
 Fragments of one frame arrive in TCP order; `current` must equal the next
 expected index. A missing, duplicate, or out-of-order fragment means a damaged
-frame: drop the partial frame and resynchronize on the next `0x7f` header. The
-type byte is a hint (`0x00` I-frame, `0x01` P-frame); fragment types other than
-these are not decoded in v1 (audio, section 8) and must never block video.
+frame: drop the partial frame and resynchronise on the next `0x7f` header. The
+type byte selects the decoder (video, audio, or discard); unknown types are
+consumed and discarded and must never block video.
 
-The assembled frame starts with a **16-byte media header**. Skip it before
-decryption. The remaining bytes are decrypted with AES-128-ECB over 64 bytes of
-each 80-byte block: decrypt the first 64 bytes, leave the following 16 bytes
-untouched, advance by 80. Only complete 80-byte groups are encrypted; a
-trailing partial group is left in the clear and must not be decrypted.
+The tested camera reports `max packet size = 512` in resp401 and sends video
+fragments of 500 payload bytes. Do not hard-code 500; use the length field.
+
+If the first byte is not `0x7f`, resynchronise by scanning forward **one byte at
+a time**, not by whole 12-byte steps. Some firmware emits `0x1f` or `0x6f`
+control bytes; those, and any unparsable header, must be skipped without
+desynchronising the stream.
+
+### 7.2 Media header
+
+The assembled frame begins with a **16-byte plaintext media header**, followed
+by the codec payload. The header is present once per frame, at the start of
+fragment 0; continuation fragments are raw payload.
+
+| Offset | Size | Field |
+|---:|---:|---|
+| 0 | 4 | frame ID; one global counter shared by audio and video |
+| 4 | 2 | media type: `0x0000` I-frame, `0x0001` P-frame, `0x001a` audio |
+| 6 | 2 | rate hint: video `16` in captures; audio `13..18`; do not depend on it |
+| 8 | 8 | timestamp, little-endian, **Unix epoch milliseconds** |
+
+The inner media type mirrors the outer frame type. The frame ID increments by
+one for each media frame across both tracks (a video frame and the following
+audio frame have consecutive IDs). Audio and video use the **same 64-bit
+millisecond clock**; in the capture the first video frame was at
+`...912835` and the next audio frame at `...912860`, 25 ms later. This shared
+clock is what makes A/V sync possible; use timestamp deltas, not wall-clock
+arrival time, to drive RTP timestamps.
+
+### 7.3 Media encryption
+
+Encryption applies only when the auth-response version byte (resp1168 offset 12)
+is **greater than 30**. Version 30 and older are legacy plaintext.
 
 Media key derivation:
 
@@ -252,29 +355,98 @@ key[4..12]  = 0x618123462c14795c (LE64)
 key[12..16] = 0x82800df0 (LE32)
 ```
 
-The decrypted payload is H.264 Annex-B. Accept three- and four-byte start
-codes, require at least one non-empty NAL unit, and reject a NAL unit whose
-forbidden bit is set or whose type is 0. Detect SPS (type 7), PPS (type 8),
-IDR (type 5), and non-IDR (type 1) slices. Do not transcode. Cache the last
-SPS/PPS and keyframe metadata for late RTSP clients. H.265 is not supported:
-its VPS/SPS/PPS NAL headers are detected before H.264 validation, logged as
-an unsupported codec once per session, and never published; the rest of that
-session's frames are dropped as well.
+Video payload (after the 16-byte media header) uses a **64/80-byte stride**:
+process the payload in 80-byte groups. For each group, AES-128-ECB decrypt the
+first 64 bytes as four 16-byte blocks, leave the following 16 bytes untouched,
+and advance by 80. Only complete 80-byte groups are encrypted; a trailing
+partial group is left in the clear and must not be decrypted. Captured video
+frames are not always a multiple of 80 bytes.
 
-The 64/80-byte pattern must start at the beginning of the payload after the
-16-byte media header. Decrypting the media header as payload, or starting at
-the wrong offset, produces undecodable H.264.
+Audio payload uses **contiguous AES-128-ECB**, not the 64/80 stride. See §8.
+
+There is no IV and no authentication. Do not decrypt the 16-byte media header.
+The 64/80 pattern must start at the beginning of the payload after that header;
+decrypting the header as payload, or starting at the wrong offset, produces
+undecodable H.264.
+
+### 7.4 H.264
+
+The decrypted video payload is H.264 Annex-B. Accept three- and four-byte start
+codes, require at least one non-empty NAL unit, and reject a NAL unit whose
+forbidden bit is set or whose type is 0. Detect SPS (type 7), PPS (type 8), IDR
+(type 5), and non-IDR (type 1) slices. Do not transcode. Cache the last SPS/PPS
+and keyframe metadata for late RTSP clients.
+
+H.265 is not supported: its VPS/SPS/PPS NAL headers are detected before H.264
+validation, logged as an unsupported codec once per session, and never
+published; the rest of that session's video frames are dropped as well.
 
 ## 8. Audio
 
-Audio frames use a separate type/header in the media stream and carry G.711
-A-law (PCMA), 8 kHz mono on the tested firmware. The service extracts the audio
-payload and repacketizes it as 20 ms RTP packets (160 bytes). Audio is optional;
-video must work with audio disabled.
+The tested v31 LAN firmware sends **G.711 A-law (PCMA), 8 kHz, mono, 8-bit** in
+60 ms frames (480 payload bytes). This was confirmed by decrypting audio frames
+from the official-app LAN capture: the payload decodes to A-law silence
+(`0x55`/`0xd5`, PCM -8/+8) on a quiet microphone. The resp401 "audio bits = 16"
+field does not describe the A-law payload width; do not use it to infer the
+payload format.
 
-Audio frame header variants are less well characterized than video. The
-implementation must treat audio as best-effort in v1: validate lengths, drop
-malformed frames, and never let audio failure break video.
+Audio is also always present on the tested v31 LAN firmware: cmd 301 offset 22
+values `0`, `0x1000`, and `0x1001` all produced the same type-`0x1a` stream. See
+§5. Video-only operation must therefore be implemented by discarding audio
+frames locally, not by asking the camera to stop them.
+
+### 8.1 Frame shape
+
+Audio uses outer type `0x1a`, channel `2`, `total = 1`, `current = 0`. The
+captured payload length is 496 bytes: a 16-byte media header plus 480 bytes of
+encrypted A-law.
+
+```
+outer header:  7f 1a 02 01 00 00 00 f0 01 00 00 00
+media header:  02 00 00 00 1a 00 10 00 <timestamp:u64 LE, ms>
+payload:       480 bytes, AES-128-ECB ciphertext
+```
+
+The media header is the same 16-byte header described in §7.2. It is plaintext;
+only the bytes after it are encrypted. The `0x0010` at media-header offset 6 is a
+rate hint, not a fixed length; captured values range from 13 to 18.
+
+Audio and video frames alternate in the same TCP stream. A video frame and the
+following audio frame share consecutive frame IDs and have timestamps only a few
+milliseconds apart.
+
+### 8.2 Decryption
+
+Decrypt the bytes after the 16-byte media header with **contiguous**
+AES-128-ECB using the same media key as video (§7.3). Do not use the 64/80-byte
+video stride. Decrypt `floor(length / 16) * 16` bytes; the tested frames are 480
+bytes (30 blocks). Drop any trailing partial block.
+
+A-law silence is expected on a quiet microphone: the decrypted bytes alternate
+around `0x55` and `0xd5`. Do not treat that as a decode failure.
+
+### 8.3 RTP output
+
+- Payload type **8**, clock rate **8000**, channels **1**.
+- Repacketise the 480-byte camera frame into three **160-byte (20 ms)** RTP
+  packets. Do not send a single 60 ms packet.
+- RTP timestamp: either map the shared camera timestamp with
+  `timestamp_ms * 8` (modulo 2^32), or use the same publish/monotonic clock as
+  video and increment by 160 per packet. Both preserve A/V sync when video uses
+  the same source; an unrelated random base would not.
+- Marker bit is 0 for audio. Sequence number and SSRC are per client and
+  independent of the video track.
+- Audio does not wait for a keyframe. On PLAY, start at the next audio frame;
+  drop at most one pre-PLAY frame rather than building an unbounded queue.
+- Audio is best-effort in v1: malformed lengths, bad decryption, or a codec
+  variant must drop the audio frame and never break video.
+
+### 8.4 Legacy and variant audio
+
+Some firmware variants are reported to send type `0x16` with a 20-byte header
+and ADPCM instead of type `0x1a`/A-law. v1 targets `0x1a`; log `0x16` as an
+unsupported audio variant, continue video, and leave an explicit configuration
+hook for a later codec. Do not guess the codec from the resp401 fields alone.
 
 ## 9. PTZ command frames
 
@@ -282,26 +454,32 @@ PTZ commands are 16-byte frames sent on the live media TCP stream:
 
 | Command | Bytes |
 |---|---|
-| right | `aa 00 00 00 e8 03 e8 03 ea 03 e8 03 00 00 01 00` |
-| left | `aa 00 00 00 e8 03 e8 03 e9 03 e8 03 00 00 01 00` |
+| right | `aa 00 00 00 e8 03 e8 03 e9 03 e8 03 00 00 01 00` |
+| left | `aa 00 00 00 e8 03 e8 03 ea 03 e8 03 00 00 01 00` |
 | up | `aa 00 00 00 e8 03 e8 03 e8 03 eb 03 00 00 01 00` |
 | down | `aa 00 00 00 e8 03 e8 03 e8 03 ec 03 00 00 01 00` |
 | stop | `aa 00 00 00 e8 03 e8 03 e8 03 e8 03 00 00 01 00` |
 
-Send a direction command, wait for the movement interval, then send stop. Do not
-assume all cameras have motors; capability byte 67 and the PTZ type byte decide
-whether ONVIF PTZ is advertised. Zoom is not specified in this document.
+Send a direction command, wait for the movement interval, then send stop. Right
+is `0xe9` and left is `0xea`; earlier notes had these two reversed. Do not assume
+all cameras have motors; capability byte 67 and the PTZ type byte decide whether
+ONVIF PTZ is advertised. Zoom is not specified in this document.
 
 ## 10. Observed resolutions
 
 | Quality | Width x height | FPS | Video | Audio |
 |---|---:|---:|---|---|
-| SD (`301` quality 0) | 640 x 360 | 20 | H.264 | PCMA 8 kHz mono |
-| HD (`301` quality 1) | 1280 x 720 | 20 | H.264 | PCMA 8 kHz mono |
+| SD (`301` quality 0) | 640 x 360 | 20 requested, ~16.7 measured | H.264 | PCMA 8 kHz mono, 60 ms frames |
+| HD (`301` quality 1) | 1280 x 720 | 20 requested, ~16.7 measured | H.264 | PCMA 8 kHz mono, 60 ms frames |
 
 The camera reports its channel count in resp1168 byte 63. The tested v31 device
 reports one channel. Some multi-lens models may use a different command or
 cloud-only path; this document covers the single-channel LAN bulk stream.
+
+The resp401 audio fields are not a reliable codec description: the tested device
+reports frequency code 0 and 16 audio bits while actually sending 8-bit G.711
+A-law at 8 kHz in 60 ms frames. Determine the audio format from the frame type
+(`0x1a`) and the payload, not from these fields.
 
 ## 11. Timeouts and limits
 

@@ -17,6 +17,13 @@ document defines the clean-room implementation plan for a pure
 C23 Linux service that talks to V380 cameras over the LAN and republishes
 their streams over RTSP/ONVIF without any cloud dependency.
 
+Revision 2026-12-11: the M5 audio design is specified from LAN captures and a
+device test. Audio is type `0x1a` PCMA 8 kHz mono in 60 ms frames, decrypted
+with contiguous AES-128-ECB, and packetised into 20 ms RTP. The cmd 301
+offset-22 selector does **not** gate audio: `0`, `0x1000`, and `0x1001` all
+streamed audio on the tested camera, so video-only mode drops type-`0x1a`
+frames locally.
+
 Normative protocol notes: `docs/PROTOCOL.md`.
 Contributor rules: `CONTRIBUTING.md`.
 License: GPL-2.0-only. See `LICENSE`.
@@ -30,8 +37,9 @@ License: GPL-2.0-only. See `LICENSE`.
 - Direct LAN operation against V380-series cameras (TCP 8800), no vendor cloud,
   no relay, no Internet dependency.
 - One process serving multiple cameras and multiple stream qualities.
-- RTSP output for H.264 video and PCM A-law audio, suitable for Frigate, VLC,
-  ffmpeg, and other standard clients.
+- RTSP output for H.264 video and G.711 A-law (PCMA) audio, suitable for
+  Frigate, VLC, ffmpeg, and other standard clients. Audio is repacketised from
+  the camera's 60 ms frames into standard 20 ms RTP packets.
 - SD (640x360) and HD (1280x720) streams, including simultaneous SD+HD when the
   camera allows it.
 - Reliable reconnect with bounded backoff; camera resets and network loss must
@@ -49,6 +57,8 @@ License: GPL-2.0-only. See `LICENSE`.
 - Translating or porting any existing V380 decoder implementation. Only the
   wire protocol and observed behavior are inputs.
 - H.265/HEVC streams, transcoding, recording, AI analytics, or a full web UI.
+- Audio decoding, resampling, or transcoding. v1 only repacketises the camera's
+  PCMA stream; non-A-law audio variants are detected and dropped.
 - Snapshot/MJPEG endpoints. Producing JPEG requires an H.264 decoder/encoder and
   is deliberately outside a minimal C service; RTSP is the media interface.
 - Full ONVIF conformance, WS-Discovery, WS-Security, or HTTPS/TLS termination.
@@ -90,7 +100,7 @@ License: GPL-2.0-only. See `LICENSE`.
 | Crypto | OpenSSL libcrypto >= 3.0 (`EVP_*`, `RAND_bytes`) |
 | Event loop | Linux `epoll`, `signalfd`, timer min-heap, nonblocking sockets; single static dispatch, no callbacks |
 | Threads | Single reactor thread for v1; optional worker pool later |
-| Media | Raw H.264 packetization; no FFmpeg/GStreamer |
+| Media | Raw H.264 packetization and PCMA repacketization; no FFmpeg/GStreamer |
 | XML/HTTP | Small in-tree tokenizer/HTTP/1.1 server for ONVIF; no libxml2 |
 | Config | Strict INI subset parsed in-tree; no external parser |
 | Tests | In-tree C test harness; mock camera; optional ffprobe/VLC externally |
@@ -103,8 +113,9 @@ explicit queue without changing the protocol layer.
 Dependency policy:
 
 - libcrypto is used for AES and random bytes. Do not implement AES from scratch.
-- No FFmpeg/libavcodec in v1. Audio is repacketized PCMA; video is passed
-  through as H.264.
+- No FFmpeg/libavcodec in v1. Audio is G.711 A-law (PCMA) repacketised from the
+  camera's 60 ms frames into 20 ms RTP packets; video is passed through as H.264.
+  No audio decoding or transcoding.
 - No libevent/libuv; the epoll reactor is small and testable.
 - No libxml2; ONVIF needs only a bounded subset and accepting arbitrary XML
   entities would be a security risk.
@@ -133,6 +144,7 @@ Dependency policy:
 │   ├── camera.h
 │   ├── stream.h
 │   ├── frame.h
+│   ├── audio.h
 │   ├── crypto.h
 │   ├── rtsp.h
 │   ├── rtp.h
@@ -152,6 +164,7 @@ Dependency policy:
 │   ├── prelogin.c
 │   ├── media_login.c
 │   ├── frame.c
+│   ├── audio.c
 │   ├── crypto.c
 │   ├── util.c
 │   ├── rtsp/
@@ -219,10 +232,10 @@ One process, one reactor thread, no blocking calls in the event loop:
 - `camera_stream` is one TCP session/quality (SD or HD); parallel qualities are
   independent state machines.
 - `frame_bus` (the service's publish call into the RTSP server) hands each
-  validated access unit to the RTSP subscribers and keeps the SPS/PPS cache
-  current. As implemented in M4, every subscriber packetizes the unit into
-  its own bounded send queue (section 5.3); frames are not shared by
-  reference.
+  validated video access unit (and, in M5, each audio frame) to the RTSP
+  subscribers and keeps the SPS/PPS cache current. As implemented in M4, every
+  subscriber packetizes the unit into its own bounded send queue (section 5.3);
+  frames are not shared by reference.
 
 ### 5.2 Main modules
 
@@ -237,11 +250,12 @@ One process, one reactor thread, no blocking calls in the event loop:
 | `auth` | Cmd 1167/1168 build/parse, password envelope, capability decode |
 | `prelogin` | Cmd 377/477 separate connection |
 | `media_login` | Cmd 301/401, optional 6-byte ack, media key selection |
-| `frame` | 12-byte fragment parser, assembly, validation, 16-byte header skip |
+| `frame` | 12-byte fragment parser, assembly, validation, 16-byte media header, audio/video type dispatch, byte-wise resync |
+| `audio` | Type-`0x1a` parsing, contiguous AES-128-ECB, A-law validation, 20 ms repacketization, timestamp mapping |
 | `crypto` | AES-128-ECB via libcrypto, key derivation/zeroization, random keys |
 | `rtsp` | RTSP/1.0 sessions, TCP interleaved and UDP RTP/RTCP; `rtsp_msg.c` holds the text parsers (request line, headers, Transport, URL) |
-| `rtp` | H.264 FU-A/STAP-A packetization, PCMA packetization, pacing |
-| `sdp` | Dynamic SDP, SPS/PPS cache, profile-level-id |
+| `rtp` | H.264 FU-A/STAP-A packetization, PCMA 20 ms packetization, per-track sequence/SSRC, pacing |
+| `sdp` | Dynamic SDP, SPS/PPS cache, profile-level-id, PCMA audio track |
 | `http` | HTTP/1.1 listener, health/metrics, ONVIF transport |
 | `onvif` | SOAP dispatch, device/media/PTZ services |
 | `xml` | Bounded XML tokenizer, no DTD/entities, depth limit |
@@ -307,8 +321,21 @@ Rules:
 - Each quality has its own TCP connection and auth ticket; do not assume the
   camera shares one media session across qualities.
 - The 377/477 prelogin is a separate connection and is closed before 301.
-- The optional 6-byte zero ack is consumed before resp401.
-- No "go" wait on LAN; send 303 immediately after resp401.
+- The optional 6-byte zero ack is consumed before resp401; resp401 is exactly
+  32 bytes, and a larger read swallows the start of the media stream.
+- No "go" wait on LAN; send 303 immediately after resp401. The camera may start
+  sending frames before 303 arrives; there is no 303 ack, so resync over any
+  short control packet.
+- Send cmd 301 offset 22 as `0x1000` for app parity. It does **not** gate audio
+  on the tested firmware: `0`, `0x1000`, and `0x1001` all produced 165 audio
+  frames per 10 s on 2026-12-11. Video-only mode must drop type-`0x1a` frames
+  locally; the camera cannot be asked to stop them.
+- The app also sends a 16-byte `0x21` channel-select after 303. It is optional
+  for one-channel operation; the working LAN client omits it.
+- Every media frame carries a 16-byte plaintext header with a global frame ID,
+  media type, rate hint, and a shared 64-bit Unix-epoch-millisecond timestamp.
+  Audio and video timestamps are only a few milliseconds apart; keep that
+  relationship for A/V sync.
 - Auth rejection (`1011`, `1012`, `1018`) backs off for minutes and logs a
   non-retryable classification; network failures use exponential backoff
   (1 s, 2 s, 4 s ... cap 30 s, +/- 20% jitter).
@@ -330,12 +357,17 @@ NEW ─> OPTIONS/DESCRIBE ─> SETUP ─> READY ─> PLAY ─> STREAMING ─> TE
   second track (audio, M5) will be added to the same session.
 - A client is bound to one camera stream at SETUP; the track must be
   `trackID=0` and the camera quality must be configured, else 404.
-- On PLAY, the client waits for the next keyframe: non-keyframes are not
+- On PLAY, the video track waits for the next keyframe: non-keyframes are not
   sent (and not counted as drops) until one arrives. A keyframe that
-  carries no SPS/PPS is preceded by the cached parameter sets.
+  carries no SPS/PPS is preceded by the cached parameter sets. M5 adds audio
+  to the same session; audio starts at the next audio frame and has no keyframe
+  gate. A client that requests only video must not receive audio.
+- M5 keeps per-track sequence number, SSRC, timestamp base, and sender-report
+  state. Audio and video timestamps share the publish clock so A/V sync is
+  preserved.
 - A session is identified by a random 16-character id (`Session:
   <id>;timeout=60`); a request that names another session gets 454.
-- Per session: transport, RTP sequence (random start), SSRC (random),
+- Per session: transport, per-track RTP sequence (random start), SSRC (random),
   last access-unit timestamp, last activity, and last sender report.
 - `RTP-Info` in the PLAY answer names the client's next sequence number
   and the RTP timestamp of the latest access unit published for the
@@ -401,6 +433,8 @@ NEW ─> OPTIONS/DESCRIBE ─> SETUP ─> READY ─> PLAY ─> STREAMING ─> TE
   `write` in a loop without checking `EAGAIN`.
 - Camera read buffer 64 KiB; auth 520/256; prelogin 256/16; media 256/32;
   frame payload capped at 1 MiB per fragment and 8 MiB per assembled frame.
+  Audio payload is 496 bytes on the tested firmware (16-byte header + 480 bytes
+  of A-law); size the audio buffer for at least 1 KiB and reject larger frames.
 - All length arithmetic validated through the checked-arithmetic helper in
   `util` (`v380_util_size_add`: C23 `stdckdint.h` or compiler builtins
   behind the one reviewed conditional). It landed with M4 and the RTSP and
@@ -423,11 +457,16 @@ The normative byte layouts are in `docs/PROTOCOL.md`. Implementation order:
    `random_key || encrypted_password`.
 3. `prelogin`: cmd 377/477 on a separate connection.
 4. `media_login`: cmd 301/401, consume optional 6-byte ack, parse negotiated
-   width/height/FPS/audio.
+   width/height/FPS/audio; send selector `0x1000` for app parity (it does not
+   gate audio; filtering is local).
 5. `stream_start`: cmd 303, 256-byte buffer, token `0x3001`.
-6. `frame`: 12-byte fragment header, assembly by `total/current`, 16-byte media
-   header skip, AES-128-ECB 64/80-byte media decryption, H.264 validation.
-7. `ptz`: 16-byte command frames on the live stream; queue and rate limit.
+6. `frame`: 12-byte fragment header, byte-wise resync, assembly by
+   `total/current`, 16-byte media header parse (type and shared millisecond
+   timestamp), AES-128-ECB 64/80-byte video decryption, H.264 validation, skip
+   `0x5b` and unknown types without disturbing video.
+7. `audio`: type-`0x1a` frames, 16-byte media header, contiguous AES-128-ECB,
+   A-law validation, 20 ms (160-byte) repacketization, timestamp mapping.
+8. `ptz`: 16-byte command frames on the live stream; queue and rate limit.
 
 Protocol implementation must be independent of any prior decoder source. The
 mock camera and unit tests are built from the spec, not from copied code.
@@ -449,8 +488,16 @@ mock camera and unit tests are built from the spec, not from copied code.
   - `key[0..4] = auth_ticket` (LE32).
   - `key[4..12] = 0x618123462c14795c` (LE64).
   - `key[12..16] = 0x82800df0` (LE32).
-- Media payload: skip the 16-byte media header, then AES-128-ECB decrypt 64
+- Media encryption applies only when the auth-response version byte is greater
+  than 30; older firmware is plaintext.
+- Video payload: skip the 16-byte media header, then AES-128-ECB decrypt 64
   bytes of every 80-byte block; the 16 bytes between blocks are not decrypted.
+  Leave a trailing partial 80-byte group untouched.
+- Audio payload: skip the 16-byte media header, then decrypt the remaining bytes
+  as **one contiguous AES-128-ECB run** (no 64/80 stride), rounded down to a
+  whole 16-byte block. The tested frames are 480 bytes = 30 blocks. Using the
+  video stride on audio produces noise; using contiguous mode on video produces
+  undecodable H.264.
 - The one-shot password envelope still allocates an EVP context per call (the
   reviewed rule 3 exception). The media path owns one context per configured
   stream: it is created at startup, re-keyed after each media login without
@@ -469,21 +516,29 @@ mock camera and unit tests are built from the spec, not from copied code.
 
 ### 10.1 Frame assembly
 
-- Read a 12-byte header: magic `0x7f`, type, channel, total u16, current u16,
-  payload length u16, 3 reserved bytes.
+- Read a 12-byte outer header: magic `0x7f`, type, channel, total u16, current
+  u16, payload length u16, 3 reserved bytes.
 - Validate `total` in 1..4096, `current < total`, payload length <= 64 KiB,
   assembled size <= 8 MiB.
 - Fragments of one frame arrive in TCP order; `current` must equal the next
   expected index. A mismatch, a duplicate, or bytes that are not a header drop
-  the partial frame and resynchronize on the next `0x7f`.
+  the partial frame and resynchronize on the next `0x7f`. A `current == 0`
+  fragment also starts a new frame and aborts any partial frame.
 - Drop incomplete frames after 2 s (from the first fragment) and resynchronize.
-- Assemble into a frame object; skip the 16-byte media header; decrypt; validate
-  H.264 Annex-B start codes.
-- Decryption covers complete 80-byte groups only (64 encrypted bytes then 16
-  plaintext bytes); a trailing partial group is plaintext and is left as is.
-  The stride starts after the 16-byte media header.
-- Fragment types other than 0x00/0x01 are assembled and counted but not
-  decoded in v1 (audio arrives in M5); they never block video.
+- Assemble into a frame object and parse the 16-byte plaintext media header:
+  global frame ID, media type, rate hint, and a 64-bit Unix-epoch-millisecond
+  timestamp shared by audio and video. The header appears once at the start of
+  fragment 0; continuation fragments are raw payload.
+- Dispatch by outer type: `0x00`/`0x01` video, `0x1a` audio, `0x5b` discard,
+  unknown/unsupported log and discard. Audio is always single-fragment
+  (`total == 1`) on the tested firmware.
+- Video: decrypt with the 64/80-byte stride, validate H.264 Annex-B start
+  codes, and compute the keyframe flag from the inner/outer type. Decryption
+  covers complete 80-byte groups only (64 encrypted bytes then 16 plaintext
+  bytes); a trailing partial group is plaintext and is left as is. The stride
+  starts after the 16-byte media header.
+- Audio: decrypt contiguously, validate the A-law payload length, and hand the
+  frame to the audio repacketizer. Audio failure must never affect video.
 - Each configured stream owns one 8 MiB assembly buffer (allocated at startup,
   lazily committed) and one reusable AES context.
 - Cache the latest SPS/PPS and keyframe metadata for late RTSP clients.
@@ -496,8 +551,9 @@ mock camera and unit tests are built from the spec, not from copied code.
 - Access unit = one assembled camera frame; marker bit on the last NAL of the
   unit.
 - No transcoding. Pass bytes through unchanged after decryption.
-- H.265 is detected and logged as unsupported in v1; the stream is not
-  exposed. The detector recognizes H.265 VPS/SPS/PPS NAL headers
+- H.265 (outer types `0x18`, `0x28`, `0x29`, `0x5c` on some firmware) is
+  detected and logged as unsupported in v1; the stream is not exposed. The
+  detector recognizes H.265 VPS/SPS/PPS NAL headers
   (nal_unit_type 32..34, layer id 0, temporal_id_plus1 non-zero) before
   H.264 validation, so parameter sets that resemble H.264 NAL types are not
   published either. After the first detection the remaining frames of that
@@ -505,10 +561,31 @@ mock camera and unit tests are built from the spec, not from copied code.
 
 ### 10.3 Audio
 
-- PCMA (G.711 A-law), 8 kHz mono.
-- Parse the camera audio header, extract payload, repacketize to 20 ms
-  (160 bytes) RTP packets; timestamp increments by 160.
-- Audio is optional per config; video-only remains valid.
+- Codec: G.711 A-law (PCMA), 8 kHz, mono, 8-bit. This is confirmed, not guessed:
+  captured type-`0x1a` payloads decrypt to A-law silence on a quiet microphone
+  (`0x55`/`0xd5`, PCM -8/+8). resp401's "audio bits = 16" does not describe the
+  A-law payload width.
+- Frame: outer type `0x1a`, channel 2, `total = 1`, 496-byte payload =
+  16-byte media header + 480 bytes of ciphertext.
+- Header: u32 frame ID, u16 media type `0x001a`, u16 rate hint (13..18), u64
+  Unix-epoch-millisecond timestamp shared with video. Header is plaintext.
+- Crypto: contiguous AES-128-ECB over the 480-byte payload (30 blocks), rounded
+  down to whole blocks. Never use the video 64/80 stride for audio.
+- RTP: payload type 8, clock 8000. Split 480 bytes into three 160-byte (20 ms)
+  packets; the timestamp uses the same publish clock as video (section 11.4)
+  and increments by 160 per packet; marker 0; per-track sequence and SSRC.
+  The camera's shared millisecond timestamp is kept for A/V validation and for
+  the M9 frame-grid decision.
+- Startup: audio starts at the next frame after PLAY; no keyframe gate. Drop at
+  most one pre-PLAY frame.
+- The camera sends audio regardless of cmd 301 offset 22 (tested `0`, `0x1000`,
+  `0x1001`; all identical). Keep sending `0x1000` for app parity, but when
+  `audio = off`, discard type-`0x1a` frames locally and omit the SDP/ONVIF audio
+  track. Video-only remains a fully supported mode and does not depend on
+  camera-side muting.
+- Legacy type `0x16` (20-byte header, reported ADPCM) is logged as unsupported
+  and dropped; video continues. Do not let an unknown audio variant break the
+  camera session.
 
 ### 10.4 Backpressure
 
@@ -516,6 +593,9 @@ mock camera and unit tests are built from the spec, not from copied code.
   pool shared by all clients; the headroom over the 8 MiB frame cap holds
   the RTP/FU-A and interleaved framing), and an access unit is only queued
   whole.
+- M5 keeps audio in a separate bounded queue so a slow audio path cannot crowd
+  out keyframes. Audio packets are dropped before keyframes under backpressure,
+  and the audio queue is capped at a few hundred milliseconds.
 - While a client's queue has stayed non-empty for more than 2 s,
   non-keyframes are dropped and counted; keyframes are still queued.
 - If a client's queue has stayed non-empty for 10 s, it is closed and
@@ -566,10 +646,14 @@ v1 keeps the explicit path.
 
 - H.264: payload 96, `H264/90000`, `packetization-mode=1`; include
   `profile-level-id` and `sprop-parameter-sets` when SPS/PPS are cached.
-- PCMA: payload 8, `PCMA/8000`.
-- `a=control:trackID=0` is the video track (`trackID=1` is reserved for
-  audio, M5); the session carries `a=control:*`.
+- PCMA: payload 8, `a=rtpmap:8 PCMA/8000/1`, `a=ptime:20`.
+- `a=control:trackID=0` is the video track; `trackID=1` is the audio track in
+  M5; the session carries `a=control:*`.
 - `a=range:npt=0-`.
+- Include the audio track when audio is enabled in config and the cmd 301/401
+  handshake succeeded. Do not block DESCRIBE waiting for an audio frame; audio
+  is best-effort and may begin after PLAY. Omit the track entirely when audio
+  is disabled.
 - When SPS/PPS are not cached yet, the DESCRIBE answer is deferred for up
   to 2 s instead of blocking the loop: it is sent as soon as a frame with
   parameter sets is published, or without sprop when the wait runs out.
@@ -580,10 +664,16 @@ v1 keeps the explicit path.
   included) and FU-A fragments beyond it (1386 payload bytes each). Marker
   on the last packet of an access unit. STAP-A is not used: parameter
   sets that a keyframe lacks are sent as two single-NAL packets before it.
-- Timestamp 90 kHz, read from a monotonic microsecond clock when the
-  access unit is published; wraps naturally at 32 bits. Arrival time is
-  kept on purpose: it is right for any camera cadence, never drifts from
-  the wall clock, and gives audio the same clock in M5. FFmpeg's CLI may
+- PCMA: payload type 8, 160-byte packets (20 ms), timestamp increments by 160,
+  marker 0. A 480-byte camera audio frame becomes three packets. Never send one
+  60 ms packet. Audio timestamps use the same monotonic publish clock as video,
+  so A/V sync is preserved; the camera's shared millisecond timestamp is kept
+  for validation and the M9 frame-grid decision.
+- Timestamp 90 kHz for video and 8 kHz for audio, read from a monotonic
+  microsecond clock when the access unit is published; wraps naturally at
+  32 bits. Audio uses the same publish clock so A/V sync is preserved.
+  Arrival time is kept on purpose: it is right for any camera cadence, never
+  drifts from the wall clock. FFmpeg's CLI may
   print `non monotonically increasing dts to muxer` on such a stream: it
   guesses the output frame rate from the first twenty timestamps, on a
   grid of multiples of 1/12 fps, and two frames closer than the guessed
@@ -594,10 +684,12 @@ v1 keeps the explicit path.
   only while the camera really runs at the negotiated frame rate, and
   drifts or judders otherwise (measured 2026-12-11 against the mock); see
   M9 for the decision.
-- Sequence numbers per client, random initial value; SSRC random. Both
-  are drawn at SETUP so that the answer can name the SSRC.
-- RTCP SR every 5 s while playing; RTCP from the client (interleaved or
-  UDP) is accepted, counted, and refreshes the session; BYE on teardown.
+- Sequence numbers per client and per track, random initial value; SSRC random
+  and independent per track. Both are drawn at SETUP so that the answer can
+  name the SSRC.
+- RTCP SR every 5 s while playing, per track; RTCP from the client (interleaved
+  or UDP) is accepted, counted, and refreshes the session; BYE on teardown.
+  Report audio packet/octet counts under its own SSRC.
 - TCP interleaved: `$<channel><length:u16be><packet>`; client frames on
   the data or RTCP channel are consumed and frames larger than 8 KiB are
   skipped in the stream.
@@ -638,11 +730,18 @@ v1 keeps the explicit path.
 - SOAP 1.2 over HTTP POST.
 - Device service: `GetDeviceInformation`, `GetCapabilities`, `GetServices`,
   `GetSystemDateAndTime`.
-- Media service: `GetProfiles`, `GetVideoSources`, `GetStreamUri`.
+- Media service: `GetProfiles`, `GetVideoSources`, `GetAudioSources`,
+  `GetAudioEncoderConfigurations`, `GetAudioEncoderConfiguration`,
+  `GetAudioEncoderConfigurationOptions`, `GetStreamUri`.
 - PTZ service: `GetNodes`, `GetConfigurations`, `GetConfigurationOptions`,
   `ContinuousMove`, `Stop`, `GetStatus`.
 - One media profile per configured camera/quality; `GetStreamUri` returns the
   RTSP URL.
+- When audio is enabled, the profile includes an `AudioSourceConfiguration` and
+  an `AudioEncoderConfiguration` (`G711`/PCMA, 8 kHz, mono, 64 kbit/s) so NVRs
+  discover the second track. When audio is disabled, omit both. Keep the ONVIF
+  profile and the SDP audio track consistent; advertising audio that SDP omits
+  (or the reverse) confuses NVRs.
 - No WS-Security in v1; bind to a trusted network. Optional HTTP Digest later.
 - XML tokenizer limits: depth 32, element length 128, attribute count 16,
   text 4 KiB; reject DTD/entity declarations; no external entities.
@@ -681,21 +780,26 @@ port = 8800
 username = <device-id>
 password_file = /etc/v380-restreamer/front.password
 streams = sd,hd
+audio = on
 
 [camera drive]
 id = <device-id>
 ip = 192.0.2.11
 password_file = /etc/v380-restreamer/drive.password
 streams = hd
+audio = off
 ```
 
 - Unknown keys/sections are errors with file/line.
 - Duplicate camera names or IDs are errors.
 - `id` is decimal, 1..2^32-1; `ip` is an IPv4 literal; `port` is the camera
   LAN command port (1..65535, default 8800); `streams` is a unique
-  subset of `sd,hd`. `stream_mode` is reserved until M6: it is parsed and
-  logged as `stream_mode_reserved`, but both values currently keep every
-  configured stream connected at startup.
+  subset of `sd,hd`; `audio` is `on` or `off` (default `on`, M5). With
+  `audio = off`, still send selector `0x1000` (the camera ignores it), discard
+  type-`0x1a` frames locally, and omit the PCMA track from SDP and ONVIF.
+  `stream_mode` is reserved until M6: it is parsed and logged as
+  `stream_mode_reserved`, but both values currently keep every configured
+  stream connected at startup.
 - Password file: first line, trimmed CR/LF, 1..48 bytes, no NUL; must be a
   regular file with no permission bits for group or other (for example mode
   0600 or 0400).
@@ -730,7 +834,8 @@ v380-restreamer --help
   shared pool of 1024 x 64 KiB, 64 MiB in total). The extra MiB over the
   frame cap holds the RTP/FU-A and interleaved framing of a maximum-size
   access unit.
-- Max frame: 8 MiB; max fragment: 64 KiB.
+- Max frame: 8 MiB; max fragment: 64 KiB; max audio payload: 1 KiB (496 bytes
+  observed).
 
 ---
 
@@ -768,8 +873,9 @@ ts=... level=info component=rtsp client=... event=play path=/cam/front/hd
 ```
 
 - No secrets, no raw payloads.
-- Counters: connects, auth failures by code, reconnects, frames, dropped frames,
-  clients, RTSP requests, PTZ commands, malformed packets.
+- Counters: connects, auth failures by code, reconnects, video frames, audio
+  frames, dropped video/audio packets, clients, RTSP requests, PTZ commands,
+  malformed packets, unsupported audio variants.
 - `/metrics` exposes Prometheus text; labels are camera names, never IDs.
 - Rate-limit repetitive errors (e.g., one line per state change, summary every
   30 s).
@@ -1006,15 +1112,24 @@ clean neighbours are not.
 - Auth packet builder/parser: fields, results 1001/1011/1012/1018, short reads.
 - 377/477, 301/401, 303 builders/parsers; optional 6-byte ack.
 - Frame parser: fragment assembly, missing/duplicate/out-of-order, max sizes,
-  resync, timeout.
-- Media decryption: synthetic 80-byte blocks; known AES vector; 16-byte header
-  skip; trailing partial-group behavior; damaged-frame behavior (ECB has no
-  integrity check, so corruption surfaces as H.264 validation failures when it
-  breaks framing, or as decoder artifacts otherwise).
+  byte-wise resync, `0x5b`/unknown-type skip, timeout.
+- Media header: frame ID/type/rate, 64-bit epoch-millisecond timestamp, same
+  clock for audio and video, consecutive IDs across tracks.
+- Media decryption: synthetic 80-byte blocks; known AES vector; video 64/80
+  stride; 16-byte media header skip; trailing partial-group behavior;
+  damaged-frame behavior (ECB has no integrity check, so corruption surfaces as
+  H.264 validation failures when it breaks framing, or as decoder artifacts
+  otherwise).
+- Audio parsing: type `0x1a`, 496-byte payload, 16-byte header, 480-byte
+  payload, A-law silence (`0x55`/`0xd5`) vector, contiguous AES-128-ECB,
+  malformed/short/non-block lengths, `0x16` unsupported path.
+- Audio RTP: 480 bytes -> 3x160, timestamp +160 per packet on the shared
+  publish clock, payload type 8, marker 0, sequence wrap, independent SSRC.
 - H.264 validation: start codes, NAL types, SPS/PPS, keyframe detection.
 - RTSP parser: methods, headers, CSeq, Session, Transport, interleaved frames,
   malformed/oversized requests.
-- SDP generation: H.264/PCMA, sprop, profile-level-id.
+- SDP generation: H.264 + PCMA, sprop, profile-level-id, audio present only when
+  enabled.
 - RTP: FU-A boundaries, marker, sequence wrap, timestamp wrap.
 - HTTP/XML: parser limits, SOAP dispatch, PTZ mapping.
 
@@ -1026,10 +1141,17 @@ clean neighbours are not.
   partial writes; delayed responses; EOF mid-frame; malformed lengths; repeated
   reconnects; two cameras in parallel; a camera that closes before reading the
   request; two parallel streams.
+- Audio scenarios: cmd 301 selector `0`/`0x1000` both ignored for gating (mock
+  camera always sends audio, matching the real device); interleaved type-`0x1a`
+  frames; A-law silence and tone; 480-byte frames; malformed/short audio;
+  `0x16`/unsupported variant; audio stops mid-session without breaking video.
 - Synthetic H.264 fixtures: SPS/PPS/IDR/P frames with Annex-B start codes; no
-  real camera data.
+  real camera data. Synthetic audio: A-law silence and a generated tone, never
+  captured microphone data.
 - Integration test starts the service with a temporary config, connects an
-  in-tree RTSP test client, checks SDP/RTP/teardown, and asserts logs/stats.
+  in-tree RTSP test client, checks SDP/RTP for both tracks, A/V timestamp
+  continuity, teardown, and logs/stats. Also run once with `audio = off` and
+  assert a single video track.
 
 ### Fault injection
 
@@ -1041,13 +1163,17 @@ clean neighbours are not.
 
 ### Fuzzing
 
-- `fuzz_frame`, `fuzz_rtsp`, `fuzz_http`, `fuzz_xml`, `fuzz_config` harnesses.
+- `fuzz_frame`, `fuzz_audio`, `fuzz_rtsp`, `fuzz_http`, `fuzz_xml`,
+  `fuzz_config` harnesses.
 - Corpus in `tests/fuzz/corpus`; run 10 minutes per PR, longer nightly.
 - No crashes, no sanitizer reports, no timeouts.
 
 ### Real-camera acceptance (manual)
 
-- One short session per quality; `ffprobe` and VLC.
+- One short session per quality; `ffprobe` and VLC. Assert two tracks: H.264 and
+  PCMA 8 kHz mono; `audio = off` must expose only video by dropping type-`0x1a`
+  locally. The camera sends audio with selector `0` too, so do not use the
+  selector as an on/off test. Check A/V alignment over a few minutes.
 - Parallel SD+HD test (short; camera may limit sessions).
 - Reconnect test: unplug network/restart camera, verify service recovers.
 - PTZ test only if the model advertises motors; small movement then stop.
@@ -1055,8 +1181,8 @@ clean neighbours are not.
 
 ### Soak
 
-- 24 h against mock camera with 4 cameras x 2 streams and 8 clients; RSS/CPU/fd
-  stable; no leaks.
+- 24 h against mock camera with 4 cameras x 2 streams, audio enabled, and 8
+  clients; RSS/CPU/fd stable; no leaks; audio/video queues bounded.
 - 1 h real camera (or as camera tolerates); no service restart.
 
 ---
@@ -1127,8 +1253,13 @@ clean neighbours are not.
 
 ### M5 - Audio
 
-- PCMA extraction/repacketization, RTP payload 8, SDP, timestamps.
-- Exit: audio plays in ffmpeg/VLC; video-only config works.
+- Type-`0x1a` parsing, 16-byte media header, contiguous AES-128-ECB, A-law
+  validation, 20 ms repacketization, PCMA RTP payload 8, SDP audio track,
+  shared publish-clock timestamps, `audio = on|off`.
+- Exit: `ffprobe` shows H.264 + PCMA 8 kHz mono; audio plays in ffmpeg/VLC and
+  stays aligned with video; `audio = off` produces a valid video-only stream by
+  dropping type-`0x1a` locally; malformed/`0x16` audio drops without affecting
+  video; ASan clean.
 
 ### M6 - Multi-camera and parallel streams
 
@@ -1139,9 +1270,11 @@ clean neighbours are not.
 
 ### M7 - HTTP/ONVIF/PTZ
 
-- HTTP server, health/metrics, XML tokenizer, ONVIF device/media/PTZ, PTZ queue.
-- Exit: ONVIF GetProfiles/GetStreamUri; ContinuousMove/Stop reaches mock;
-  malformed XML rejected; PTZ rate limit.
+- HTTP server, health/metrics, XML tokenizer, ONVIF device/media/PTZ, PTZ queue,
+  audio source/encoder configurations.
+- Exit: ONVIF GetProfiles/GetStreamUri and audio configurations; PCMA track
+  matches the SDP; ContinuousMove/Stop reaches mock; malformed XML rejected;
+  PTZ rate limit.
 
 ### M8 - Hardening and packaging
 
@@ -1151,7 +1284,8 @@ clean neighbours are not.
 
 ### M9 - Real-camera acceptance and v1.0
 
-- Short real-camera tests, reconnect, parallel, PTZ if supported.
+- Short real-camera tests, reconnect, parallel, audio on/off, PTZ and
+  light/IR controls if supported.
 - Timestamp decision (2026-12-11): prefer frame-grid timestamps. Measure
   the camera's RTP interval distribution against `90000 / fps`. Whenever
   the cadence is regular at the negotiated rate, snap RTP timestamps to
@@ -1160,8 +1294,8 @@ clean neighbours are not.
   strictly-increasing guard on published timestamps (never one at or below
   the stream's previous timestamp): it matters only for frames completed
   within one 90 kHz tick of their predecessor, as after a catch-up burst.
-- Exit: 1 h session stable; reconnect after camera reset; no leaks; tag
-  `v1.0.0`.
+- Exit: 1 h session stable with H.264 + PCMA and aligned A/V; audio-disabled
+  mode works; reconnect after camera reset; no leaks; tag `v1.0.0`.
 
 ---
 
@@ -1172,7 +1306,10 @@ clean neighbours are not.
 | Firmware variants differ in fields | Auth/media failure | Version/capability logging, conservative parser, mock scenarios, real-device acceptance |
 | Password envelope variants | Auth failure | Spec test vectors, packet-capture validation, explicit error codes |
 | Camera limits concurrent sessions | Parallel SD+HD fails | Per-stream reconnect/backoff, config to disable one quality, document limits |
-| Media header/fragment variants | Garbled video | Strict parser, start-code validation, resync, capture-driven tests |
+| Media header/fragment variants | Garbled video | Strict parser, start-code validation, byte-wise resync, capture-driven tests |
+| Audio frame variants (`0x1a` vs `0x16`, A-law vs ADPCM) | No/garbled audio | Detect by type, log unsupported, keep video; config hook for later codec |
+| Audio/video clock disagreement | A/V drift | Shared publish clock for RTP; camera media timestamp kept for validation |
+| cmd 301 selector assumed to gate audio | Cannot get video-only from the camera | Tested `0`/`0x1000`/`0x1001`: all stream audio; drop type `0x1a` locally for `audio = off` |
 | H.265 cameras | No video | Detect and log unsupported; H.265 in a later milestone |
 | PTZ model differences | PTZ no-op/failure | Capability-driven ONVIF advertisement, conservative tests |
 | RTSP client quirks | No playback | Test ffmpeg/VLC/Frigate; TCP interleaved and UDP; standard SDP |
@@ -1186,9 +1323,18 @@ Open questions to resolve before M9 (real-camera acceptance):
 - Exact password envelope across firmware versions; add more device captures.
 - Frame cadence and jitter against the negotiated frame rate; it decides
   whether frame-grid timestamps are possible (M9 prefers them).
-- Whether all models use the 16-byte media header and 64/80 pattern.
-- Audio frame header variants and whether PCMA is always available.
-- Camera maximum parallel sessions and long-term behavior.
+- Whether all models use the 16-byte media header and the 64/80 video pattern.
+- Audio on the tested v31 firmware is confirmed: type `0x1a`, PCMA 8 kHz mono,
+  60 ms/480-byte frames, contiguous AES-128-ECB, shared epoch-ms timestamp.
+  cmd 301 offset 22 does not gate audio (`0`, `0x1000`, `0x1001` all identical
+  on 2026-12-11); what it actually controls, if anything, is unknown.
+  Remaining: whether other firmware uses `0x16`/ADPCM, and whether the frame
+  size is always 60 ms across models.
+- Whether audio is always A-law when the resp401 audio frequency code is 0; add
+  a second model capture.
+- Meaning of the optional `0x21` channel-select and `0x5b` frames on multi-lens
+  or newer firmware.
+- Camera maximum parallel sessions and long-term behavior, including audio.
 - PTZ zoom support and command mapping for other models.
 - Whether `--channel`/multi-lens uses a different LAN command; v1 targets one
   channel.
@@ -1263,7 +1409,9 @@ WantedBy=multi-user.target
 - Power-of-Ten rules (§16.1) hold across service code, verified in review
   and by the `coding-rules` gate in CI.
 - 4 cameras x SD+HD supported; 8 RTSP clients; 24 h mock soak; 1 h real camera.
-- Auth, prelogin, media login, 303, frame assembly, decryption, H.264 RTSP, PCMA.
+- Auth, prelogin, media login, 303, frame assembly, media header, video 64/80
+  decryption, H.264 RTSP, audio type `0x1a` contiguous decryption, PCMA 20 ms
+  packetization, and A/V sync from the shared publish clock.
 - Reconnect/backoff works through camera resets and network loss.
 - ONVIF GetProfiles/GetStreamUri and PTZ ContinuousMove/Stop.
 - No credentials in argv/logs; systemd sandbox; config validation.
@@ -1278,10 +1426,10 @@ WantedBy=multi-user.target
 ## Appendix A - Module/data flow summary
 
 ```
-config -> camera[] -> camera_stream[] -> frame_bus -> rtsp_client[]
-                          |                  |
-                          +-> ptz_queue      +-> metrics
-                          +-> stats
+config -> camera[] -> camera_stream[] -> frame_bus (video+audio) -> rtsp_client[]
+                          |                        |
+                          +-> ptz_queue            +-> metrics
+                          +-> stats                +-> keyframe/param-set cache
 ```
 
 ## Appendix B - Independence from existing implementations

@@ -2,8 +2,8 @@
 
 A clean-room, pure C23 Linux service for V380 cameras over the local network.
 It will authenticate directly to the camera on TCP 8800 and republish H.264
-video and PCM A-law audio over RTSP, with optional ONVIF and PTZ, without using
-the vendor cloud.
+video and G.711 A-law (PCMA) audio over RTSP, with optional ONVIF and PTZ,
+without using the vendor cloud.
 
 ## Status
 
@@ -25,7 +25,10 @@ clients. Malformed fragments and requests are dropped and resynchronized;
 clang libFuzzer harnesses in `tests/fuzz` cover the frame and RTSP
 parsers.
 
-Next: M5 (audio: PCMA extraction, RTP payload 8, SDP, timestamps).
+Next: M5 (audio). The protocol is specified: type `0x1a` PCMA 8 kHz mono in
+60 ms frames, contiguous AES-128-ECB, 20 ms RTP packets, SDP/ONVIF audio
+tracks. The camera ignores the cmd 301 audio selector, so `audio = off` drops
+type-`0x1a` frames locally.
 See `PLAN.md` for the milestone plan and section 16.1 for the coding rules.
 
 ## Streams
@@ -56,9 +59,9 @@ connection and the service reconnects; see the header of
 ## Planned capabilities
 
 - Direct LAN operation, no cloud or Internet dependency
-- SD 640x360 and HD 1280x720 streams at 20 fps
+- SD 640x360 and HD 1280x720 streams (20 fps negotiated; ~16.7 fps measured)
 - Multiple cameras and parallel SD+HD streams
-- RTSP (TCP interleaved and UDP), H.264 + PCMA
+- RTSP (TCP interleaved and UDP), H.264 + PCMA (G.711 A-law, 8 kHz mono)
 - Bounded reconnect/backoff and client backpressure
 - Optional ONVIF device/media/PTZ endpoints
 - Strict config validation and secret handling

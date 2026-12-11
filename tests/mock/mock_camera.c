@@ -505,13 +505,13 @@ static int send_audio_frame(int fd, const uint8_t key[V380_CRYPTO_MEDIA_KEY_LEN]
                                 MEDIA_HEADER_SIZE + sizeof(enc));
 }
 
-/* Encrypts 64 of every 80 payload bytes (PROTOCOL.md section 7); a trailing
- * partial group stays in the clear, matching the decoder. */
+/* Encrypts 64 of every 80 payload bytes (PROTOCOL.md section 7), including a
+ * trailing 64-byte block when 64..79 bytes remain. */
 static int encrypt_frame_payload(uint8_t *payload, size_t len,
                                  const uint8_t key[V380_CRYPTO_MEDIA_KEY_LEN])
 {
     uint8_t enc[V380_CRYPTO_MEDIA_BLOCK];
-    for (size_t off = 0; (off + V380_CRYPTO_MEDIA_STRIDE) <= len;
+    for (size_t off = 0; (off + V380_CRYPTO_MEDIA_BLOCK) <= len;
          off += V380_CRYPTO_MEDIA_STRIDE) {
         if (v380_crypto_aes128_ecb_encrypt(key, payload + off,
                                            V380_CRYPTO_MEDIA_BLOCK, enc) !=

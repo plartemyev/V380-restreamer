@@ -273,6 +273,24 @@ static int media_decrypt_strided(void)
           V380_CRYPTO_OK);
     CHECK(memcmp(buf, plain, sizeof(plain)) == 0);
 
+    /* Trailing partial group of 64..79 bytes has its first 64 bytes encrypted
+     * and the remaining 0..15 bytes in the clear. */
+    uint8_t tail_plain[80 + 70];
+    uint8_t tail_buf[sizeof(tail_plain)];
+    for (size_t i = 0; i < sizeof(tail_plain); i++) {
+        tail_plain[i] = (uint8_t)(i * 3u + 1u);
+    }
+    (void)memcpy(tail_buf, tail_plain, sizeof(tail_plain));
+    CHECK(v380_crypto_aes128_ecb_encrypt(key2, tail_plain, 64u, enc) ==
+          V380_CRYPTO_OK);
+    (void)memcpy(tail_buf, enc, sizeof(enc));
+    CHECK(v380_crypto_aes128_ecb_encrypt(key2, tail_plain + 80u, 64u, enc) ==
+          V380_CRYPTO_OK);
+    (void)memcpy(tail_buf + 80u, enc, sizeof(enc));
+    CHECK(v380_crypto_ecb_decrypt_strided(ecb, tail_buf, sizeof(tail_buf)) ==
+          V380_CRYPTO_OK);
+    CHECK(memcmp(tail_buf, tail_plain, sizeof(tail_plain)) == 0);
+
     CHECK(v380_crypto_ecb_decrypt_strided(ecb, buf, 0u) == V380_CRYPTO_OK);
     CHECK(v380_crypto_ecb_decrypt_strided(NULL, buf, 80u) ==
           V380_CRYPTO_E_PARAM);

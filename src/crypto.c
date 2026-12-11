@@ -260,6 +260,10 @@ v380_crypto_err v380_crypto_ecb_decrypt_strided(v380_crypto_ecb *ecb,
         return V380_CRYPTO_E_STATE;
     }
     size_t groups = len / (size_t)V380_CRYPTO_MEDIA_STRIDE;
+    if ((len % (size_t)V380_CRYPTO_MEDIA_STRIDE) >=
+        (size_t)V380_CRYPTO_MEDIA_BLOCK) {
+        groups++;
+    }
     size_t done = 0;
     /* Each iteration handles at least one complete 80-byte group, so the
      * explicit cap makes the loop statically bounded (rule 2). */

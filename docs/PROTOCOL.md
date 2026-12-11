@@ -361,11 +361,13 @@ key[12..16] = 0x82800df0 (LE32)
 ```
 
 Video payload (after the 16-byte media header) uses a **64/80-byte stride**:
-process the payload in 80-byte groups. For each group, AES-128-ECB decrypt the
-first 64 bytes as four 16-byte blocks, leave the following 16 bytes untouched,
-and advance by 80. Only complete 80-byte groups are encrypted; a trailing
-partial group is left in the clear and must not be decrypted. Captured video
-frames are not always a multiple of 80 bytes.
+process the payload in 80-byte steps starting at offset `0`. Whenever at least
+64 bytes remain (`off + 64 <= len`), AES-128-ECB decrypt the 64 bytes as four
+16-byte blocks, leave any following 16 bytes untouched, and advance by 80. A
+trailing partial group of fewer than 64 bytes is left in the clear; a trailing
+group of 64..79 bytes has its first 64 bytes encrypted and the remaining
+`0..15` bytes in the clear. Captured video frames are not always a multiple of
+80 bytes.
 
 Audio payload uses **contiguous AES-128-ECB**, not the 64/80 stride. See §8.
 

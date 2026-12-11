@@ -138,6 +138,7 @@ static void decode_caps(const uint8_t block[V380_AUTH_CAPS_LEN],
     caps->ptz_type2 = block[18];
     caps->channels = 0;
     caps->audio = false;
+    caps->video = false;
     caps->speak = false;
     caps->ptz = false;
     caps->reverse = false;
@@ -163,7 +164,9 @@ v380_auth_err v380_auth_parse_response(const uint8_t in[V380_AUTH_RESP_SIZE],
     out->camera_type = in[22];
     out->vendor = v380_rd_le16(in + 23);
     out->domain_exists = in[25] != 0;
-    (void)memcpy(out->domain, in + 26, V380_AUTH_DOMAIN_LEN);
+    /* Offset 26 is reserved (0); the 32-byte domain spans offsets 27..58
+     * (docs/PROTOCOL.md section 3.2). */
+    (void)memcpy(out->domain, in + 27, V380_AUTH_DOMAIN_LEN);
     out->domain[V380_AUTH_DOMAIN_LEN] = '\0';
     out->device_id = v380_rd_le32(in + 59);
     v380_auth_caps caps;
@@ -171,6 +174,7 @@ v380_auth_err v380_auth_parse_response(const uint8_t in[V380_AUTH_RESP_SIZE],
     decode_caps(in + 71, &caps);
     caps.channels = in[63];
     caps.audio = in[64] != 0;
+    caps.video = in[65] != 0;
     caps.speak = in[66] != 0;
     caps.ptz = in[67] != 0;
     caps.reverse = in[68] != 0;

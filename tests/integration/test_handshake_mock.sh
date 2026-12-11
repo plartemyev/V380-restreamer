@@ -139,6 +139,9 @@ check_no_secrets() {
     if grep -qE 'ticket=|envelope=|session=' "$base/svc.log"; then
         fail "ticket, session, or envelope material logged"
     fi
+    if grep -q 'event=assert_failed' "$base/svc.log"; then
+        fail "service raised an assertion failure: $(grep 'event=assert_failed' "$base/svc.log" | head -n 1)"
+    fi
 }
 
 check_mock_protocol() { # fails when the mock saw a protocol violation
@@ -181,6 +184,41 @@ check_no_frame_errors
 check_mock_protocol
 grep -q '^media_done quality=1' "$base/mock.out" ||
     fail "mock did not validate the cmd 303 stream start"
+check_no_secrets
+stop_svc
+stop_mock
+
+# --- scenario: early media and 0x5b control frame before cmd 303 -------------
+
+start_mock 0 earlymedia
+write_conf "$mock_port" sd
+start_svc
+wait_log 'event=stream_up camera=front stream=sd width=640 height=360 fps=20'
+wait_log 'event=h264_ready camera=front stream=sd profile_level_id=0x42c00c'
+if grep -q 'media_extra_bytes' "$base/svc.log"; then
+    fail "early media after resp401 triggered media_extra_bytes"
+fi
+check_no_frame_errors
+check_mock_protocol
+wait_mock '^frames_done quality=0'
+check_no_secrets
+stop_svc
+stop_mock
+
+# --- scenario: legacy v30 plaintext video and audio --------------------------
+
+start_mock 0 v30
+write_conf "$mock_port" sd
+start_svc
+wait_log 'event=auth_ok camera=front stream=sd version=30'
+wait_log 'event=h264_ready camera=front stream=sd profile_level_id=0x42c00c'
+wait_log 'event=audio_ready camera=front stream=sd bytes=480 packets=3'
+check_no_frame_errors
+if grep -q 'event=audio_dropped' "$base/svc.log"; then
+    fail "plaintext v30 audio triggered audio_dropped"
+fi
+check_mock_protocol
+wait_mock '^frames_done quality=0'
 check_no_secrets
 stop_svc
 stop_mock

@@ -58,4 +58,12 @@ typedef struct {
                                                uint8_t *data, size_t len,
                                                v380_audio_frame *out);
 
+/* Decodes one unencrypted type-0x1a frame for legacy plaintext firmware
+ * (auth device_version <= 30, docs/PROTOCOL.md section 7.3). Validates frame
+ * bounds, parses the 16-byte media header, and publishes whole 20 ms packets
+ * without decryption. */
+[[nodiscard]] v380_audio_err v380_audio_decode_plain(const uint8_t *data,
+                                                     size_t len,
+                                                     v380_audio_frame *out);
+
 #endif /* V380_AUDIO_H */

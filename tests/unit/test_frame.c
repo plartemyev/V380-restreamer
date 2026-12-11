@@ -167,6 +167,66 @@ static int parser_resync_garbage(void)
     return 0;
 }
 
+/* Byte-wise resync across 0x1f/0x6f control bytes and a stray 0x7f that sits
+ * less than 12 bytes before a real frame header (docs/PROTOCOL.md 7.1): an
+ * unparsable 12-byte candidate must not swallow the real 0x7f inside it. */
+static int parser_resync_bytewise(void)
+{
+    static uint8_t buf[256];
+    uint8_t stream[128];
+    const uint8_t payload[4] = {0x41, 0x42, 0x43, 0x44};
+    /* 0x1f, 0x6f control bytes, then a stray 0x7f with total=0 only 5 bytes
+     * ahead of the real 0x7f header. */
+    static const uint8_t prefix[] = {0x1fu, 0x6fu, 0x7fu, 0x00u,
+                                     0x00u, 0x00u, 0x00u};
+    (void)memcpy(stream, prefix, sizeof(prefix));
+    size_t n = sizeof(prefix) + put_fragment(stream + sizeof(prefix),
+                                             V380_FRAME_TYPE_I, 1u, 0u, payload,
+                                             (uint16_t)sizeof(payload));
+
+    /* Whole-batch feed. */
+    v380_frame_parser p;
+    v380_frame_parser_init(&p, buf, sizeof(buf));
+    v380_frame fr;
+    size_t used = 0;
+    CHECK(v380_frame_feed(&p, stream, n, 0u, &used, &fr) == V380_FRAME_OK);
+    CHECK(used == n);
+    CHECK(fr.len == sizeof(payload));
+    CHECK(memcmp(fr.data, payload, sizeof(payload)) == 0);
+    CHECK(p.completed == 1u);
+    CHECK(p.malformed >= 2u);
+
+    /* Same resync fed one byte at a time with consecutive stray 0x7f bytes
+     * whose candidate windows have invalid total=0 before the real header. */
+    static const uint8_t prefix2[] = {0x1fu, 0x6fu, 0x7fu, 0x7fu,
+                                      0x00u, 0x00u, 0x00u};
+    uint8_t stream2[128];
+    (void)memcpy(stream2, prefix2, sizeof(prefix2));
+    size_t n2 = sizeof(prefix2) + put_fragment(stream2 + sizeof(prefix2),
+                                               V380_FRAME_TYPE_P, 1u, 0u,
+                                               payload,
+                                               (uint16_t)sizeof(payload));
+    v380_frame_parser_init(&p, buf, sizeof(buf));
+    bool complete = false;
+    for (size_t i = 0; i < n2; i++) {
+        used = 0;
+        v380_frame_err rc =
+            v380_frame_feed(&p, stream2 + i, 1u, (uint64_t)i, &used, &fr);
+        CHECK(used == 1u);
+        if (rc == V380_FRAME_OK) {
+            CHECK(i + 1u == n2);
+            complete = true;
+        } else {
+            CHECK(rc == V380_FRAME_NEED_MORE);
+        }
+    }
+    CHECK(complete);
+    CHECK(fr.len == sizeof(payload));
+    CHECK(memcmp(fr.data, payload, sizeof(payload)) == 0);
+    CHECK(p.completed == 1u);
+    return 0;
+}
+
 /* total outside 1..4096 and current >= total are rejected. */
 static int parser_rejects_bad_fields(void)
 {
@@ -579,6 +639,7 @@ int main(void)
     RUN(parser_two_frames_one_batch);
     RUN(parser_sequence_mismatch);
     RUN(parser_resync_garbage);
+    RUN(parser_resync_bytewise);
     RUN(parser_rejects_bad_fields);
     RUN(parser_rejects_oversize);
     RUN(parser_split_header);

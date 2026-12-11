@@ -148,12 +148,12 @@ static void build_response(uint8_t *r, uint32_t result)
     r[22] = 8u;
     v380_wr_le16(r + 23, 0x1234u);
     r[25] = 1u;
-    (void)memcpy(r + 26, "domain.example", 14);
-    r[58] = 0x55u;
+    r[26] = 0x55u; /* reserved byte: must not shift or pollute domain */
+    (void)memcpy(r + 27, "domain.example", 14);
     v380_wr_le32(r + 59, 12345u);
     r[63] = 2u; /* channels */
     r[64] = 1u; /* audio */
-    r[65] = 0;
+    r[65] = 1u; /* video */
     r[66] = 1u; /* speak */
     r[67] = 1u; /* ptz */
     r[68] = 1u; /* reverse */
@@ -193,6 +193,7 @@ static int response_parse(void)
     CHECK(resp.device_id == 12345u);
     CHECK(resp.caps.channels == 2u);
     CHECK(resp.caps.audio);
+    CHECK(resp.caps.video);
     CHECK(resp.caps.speak);
     CHECK(resp.caps.ptz);
     CHECK(resp.caps.reverse);
@@ -218,13 +219,18 @@ static int response_parse(void)
     CHECK(v380_auth_parse_response(NULL, &resp) == V380_AUTH_E_PARAM);
     CHECK(v380_auth_parse_response(r, NULL) == V380_AUTH_E_PARAM);
 
-    /* A domain of exactly 32 bytes is copied and NUL-terminated. */
+    /* A domain of exactly 32 bytes spans offsets 27..58 (adjacent to
+     * device_id at 59) and is NUL-terminated. */
     build_response(r, V380_AUTH_RESULT_OK);
+    r[26] = 0u;
     for (size_t i = 0; i < V380_AUTH_DOMAIN_LEN; i++) {
-        r[26 + i] = 'd';
+        r[27 + i] = 'd';
     }
+    r[58] = 'z';
     CHECK(v380_auth_parse_response(r, &resp) == V380_AUTH_E_OK);
     CHECK(strlen(resp.domain) == V380_AUTH_DOMAIN_LEN);
+    CHECK(resp.domain[31] == 'z');
+    CHECK(resp.device_id == 12345u);
     return 0;
 }
 

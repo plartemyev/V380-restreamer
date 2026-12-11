@@ -132,10 +132,43 @@ static int decode_boundaries_and_errors(void)
     return 0;
 }
 
+/* Legacy plaintext firmware (device_version <= 30, docs/PROTOCOL.md 7.3):
+ * audio payload behind the 16-byte media header is unencrypted A-law. */
+static int decode_plaintext_frame(void)
+{
+    uint8_t frame[V380_FRAME_MEDIA_HEADER_SIZE + 480u + 13u];
+    const uint64_t ts = UINT64_C(1700000999888);
+    write_header(frame, 77u, V380_FRAME_TYPE_AUDIO, 16u, ts);
+    for (size_t i = 0; i < 480u + 13u; i++) {
+        frame[V380_FRAME_MEDIA_HEADER_SIZE + i] = (uint8_t)(0x55u ^ (i & 0x80u));
+    }
+    v380_audio_frame out;
+    CHECK(v380_audio_decode_plain(NULL, sizeof(frame), &out) ==
+          V380_AUDIO_E_PARAM);
+    CHECK(v380_audio_decode_plain(frame, sizeof(frame), NULL) ==
+          V380_AUDIO_E_PARAM);
+    CHECK(v380_audio_decode_plain(frame, V380_AUDIO_FRAME_MIN - 1u, &out) ==
+          V380_AUDIO_E_MALFORMED);
+    CHECK(v380_audio_decode_plain(frame, V380_AUDIO_FRAME_MAX + 1u, &out) ==
+          V380_AUDIO_E_OVERSIZE);
+    CHECK(v380_audio_decode_plain(frame, sizeof(frame), &out) == V380_AUDIO_OK);
+    CHECK(out.packets == 3u);
+    CHECK(out.data == frame + V380_FRAME_MEDIA_HEADER_SIZE);
+    CHECK(out.header.frame_id == 77u);
+    CHECK(out.header.media_type == V380_FRAME_TYPE_AUDIO);
+    CHECK(out.header.rate_hint == 16u);
+    CHECK(out.header.timestamp_ms == ts);
+    for (size_t i = 0; i < 480u; i++) {
+        CHECK(out.data[i] == (uint8_t)(0x55u ^ (i & 0x80u)));
+    }
+    return 0;
+}
+
 int main(void)
 {
     RUN(decode_standard_frame);
     RUN(decode_drops_partial_tails);
     RUN(decode_boundaries_and_errors);
+    RUN(decode_plaintext_frame);
     return test_report();
 }

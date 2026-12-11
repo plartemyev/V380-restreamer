@@ -28,6 +28,9 @@
 #define V380_AUTH_RESULT_BAD_USER 1011u
 #define V380_AUTH_RESULT_BAD_PASSWORD 1012u
 #define V380_AUTH_RESULT_BAD_DEVICE 1018u
+/* Media encryption applies only when device_version > 30; version 30 and older
+ * send plaintext media payloads (docs/PROTOCOL.md section 7.3). */
+#define V380_AUTH_PLAINTEXT_VERSION_MAX 30u
 
 typedef enum {
     V380_AUTH_E_OK = 0,
@@ -39,6 +42,7 @@ typedef enum {
 typedef struct {
     uint8_t channels;
     bool audio;
+    bool video;
     bool speak;
     bool ptz;
     bool reverse;

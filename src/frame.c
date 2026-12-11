@@ -179,6 +179,28 @@ static v380_frame_err frame_complete(v380_frame_parser *p, size_t pos,
     return V380_FRAME_OK;
 }
 
+/* Scans bytes 1..11 of an unparsable 12-byte candidate header for the next
+ * 0x7f so a stray magic byte inside control/garbage data cannot swallow a
+ * real header that began within 11 bytes of it (docs/PROTOCOL.md 7.1). */
+static void resync_rejected_header(v380_frame_parser *p,
+                                   const uint8_t hdr[V380_FRAME_HEADER_SIZE],
+                                   uint64_t now_ms)
+{
+    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(hdr != NULL)) {
+        return;
+    }
+    const uint8_t *next = memchr(hdr + 1u, V380_FRAME_MAGIC,
+                                 (size_t)V380_FRAME_HEADER_SIZE - 1u);
+    if (next == NULL) {
+        return;
+    }
+    size_t off = (size_t)(next - hdr);
+    size_t rem = (size_t)V380_FRAME_HEADER_SIZE - off;
+    (void)memcpy(p->hdr, next, rem);
+    p->hdr_len = (uint8_t)rem;
+    p->started_ms = now_ms;
+}
+
 /* Applies one fully staged 12-byte header: continues the active frame,
  * starts a new one, or skips the fragment. Returns true when the frame is
  * complete right away (the final fragment carried no payload). */
@@ -195,8 +217,11 @@ static bool accept_header(v380_frame_parser *p, uint64_t now_ms)
     uint8_t channel = p->hdr[2u];
     p->hdr_len = 0;
     if (!fields_valid(total, current)) {
+        uint8_t saved[V380_FRAME_HEADER_SIZE];
+        (void)memcpy(saved, p->hdr, sizeof(saved));
         p->malformed++;
         drop_partial(p);
+        resync_rejected_header(p, saved, now_ms);
         return false;
     }
     bool continuation = p->active && (total == p->total) &&

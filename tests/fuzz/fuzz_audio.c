@@ -33,6 +33,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     v380_media_header hdr;
     (void)v380_frame_media_header(fuzz_buf, n, &hdr);
     (void)v380_frame_kind_of(fuzz_buf[0]);
+    v380_audio_frame plain_frame;
+    (void)v380_audio_decode_plain(fuzz_buf, n, &plain_frame);
 
     uint8_t key[V380_CRYPTO_MEDIA_KEY_LEN];
     v380_crypto_ecb *ecb = v380_crypto_ecb_new();

@@ -147,6 +147,27 @@ static const char *timeout_reason(v380_cam_state state)
     }
 }
 
+/* Media payloads are encrypted only for firmware version > 30; version 30 and
+ * older send plaintext (docs/PROTOCOL.md section 7.3). */
+static bool media_encrypted(const v380_camera_stream *st)
+{
+    if (!V380_ASSERT(st != NULL)) {
+        return true;
+    }
+    return st->device_version > (uint8_t)V380_AUTH_PLAINTEXT_VERSION_MAX;
+}
+
+/* Zeroizes per-session auth secrets when a session ends or backs off
+ * (docs/PROTOCOL.md section 12). */
+static void wipe_session_secrets(v380_camera_stream *st)
+{
+    if (!V380_ASSERT(st != NULL)) {
+        return;
+    }
+    v380_crypto_zero(&st->ticket, sizeof(st->ticket));
+    v380_crypto_zero(&st->session, sizeof(st->session));
+}
+
 /* Releases the frame pipeline allocations of one stream; safe when they are
  * absent (unconfigured stream or a partially failed init). */
 static void free_frame_pipeline(v380_camera_stream *st)
@@ -321,6 +342,7 @@ static void enter_backoff(v380_camera *cam, v380_camera_stream *st,
     st->failures++;
     uint32_t delay = jitter_delay(v380_camera_backoff_base_ms(st->failures));
     close_socket(cam, st, loop);
+    wipe_session_secrets(st);
     st->state = V380_CAM_BACKOFF;
     char fields[64];
     (void)snprintf(fields, sizeof(fields), " reason=%s", reason);
@@ -348,6 +370,7 @@ static void enter_auth_reject(v380_camera *cam, v380_camera_stream *st,
     }
     uint32_t delay = jitter_delay(V380_CAM_AUTH_REJECT_BACKOFF_MS);
     close_socket(cam, st, loop);
+    wipe_session_secrets(st);
     st->failures = 0;
     st->state = V380_CAM_BACKOFF;
     char fields[128];
@@ -626,25 +649,27 @@ static void start_media(v380_camera *cam, v380_camera_stream *st,
     connect_next(cam, st, loop, V380_CAM_MEDIA_CONNECTING);
 }
 
-/* MEDIA_RX success path: re-key the media decryptor, remember the negotiated
- * parameters, and send cmd 303 immediately (no "go" wait on the LAN path,
- * docs/PROTOCOL.md section 5). */
+/* MEDIA_RX success path: re-key the media decryptor (when device_version > 30),
+ * remember the negotiated parameters, and send cmd 303 immediately (no "go"
+ * wait on the LAN path, docs/PROTOCOL.md section 5). */
 static void handle_media_ok(v380_camera *cam, v380_camera_stream *st,
                             v380_loop *loop, const v380_media_response *resp)
 {
-    if (!V380_ASSERT(st->media_ecb != NULL)) {
-        enter_backoff(cam, st, loop, "media_key");
-        return;
-    }
-    uint8_t key[V380_CRYPTO_MEDIA_KEY_LEN];
-    v380_crypto_err krc = v380_crypto_media_key(st->ticket, key);
-    if (krc == V380_CRYPTO_OK) {
-        krc = v380_crypto_ecb_set_key(st->media_ecb, key);
-    }
-    v380_crypto_zero(key, sizeof(key));
-    if (krc != V380_CRYPTO_OK) {
-        enter_backoff(cam, st, loop, "media_key");
-        return;
+    if (media_encrypted(st)) {
+        if (!V380_ASSERT(st->media_ecb != NULL)) {
+            enter_backoff(cam, st, loop, "media_key");
+            return;
+        }
+        uint8_t key[V380_CRYPTO_MEDIA_KEY_LEN];
+        v380_crypto_err krc = v380_crypto_media_key(st->ticket, key);
+        if (krc == V380_CRYPTO_OK) {
+            krc = v380_crypto_ecb_set_key(st->media_ecb, key);
+        }
+        v380_crypto_zero(key, sizeof(key));
+        if (krc != V380_CRYPTO_OK) {
+            enter_backoff(cam, st, loop, "media_key");
+            return;
+        }
     }
     st->fps = resp->fps;
     st->width = resp->width;
@@ -727,14 +752,16 @@ static void handle_auth_response(v380_camera *cam, v380_camera_stream *st,
     } else {
         st->ticket = resp.ticket;
         st->session = resp.session;
+        st->device_version = resp.device_version;
         st->audio_cap = resp.caps.audio;
         /* close_socket() wipes the response buffer including the ticket. */
         close_socket(cam, st, loop);
         st->failures = 0;
         v380_crypto_zero(st->envelope, sizeof(st->envelope));
         v380_log(V380_LOG_INFO, V380_CAM_COMPONENT, "auth_ok",
-                 "camera=%s stream=%s channels=%u audio=%d ptz=%d",
-                 cam->cfg->name, quality_name(st), resp.caps.channels,
+                 "camera=%s stream=%s version=%u channels=%u audio=%d ptz=%d",
+                 cam->cfg->name, quality_name(st),
+                 (unsigned)resp.device_version, resp.caps.channels,
                  resp.caps.audio ? 1 : 0, resp.caps.ptz ? 1 : 0);
         start_prelogin(cam, st, loop);
     }
@@ -815,15 +842,19 @@ static void drain_fixed(v380_camera *cam, v380_camera_stream *st,
 }
 
 /* MEDIA_RX: bounded drain loop; the optional 6-byte zero ack makes the
- * required length variable, so classification runs once at least 32 bytes
- * are buffered (v380_media_parse_response reports E_SHORT while more bytes
- * are needed). */
+ * required length variable. Read at most 32 bytes first and extend to 38 only
+ * when classification reports E_SHORT (possible 6-byte ack): the camera may
+ * begin sending media immediately after resp401, even before cmd 303 is sent,
+ * so a larger read would swallow the start of the stream (docs/PROTOCOL.md
+ * sections 5 and 6, PLAN.md section 6.1). */
 static void drain_media(v380_camera *cam, v380_camera_stream *st,
                         v380_loop *loop)
 {
     for (int i = 0; i < V380_CAM_MAX_READS_PER_WAKE; i++) {
-        v380_net_err rc = v380_net_read(st->fd, st->rx, V380_MEDIA_MAX_RX,
-                                        &st->rx_len);
+        size_t target = (st->rx_len < V380_MEDIA_RESP_SIZE)
+                            ? V380_MEDIA_RESP_SIZE
+                            : V380_MEDIA_MAX_RX;
+        v380_net_err rc = v380_net_read(st->fd, st->rx, target, &st->rx_len);
         if (rc == V380_NET_WOULD_BLOCK) {
             return;
         }
@@ -848,11 +879,7 @@ static void drain_media(v380_camera *cam, v380_camera_stream *st,
             enter_backoff(cam, st, loop, "media_bad_response");
             return;
         }
-        if (st->rx_len != consumed + V380_MEDIA_RESP_SIZE) {
-            /* Bytes beyond [ack] || resp401 are a protocol violation. */
-            v380_log(V380_LOG_WARN, V380_CAM_COMPONENT, "media_extra_bytes",
-                     "camera=%s stream=%s len=%zu", cam->cfg->name,
-                     quality_name(st), st->rx_len);
+        if (!V380_ASSERT(st->rx_len == (consumed + V380_MEDIA_RESP_SIZE))) {
             enter_backoff(cam, st, loop, "media_extra_bytes");
             return;
         }
@@ -929,9 +956,9 @@ static void publish_video(v380_camera *cam, v380_camera_stream *st,
 }
 
 /* Processes one assembled video frame: skip the media header, decrypt with
- * the 64/80-byte stride, validate H.264 Annex-B, and update the SPS/PPS
- * cache. The camera timestamp of the media header is kept for A/V
- * validation (docs/PROTOCOL.md section 7.2). */
+ * the 64/80-byte stride when device_version > 30, validate H.264 Annex-B, and
+ * update the SPS/PPS cache. The camera timestamp of the media header is kept
+ * for A/V validation (docs/PROTOCOL.md section 7.2). */
 static void handle_video_frame(v380_camera *cam, v380_camera_stream *st,
                                const v380_frame *fr, uint64_t now_ms)
 {
@@ -939,11 +966,19 @@ static void handle_video_frame(v380_camera *cam, v380_camera_stream *st,
         !V380_ASSERT(fr != NULL)) {
         return;
     }
-    v380_frame_err rc = v380_frame_decrypt(st->media_ecb, fr->data, fr->len);
-    if (rc != V380_FRAME_OK) {
-        frame_dropped(cam, st, (rc == V380_FRAME_E_CRYPTO) ? "decrypt"
-                                                           : "media_short");
+    if (fr->len <= (size_t)V380_FRAME_MEDIA_HEADER_SIZE) {
+        frame_dropped(cam, st, "media_short");
         return;
+    }
+    if (media_encrypted(st)) {
+        v380_frame_err drc =
+            v380_frame_decrypt(st->media_ecb, fr->data, fr->len);
+        if (drc != V380_FRAME_OK) {
+            frame_dropped(cam, st,
+                          (drc == V380_FRAME_E_CRYPTO) ? "decrypt"
+                                                       : "media_short");
+            return;
+        }
     }
     /* The access unit starts after the 16-byte media header, which the
      * strided decryption left untouched at the front of the buffer. */
@@ -964,7 +999,7 @@ static void handle_video_frame(v380_camera *cam, v380_camera_stream *st,
         return;
     }
     v380_h264_info info;
-    rc = v380_frame_h264_parse(au, au_len, &info);
+    v380_frame_err rc = v380_frame_h264_parse(au, au_len, &info);
     if (rc != V380_FRAME_OK) {
         frame_dropped(cam, st, "h264");
         return;
@@ -1000,7 +1035,8 @@ static void audio_dropped(v380_camera *cam, v380_camera_stream *st,
 }
 
 /* Processes one assembled type-0x1a frame: a contiguous AES run behind the
- * media header, then the frame bus to the RTSP subscribers. */
+ * media header (when device_version > 30), then the frame bus to the RTSP
+ * subscribers. */
 static void handle_audio_frame(v380_camera *cam, v380_camera_stream *st,
                                const v380_frame *fr)
 {
@@ -1010,7 +1046,9 @@ static void handle_audio_frame(v380_camera *cam, v380_camera_stream *st,
     }
     v380_audio_frame audio;
     v380_audio_err rc =
-        v380_audio_decode(st->media_ecb, fr->data, fr->len, &audio);
+        media_encrypted(st)
+            ? v380_audio_decode(st->media_ecb, fr->data, fr->len, &audio)
+            : v380_audio_decode_plain(fr->data, fr->len, &audio);
     if (rc != V380_AUDIO_OK) {
         const char *reason = (rc == V380_AUDIO_E_OVERSIZE)  ? "oversize"
                              : (rc == V380_AUDIO_E_CRYPTO) ? "decrypt"
@@ -1086,8 +1124,12 @@ static void handle_stream_frame(v380_camera *cam, v380_camera_stream *st,
         }
         return;
     }
+    if (kind == V380_FRAME_KIND_CONTROL) {
+        st->other_frames++; /* 0x5b and unknown types: consume and discard */
+        return;
+    }
     if (kind != V380_FRAME_KIND_VIDEO) {
-        st->other_frames++; /* control traffic and undecodable codecs */
+        st->other_frames++; /* undecodable audio/video variants */
         unsupported_frame(cam, st, fr->type, kind);
         return;
     }
@@ -1255,6 +1297,7 @@ void v380_camera_shutdown(v380_camera *cam, v380_loop *loop)
         v380_camera_stream *st = &cam->streams[qi];
         close_socket(cam, st, loop);
         st->state = V380_CAM_IDLE;
+        wipe_session_secrets(st);
         v380_crypto_zero(st->envelope, sizeof(st->envelope));
         v380_crypto_zero(st->tx, sizeof(st->tx));
         free_frame_pipeline(st);

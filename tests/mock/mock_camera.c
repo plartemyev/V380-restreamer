@@ -18,8 +18,9 @@
  *     header + 480 bytes contiguous AES-128-ECB) on a 10 ms monotonic tick.
  *
  * Modes: normal | ack | close | truncate | early | noprelogin |
- * badprelogin | badmedia | badframe | h265 | delay:<ms> | mediadelay:<ms> |
- * stream[:<frames>]. Optional 4th argument selects stream-mode audio:
+ * badprelogin | badmedia | badframe | h265 | earlymedia | v30 | delay:<ms> |
+ * mediadelay:<ms> | stream[:<frames>]. Optional 4th argument selects
+ * stream-mode audio:
  * tone (default) | silence | malformed | legacy | stop | none.
  * The default modes send three video frames at 100 ms and close; "stream"
  * plays the clip looped at 20 fps for 400 frames (or the given count,
@@ -87,8 +88,10 @@ typedef enum {
     MODE_NOPRELOGIN, /* close the prelogin connection without a response */
     MODE_BAD_PRELOGIN,  /* 477 with a failure result */
     MODE_BAD_MEDIA,     /* 401 with a failure result */
-    MODE_BAD_FRAME,     /* one invalid fragment header before the frames */
+    MODE_BAD_FRAME,     /* invalid header/control bytes before the frames */
     MODE_H265,          /* one synthetic H.265 parameter-set access unit */
+    MODE_EARLY_MEDIA,   /* send 0x5b control + frame 0 before cmd 303 */
+    MODE_V30,           /* legacy device_version=30 plaintext video + audio */
     MODE_STREAM,        /* play the clip looped at 20 fps, then close */
 } mock_mode;
 
@@ -180,14 +183,18 @@ static void build_auth_response(uint8_t *r, uint32_t result, uint32_t device_id)
     wr_le32(r + 0, 1168u);
     wr_le32(r + 4, result);
     wr_le32(r + 8, 7u); /* result value */
-    r[12] = 31u;        /* device version (v31) */
+    r[12] = (mode == MODE_V30) ? 30u : 31u; /* device version */
     wr_le32(r + 13, MOCK_TICKET);
     wr_le32(r + 17, 0xa5a5a5a5u); /* session (synthetic) */
     r[21] = 1u; /* device type */
     r[22] = 2u; /* camera type */
+    r[25] = 1u; /* domain exists */
+    r[26] = 0u; /* reserved */
+    memcpy(r + 27, "mock.example", 12u);
     wr_le32(r + 59, device_id);
     r[63] = 1u; /* channels */
     r[64] = 1u; /* audio capable */
+    r[65] = 1u; /* video capable */
     r[66] = 0u; /* no speak */
     r[67] = 1u; /* ptz capable */
     r[71 + 7] = 3u;   /* light bits */
@@ -273,7 +280,7 @@ static void handle_auth(int fd, uint32_t result, const uint8_t *cmd)
         fflush(stdout);
         return;
     }
-    uint32_t device_id = rd_le32(req + 5);
+    uint32_t device_id = rd_le32(req + 9); /* absolute offset 13 */
     if (extra_delay_ms > 0) {
         sleep_ms(extra_delay_ms);
     }
@@ -379,7 +386,7 @@ static int send_audio_frame(int fd, const uint8_t key[V380_CRYPTO_MEDIA_KEY_LEN]
     }
     if (audio_mode == AUDIO_MALFORMED) {
         /* 16-byte header + 100 bytes (< 176 minimum): must be dropped cleanly. */
-        write_media_header(frame, frame_id, 0x1au, 8000u, ts_ms);
+        write_media_header(frame, frame_id, 0x1au, 16u, ts_ms);
         memset(frame + MEDIA_HEADER_SIZE, 0x55, 100u);
         return send_single_fragment(fd, 0x1au, 2u, frame,
                                     MEDIA_HEADER_SIZE + 100u);
@@ -391,19 +398,21 @@ static int send_audio_frame(int fd, const uint8_t key[V380_CRYPTO_MEDIA_KEY_LEN]
             plain[i] = alaw_encode(tone20[i % 20u]);
         }
     }
-    if (v380_crypto_aes128_ecb_encrypt(key, plain, sizeof(plain), enc) !=
-        V380_CRYPTO_OK) {
+    if (mode == MODE_V30) {
+        memcpy(enc, plain, sizeof(plain)); /* legacy plaintext firmware */
+    } else if (v380_crypto_aes128_ecb_encrypt(key, plain, sizeof(plain), enc) !=
+               V380_CRYPTO_OK) {
         return -1;
     }
     if (audio_mode == AUDIO_LEGACY) {
         /* Legacy type-0x16 variant with a 20-byte header. */
         memset(frame, 0, AUDIO_LEGACY_HEADER_SIZE);
-        write_media_header(frame, frame_id, 0x16u, 8000u, ts_ms);
+        write_media_header(frame, frame_id, 0x16u, 16u, ts_ms);
         memcpy(frame + AUDIO_LEGACY_HEADER_SIZE, enc, sizeof(enc));
         return send_single_fragment(fd, 0x16u, 2u, frame,
                                     AUDIO_LEGACY_HEADER_SIZE + sizeof(enc));
     }
-    write_media_header(frame, frame_id, 0x1au, 8000u, ts_ms);
+    write_media_header(frame, frame_id, 0x1au, 16u, ts_ms);
     memcpy(frame + MEDIA_HEADER_SIZE, enc, sizeof(enc));
     return send_single_fragment(fd, 0x1au, 2u, frame,
                                 MEDIA_HEADER_SIZE + sizeof(enc));
@@ -444,7 +453,7 @@ static int send_fragmented(int fd, uint8_t type, const uint8_t *frame,
         uint8_t hdr[FRAGMENT_HEADER_SIZE];
         hdr[0] = 0x7fu;
         hdr[1] = type;
-        hdr[2] = 0u;
+        hdr[2] = 1u; /* channel 1 = video (docs/PROTOCOL.md section 7.1) */
         wr_le16(hdr + 3, (uint16_t)total);
         wr_le16(hdr + 5, (uint16_t)i);
         wr_le16(hdr + 7, (uint16_t)n);
@@ -504,13 +513,16 @@ static void serve_stream(int fd, uint32_t quality)
     fflush(stdout);
     assert(v380_crypto_media_key(MOCK_TICKET, key) == V380_CRYPTO_OK);
     if (mode == MODE_BAD_FRAME) {
-        uint8_t bad[FRAGMENT_HEADER_SIZE + 4u];
-        memset(bad, 0, sizeof(bad));
-        bad[0] = 0x7fu;
-        wr_le16(bad + 3, 0u); /* total 0 is invalid */
-        wr_le16(bad + 7, 4u);
-        memset(bad + FRAGMENT_HEADER_SIZE, 0x11, 4u);
+        /* 0x1f/0x6f control bytes followed by a stray 0x7f with total=0 only
+         * 5 bytes before the real frames, plus a 0x5b control frame. */
+        static const uint8_t bad[] = {
+            0x1fu, 0x6fu, 0x7fu, 0x00u, 0x00u, 0x00u, 0x00u,
+        };
         if (write_all(fd, bad, sizeof(bad)) != 0) {
+            return;
+        }
+        static const uint8_t ctrl[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+        if (send_single_fragment(fd, 0x5bu, 0u, ctrl, sizeof(ctrl)) != 0) {
             return;
         }
     }
@@ -523,7 +535,7 @@ static void serve_stream(int fd, uint32_t quality)
         sleep_ms(500);
         return;
     }
-    uint32_t frame_id = 1u;
+    uint32_t frame_id = (mode == MODE_EARLY_MEDIA) ? 2u : 1u;
     if (mode == MODE_STREAM) {
         /* Real-time 10 ms tick loop: video every 5th tick (50 ms = 20 fps),
          * audio every 6th tick (60 ms = 480 A-law samples at 8 kHz). */
@@ -563,18 +575,27 @@ static void serve_stream(int fd, uint32_t quality)
             }
         }
     } else {
-        for (int i = 0; i < FRAMES_SENT; i++) {
+        int start_idx = (mode == MODE_EARLY_MEDIA) ? 1 : 0;
+        for (int i = start_idx; i < FRAMES_SENT; i++) {
             bool is_key = false;
             size_t au = load_frame(frame, (uint32_t)i, frame_id++,
                                    MOCK_EPOCH_MS + ((uint64_t)i * 100u),
                                    &is_key);
-            if (encrypt_frame_payload(frame + MEDIA_HEADER_SIZE, au, key) !=
-                0) {
+            if ((mode != MODE_V30) &&
+                (encrypt_frame_payload(frame + MEDIA_HEADER_SIZE, au, key) !=
+                 0)) {
                 return;
             }
             uint8_t type = is_key ? (uint8_t)0x00u : (uint8_t)0x01u;
             if (send_fragmented(fd, type, frame, MEDIA_HEADER_SIZE + au) != 0) {
                 return;
+            }
+            if (mode == MODE_V30) {
+                if (send_audio_frame(fd, key, frame_id++,
+                                     MOCK_EPOCH_MS + ((uint64_t)i * 100u) + 25u,
+                                     (uint32_t)i) != 0) {
+                    return;
+                }
             }
             sleep_ms(100);
         }
@@ -638,6 +659,27 @@ static void handle_media(int fd, const uint8_t *cmd)
     if (result != 1001u) {
         return; /* the service must not send 303 on a failure result */
     }
+    if (mode == MODE_EARLY_MEDIA) {
+        /* docs/PROTOCOL.md section 6: camera may start sending control/media
+         * bytes immediately after resp401, before cmd 303 arrives. */
+        static const uint8_t ctrl[8] = { 0x10, 0x20, 0x30, 0x40,
+                                         0x50, 0x60, 0x70, 0x80 };
+        uint8_t key[V380_CRYPTO_MEDIA_KEY_LEN];
+        uint8_t frame[FRAME_SCRATCH];
+        bool is_key = false;
+        assert(v380_crypto_media_key(MOCK_TICKET, key) == V380_CRYPTO_OK);
+        if (send_single_fragment(fd, 0x5bu, 0u, ctrl, sizeof(ctrl)) != 0) {
+            return;
+        }
+        size_t au = load_frame(frame, 0u, 1u, MOCK_EPOCH_MS, &is_key);
+        if (encrypt_frame_payload(frame + MEDIA_HEADER_SIZE, au, key) != 0) {
+            return;
+        }
+        if (send_fragmented(fd, is_key ? (uint8_t)0x00u : (uint8_t)0x01u,
+                            frame, MEDIA_HEADER_SIZE + au) != 0) {
+            return;
+        }
+    }
     serve_stream(fd, quality);
 }
 
@@ -648,7 +690,8 @@ int main(int argc, char **argv)
         fprintf(stderr,
                 "usage: mock_camera <port> <auth-result> [normal|ack|close|"
                 "truncate|early|noprelogin|badprelogin|badmedia|badframe|"
-                "h265|delay:<ms>|mediadelay:<ms>|stream[:<frames>]] "
+                "h265|earlymedia|v30|delay:<ms>|mediadelay:<ms>|"
+                "stream[:<frames>]] "
                 "[tone|silence|malformed|legacy|stop|none]\n");
         return 2;
     }
@@ -675,6 +718,10 @@ int main(int argc, char **argv)
             mode = MODE_BAD_FRAME;
         } else if (strcmp(m, "h265") == 0) {
             mode = MODE_H265;
+        } else if (strcmp(m, "earlymedia") == 0) {
+            mode = MODE_EARLY_MEDIA;
+        } else if (strcmp(m, "v30") == 0) {
+            mode = MODE_V30;
         } else if (strcmp(m, "stream") == 0) {
             mode = MODE_STREAM;
         } else if (strncmp(m, "stream:", 7) == 0) {

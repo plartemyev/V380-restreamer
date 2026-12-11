@@ -80,6 +80,9 @@ typedef struct {
     /* Auth results; opaque, never logged (docs/PROTOCOL.md section 3.2). */
     uint32_t ticket;
     uint32_t session;
+    /* cmd 1168 device version byte (offset 12): values > 30 use media
+     * encryption; <= 30 are legacy plaintext (docs/PROTOCOL.md section 7.3). */
+    uint8_t device_version;
     /* cmd 1168 audio capability byte; logged with auth_ok. The cmd 301
      * audio selector is fixed (docs/PROTOCOL.md section 5). */
     bool audio_cap;

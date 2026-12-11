@@ -59,6 +59,11 @@ License: GPL-2.0-only. See `LICENSE`.
 - H.265/HEVC streams, transcoding, recording, AI analytics, or a full web UI.
 - Audio decoding, resampling, or transcoding. v1 only repacketises the camera's
   PCMA stream; non-A-law audio variants are detected and dropped.
+- Camera speaker/intercom output (app-to-camera audio). The app's speak packet
+  shape and media key are captured in `docs/PROTOCOL.md` §8.5, but the uplink
+  plaintext codec is unresolved and v1 is receive-only.
+- White light, starlight/IR, and image-orientation controls. The 16-byte
+  commands are documented in `docs/PROTOCOL.md` §9.1 but not exposed in v1.
 - Snapshot/MJPEG endpoints. Producing JPEG requires an H.264 decoder/encoder and
   is deliberately outside a minimal C service; RTSP is the media interface.
 - Full ONVIF conformance, WS-Discovery, WS-Security, or HTTPS/TLS termination.
@@ -756,6 +761,10 @@ v1 keeps the explicit path.
 - PTZ hardware support varies by model; capability decoding decides whether
   endpoints advertise PTZ. Never assume a camera with an app PTZ button has
   motors.
+- Light, starlight/IR, and image-orientation commands are captured in
+  `docs/PROTOCOL.md` §9.1 (`0xc4`, `0xc5`, `0xbe`). They are not exposed in v1
+  because they are physically visible actions; add them only behind explicit
+  configuration in a later milestone.
 
 ---
 
@@ -1332,6 +1341,12 @@ Open questions to resolve before M9 (real-camera acceptance):
   size is always 60 ms across models.
 - Whether audio is always A-law when the resp401 audio frequency code is 0; add
   a second model capture.
+- Uplink speak: the encrypted 256-byte payload's plaintext codec is unresolved;
+  a future intercom implementation needs a controlled decode test and a
+  speaker-capability check per model.
+- Light/starlight support is model-dependent; `0xc5` is the night-vision /
+  starlight command on the tested unit, but other models may map it differently.
+  Add a capability probe before exposing any control.
 - Meaning of the optional `0x21` channel-select and `0x5b` frames on multi-lens
   or newer firmware.
 - Camera maximum parallel sessions and long-term behavior, including audio.

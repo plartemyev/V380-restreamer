@@ -13,7 +13,9 @@ the missing audio specification (type `0x1a`, PCMA, contiguous AES-128-ECB,
 timestamp, corrects the auth-response domain offset, corrects the cmd 301
 reserved field, records that the cmd 301 audio selector does not gate audio
 (`0`, `0x1000`, and `0x1001` all streamed audio on 2026-12-11), and fixes the PTZ
-left/right byte values.
+left/right byte values. It also documents the app-to-camera speak packet shape
+and the 16-byte light, starlight/IR, and image-orientation commands captured from
+the same app session.
 
 Terminology:
 
@@ -448,6 +450,27 @@ and ADPCM instead of type `0x1a`/A-law. v1 targets `0x1a`; log `0x16` as an
 unsupported audio variant, continue video, and leave an explicit configuration
 hook for a later codec. Do not guess the codec from the resp401 fields alone.
 
+### 8.5 Uplink speak audio (app to camera)
+
+The official app's **Speak** button sends audio in the opposite direction on the
+same media TCP connection. The captured packet shape is:
+
+```
+b4 00 00 00 | 01 00 | 16 00 | 00 00 00 00 00 00 | <seq:u16 LE> | <256-byte payload>
+```
+
+- Command word `0x000000b4` (180).
+- `0x0001` and `0x0016` (22) follow; their exact meaning is unresolved.
+- The 16-bit sequence starts at `0x0101` and increments per packet.
+- The 256-byte payload is encrypted with the same media key as the downlink
+  stream. The app feeds 256-byte PCM buffers at the camera's audio rate
+  (8 kHz observed) and sends roughly every 16 ms while Speak is held.
+
+The plaintext codec inside the encrypted uplink payload was **not** resolved in
+this capture; it may be ADPCM or another encoded form. v1 does not implement
+intercom/speaker output. Treat this as captured protocol territory for a later
+milestone, not as a decoding recipe.
+
 ## 9. PTZ command frames
 
 PTZ commands are 16-byte frames sent on the live media TCP stream:
@@ -464,6 +487,33 @@ Send a direction command, wait for the movement interval, then send stop. Right
 is `0xe9` and left is `0xea`; earlier notes had these two reversed. Do not assume
 all cameras have motors; capability byte 67 and the PTZ type byte decide whether
 ONVIF PTZ is advertised. Zoom is not specified in this document.
+
+### 9.1 Light, starlight/IR, and image orientation
+
+These are also 16-byte commands on the live media TCP stream. Captured from the
+official app on 2026-12-11 while its live view was active:
+
+| Function | Mode | Bytes |
+|---|---|---|
+| White light ON | 1001 | `c4 00 00 00 e9 03 00 00 00 01 00 00 00 00 00 00` |
+| White light OFF | 1002 | `c4 00 00 00 ea 03 00 00 00 01 00 00 00 00 00 00` |
+| White light AUTO | 1003 | `c4 00 00 00 eb 03 00 00 00 01 00 00 00 00 00 00` |
+| Starlight / IR ON | 1001 | `c5 00 00 00 e9 03 00 00 01 00 00 00 00 00 00 00` |
+| Starlight / IR OFF | 1002 | `c5 00 00 00 ea 03 00 00 01 00 00 00 00 00 00 00` |
+| Starlight / IR AUTO | 1003 | `c5 00 00 00 eb 03 00 00 01 00 00 00 00 00 00 00` |
+| Orientation 1000 | 1000 | `be 00 00 00 e8 03 00 00 00 00 00 00 00 00 00 00` |
+| Orientation 1001 | 1001 | `be 00 00 00 e9 03 00 00 00 00 00 00 00 00 00 00` |
+
+The mode word is a little-endian `u32`: `1001` ON, `1002` OFF, `1003` AUTO. The
+`0xbe` pair is the app's "Inversion" function (image orientation), not an IR-cut
+control; the IR/night-vision control is the `0xc5` starlight command. The app
+reaches these through `setLightParam`, `setStarLightParam`, and
+`setCamImageOrientation` respectively.
+
+These controls are not exposed by v1's ONVIF/HTTP surface. They are documented
+so a later milestone can add them without another reverse-engineering pass; do
+not send them unless the user explicitly configures the feature, because the
+white light and IR mode are physically visible.
 
 ## 10. Observed resolutions
 

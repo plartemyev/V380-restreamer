@@ -292,3 +292,16 @@ v380_crypto_err v380_crypto_ecb_decrypt_strided(v380_crypto_ecb *ecb,
     }
     return V380_CRYPTO_OK;
 }
+
+v380_crypto_err v380_crypto_ecb_decrypt(v380_crypto_ecb *ecb, uint8_t *buf,
+                                        size_t len)
+{
+    if (!V380_ASSERT(ecb != NULL) || !V380_ASSERT(buf != NULL) ||
+        !V380_ASSERT(len <= V380_CRYPTO_MEDIA_BATCH_BYTES)) {
+        return V380_CRYPTO_E_PARAM;
+    }
+    if (!ecb->keyed) {
+        return V380_CRYPTO_E_STATE;
+    }
+    return decrypt_blocks(ecb, buf, len);
+}

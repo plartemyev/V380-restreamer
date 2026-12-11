@@ -30,6 +30,7 @@ foreach t : [
     t[0],
     t[1],
     args: integration_args,
+    depends: rtsp_probe_exe,
     workdir: meson.current_build_dir(),
     timeout: 180,
   )
@@ -48,6 +49,7 @@ if ffprobe.found()
     'rtsp-ffprobe',
     ffprobe_test,
     args: integration_args + [ffprobe],
+    depends: rtsp_probe_exe,
     workdir: meson.current_build_dir(),
     timeout: 120,
   )
@@ -62,6 +64,7 @@ if cvlc.found()
     'rtsp-vlc',
     vlc_test,
     args: vlc_args,
+    depends: rtsp_probe_exe,
     workdir: meson.current_build_dir(),
     timeout: 240,
   )

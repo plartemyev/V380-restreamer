@@ -19,14 +19,15 @@ typedef struct v380_loop v380_loop;
  * rule 9). A camera stream (per quality) uses one watcher and at most one
  * outstanding timer; its id is the stream slot: camera index *
  * V380_STREAM_COUNT + quality. An RTSP client uses one watcher for its
- * control connection, one for its UDP RTCP socket (UDP transport only),
- * and at most one timer; its id is the client slot. */
+ * control connection, up to two for its UDP RTCP sockets (one per set-up
+ * track under UDP transport), and at most one timer; its id is the client
+ * slot. */
 typedef enum {
     V380_LK_CAMERA = 1,     /* camera socket readiness; id = stream slot */
     V380_LK_TIMER,          /* camera timer expiry; id = stream slot */
     V380_LK_RTSP_LISTENER,  /* RTSP listener readiness; id = 0 */
     V380_LK_RTSP_CLIENT,    /* RTSP control socket; id = client slot */
-    V380_LK_RTSP_RTCP,      /* RTSP UDP RTCP socket; id = client slot */
+    V380_LK_RTSP_RTCP,      /* RTSP UDP RTCP socket (any track); id = client slot */
     V380_LK_RTSP_TIMER      /* RTSP client timer expiry; id = client slot */
 } v380_loop_kind;
 
@@ -38,12 +39,12 @@ typedef enum {
 #define V380_LO_ERROR 0x4u
 
 /* Capacities sized from the PLAN.md section 13.3 limits: 16 cameras x 2
- * stream sockets (32) + 64 RTSP clients with a control socket and, for
- * the UDP transport, an RTCP socket (128) + 32 HTTP connections + 2
- * listeners = 194 watchers, with headroom. 128 timer slots cover one
+ * stream sockets (32) + 64 RTSP clients with a control socket and up to
+ * two UDP RTCP sockets for video and audio (192) + 32 HTTP connections +
+ * 2 listeners = 258 watchers, with headroom. 128 timer slots cover one
  * keepalive or backoff timer per stream/client plus service housekeeping
  * (32 streams + 64 RTSP clients). */
-#define V380_LOOP_MAX_WATCHERS 256
+#define V380_LOOP_MAX_WATCHERS 320
 #define V380_LOOP_MAX_TIMERS 128
 #define V380_LOOP_MAX_TIMERS_PER_WAKE 64
 

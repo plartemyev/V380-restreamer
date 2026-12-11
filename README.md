@@ -7,28 +7,33 @@ without using the vendor cloud.
 
 ## Status
 
-Under development. Milestones **M0** through **M4** are implemented: config,
+Under development. Milestones **M0** through **M5** are implemented: config,
 logging, the epoll reactor, authentication (cmd 1167/1168), prelogin (cmd
 377/477), media login (cmd 301/401 with the optional 6-byte zero ack), the
-cmd 303 stream start, the frame layer, and the RTSP server. Each quality
-reaches STREAMING against a mock camera; media bytes are assembled from
-12-byte fragments, stripped of the 16-byte media header, decrypted with
-AES-128-ECB over 64 of every 80 bytes (one reused EVP context per stream),
-validated as H.264 Annex-B, and reduced to an SPS/PPS/keyframe cache.
-H.265 parameter-set headers are detected and the stream is logged as an
-unsupported codec instead of being published.
-RTSP clients (TCP interleaved or unicast UDP) receive the H.264 stream
-over RTP: every client starts from the next keyframe with the parameter
-sets ahead of it, sender reports go out every five seconds, and a client
+cmd 303 stream start, the frame and audio layers, and the RTSP server. Each
+quality reaches STREAMING against a mock camera; media bytes are assembled
+from 12-byte fragments, parsed for the 16-byte media header, and dispatched
+by outer type. Video frames (`0x00`/`0x01`) are decrypted with AES-128-ECB
+over 64 of every 80 bytes (one reused EVP context per stream), validated as
+H.264 Annex-B, and reduced to an SPS/PPS/keyframe cache; H.265 parameter-set
+headers are detected and logged as an unsupported codec instead of being
+published. Audio frames (`0x1a`) are decrypted with contiguous AES-128-ECB
+under the same media key and repacketized from 60 ms G.711 A-law (PCMA,
+8 kHz mono) frames into 20 ms (160-byte) RTP packets; malformed or legacy
+`0x16` audio frames are dropped without affecting video, and `audio = off`
+drops `0x1a` locally and omits the audio track from SDP.
+RTSP clients (TCP interleaved or unicast UDP) receive H.264 video (`trackID=0`)
+and, when offered and set up, PCMA audio (`trackID=1`) over RTP with shared
+publish-clock timestamps: video starts from the next keyframe with parameter
+sets ahead of it, audio starts on the next frame without waiting for a
+keyframe, sender reports go out per track every five seconds, and a client
 that stops reading is dropped without affecting the camera or the other
-clients. Malformed fragments and requests are dropped and resynchronized;
-clang libFuzzer harnesses in `tests/fuzz` cover the frame and RTSP
-parsers.
+clients. Malformed fragments, audio frames, and requests are dropped and
+resynchronized; clang libFuzzer harnesses in `tests/fuzz` cover the frame,
+audio, and RTSP parsers.
 
-Next: M5 (audio). The protocol is specified: type `0x1a` PCMA 8 kHz mono in
-60 ms frames, contiguous AES-128-ECB, 20 ms RTP packets, SDP/ONVIF audio
-tracks. The camera ignores the cmd 301 audio selector, so `audio = off` drops
-type-`0x1a` frames locally.
+Next: M6 (multi-camera and parallel streams: on-demand/always stream mode,
+per-stream stats, and a 24 h mock soak).
 See `PLAN.md` for the milestone plan and section 16.1 for the coding rules.
 
 ## Streams
@@ -43,8 +48,9 @@ for example `rtsp://192.0.2.1:8554/cam/front/hd`. There is no RTSP
 authentication in v1: bind to a trusted interface, a VPN, or a firewall
 (see `docs/CONFIGURATION.md`).
 
-The mock camera streams a synthetic 160x90 H.264 clip that standard
-players accept, so the service can be tried without a camera:
+The mock camera streams a synthetic 160x90 H.264 clip with 8 kHz mono PCMA
+audio (a 400 Hz tone) that standard players accept, so the service can be
+tried without a camera:
 
 ```bash
 build/tests/mock/mock_camera 0 1001 stream:2000   # prints "ready <port>"
@@ -129,10 +135,11 @@ non-login shell set `DEBUGINFOD_URLS=https://debuginfod.archlinux.org` (or the
 contents of `/etc/debuginfod/archlinux.urls`) before running the suite.
 
 The fuzzers are built when the compiler is clang (GCC has no libFuzzer
-runtime): `fuzz_frame` for the fragment parser and `fuzz_rtsp` for the
-RTSP request, URL, SDP, and RTP packetization code. They run as the `fuzz`
-suite for 15 seconds each; `FUZZ_SECONDS` lengthens the run, and CI uses a
-dedicated job that fuzzes each parser for ten minutes.
+runtime): `fuzz_frame` for the fragment parser, `fuzz_audio` for the audio
+decoder and PCMA packetizer, and `fuzz_rtsp` for the RTSP request, URL, SDP,
+and RTP packetization code. They run as the `fuzz` suite for 15 seconds each;
+`FUZZ_SECONDS` lengthens the run, and CI uses a dedicated job that fuzzes
+each parser for ten minutes.
 
 ```bash
 CC=clang meson setup build-clang

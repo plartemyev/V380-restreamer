@@ -288,6 +288,37 @@ static int media_decrypt_strided(void)
     return 0;
 }
 
+/* M5: contiguous in-place AES-128-ECB decryption for audio frames. */
+static int media_decrypt_contiguous(void)
+{
+    uint8_t key[16];
+    uint8_t plain[480];
+    uint8_t buf[480];
+    CHECK(v380_crypto_media_key(0x2468ace0u, key) == V380_CRYPTO_OK);
+    for (size_t i = 0; i < sizeof(plain); i++) {
+        plain[i] = (uint8_t)(i * 5u + 3u);
+    }
+    CHECK(v380_crypto_aes128_ecb_encrypt(key, plain, sizeof(plain), buf) ==
+          V380_CRYPTO_OK);
+
+    v380_crypto_ecb *ecb = v380_crypto_ecb_new();
+    CHECK(ecb != NULL);
+    CHECK(v380_crypto_ecb_decrypt(ecb, buf, sizeof(buf)) ==
+          V380_CRYPTO_E_STATE);
+    CHECK(v380_crypto_ecb_set_key(ecb, key) == V380_CRYPTO_OK);
+    CHECK(v380_crypto_ecb_decrypt(ecb, buf, sizeof(buf)) == V380_CRYPTO_OK);
+    CHECK(memcmp(buf, plain, sizeof(plain)) == 0);
+    /* Zero-length, non-multiple of 16, NULL, and oversize checks. */
+    CHECK(v380_crypto_ecb_decrypt(ecb, buf, 0u) == V380_CRYPTO_E_PARAM);
+    CHECK(v380_crypto_ecb_decrypt(ecb, buf, 15u) == V380_CRYPTO_E_PARAM);
+    CHECK(v380_crypto_ecb_decrypt(NULL, buf, 16u) == V380_CRYPTO_E_PARAM);
+    CHECK(v380_crypto_ecb_decrypt(ecb, NULL, 16u) == V380_CRYPTO_E_PARAM);
+    CHECK(v380_crypto_ecb_decrypt(ecb, buf, 4096u + 16u) ==
+          V380_CRYPTO_E_PARAM);
+    v380_crypto_ecb_free(ecb);
+    return 0;
+}
+
 int main(void)
 {
     RUN(aes_kat);
@@ -299,5 +330,6 @@ int main(void)
     RUN(zero_wipes);
     RUN(media_key_layout);
     RUN(media_decrypt_strided);
+    RUN(media_decrypt_contiguous);
     return test_report();
 }

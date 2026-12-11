@@ -323,6 +323,42 @@ static int params_wire_bytes(void)
     return 0;
 }
 
+/* M5: 8 kHz PCMA RTP timestamp conversion and 160-byte packetization. */
+static int pcma_packets(void)
+{
+    uint8_t pcm[V380_AUDIO_PACKET_BYTES];
+    uint8_t scratch[16];
+    v380_rtp_buf b = {g_out, sizeof(g_out), 0};
+    v380_rtp_buf tiny = {scratch, sizeof(scratch), 0};
+    v380_rtp_stream s = {0x55667788u, 65535u, 8000u, 2u};
+    for (size_t i = 0; i < sizeof(pcm); i++) {
+        pcm[i] = (uint8_t)(0x55u ^ (uint8_t)i);
+    }
+    CHECK(v380_rtp_audio_ts_from_us(0u, 0u) == 0u);
+    CHECK(v380_rtp_audio_ts_from_us(1000000u, 0u) == 8000u);
+    CHECK(v380_rtp_audio_ts_from_us(1000000u, 1u) == 8160u);
+    CHECK(v380_rtp_audio_ts_from_us(1000000u, 2u) == 8320u);
+    CHECK(v380_rtp_put_pcma(&b, &s, pcm, sizeof(pcm)));
+    CHECK(b.len == V380_RTP_INTERLEAVED_HEADER + V380_RTP_HEADER_LEN +
+                       V380_AUDIO_PACKET_BYTES);
+    CHECK(s.seq == 65536u);
+    CHECK((g_out[0] == V380_RTP_MAGIC) &&
+          (v380_rtp_frame_channel(g_out) == 2u));
+    CHECK(v380_rtp_frame_len(g_out) ==
+          V380_RTP_HEADER_LEN + V380_AUDIO_PACKET_BYTES);
+    CHECK((g_out[4] == 0x80u) && (g_out[5] == V380_RTP_PT_PCMA));
+    CHECK((be16(g_out + 6) == 65535u) && (be32(g_out + 8) == 8000u) &&
+          (be32(g_out + 12) == 0x55667788u));
+    CHECK(memcmp(g_out + V380_RTP_INTERLEAVED_HEADER + V380_RTP_HEADER_LEN,
+                 pcm, sizeof(pcm)) == 0);
+    /* Wrong payload size or too-small output buffer is refused cleanly. */
+    CHECK(!v380_rtp_put_pcma(&b, &s, pcm, sizeof(pcm) - 1u));
+    CHECK(!v380_rtp_put_pcma(&b, &s, pcm, sizeof(pcm) + 1u));
+    CHECK(!v380_rtp_put_pcma(&tiny, &s, pcm, sizeof(pcm)));
+    CHECK((tiny.len == 0u) && (s.seq == 65536u));
+    return 0;
+}
+
 int main(void)
 {
     RUN(ts_from_monotonic_us);
@@ -333,5 +369,6 @@ int main(void)
     RUN(rejects_other_input);
     RUN(rtcp_packets);
     RUN(params_wire_bytes);
+    RUN(pcma_packets);
     return test_report();
 }

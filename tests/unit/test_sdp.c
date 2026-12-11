@@ -42,7 +42,26 @@ static int without_parameter_sets(void)
     CHECK(strstr(out, "a=fmtp:96 packetization-mode=1\r\n") != NULL);
     CHECK(strstr(out, "a=control:trackID=0\r\n") != NULL);
     CHECK(strstr(out, "sprop-parameter-sets") == NULL);
-    CHECK(strstr(out, "trackID=1") == NULL); /* audio lands with M5 */
+    CHECK(strstr(out, "trackID=1") == NULL);
+    CHECK(strstr(out, "m=audio") == NULL);
+    return 0;
+}
+
+static int with_audio_track(void)
+{
+    v380_sdp_input in;
+    char out[V380_SDP_MAX];
+    size_t n = 0;
+    fill_input(&in, NULL);
+    in.audio = true;
+    CHECK(v380_sdp_build(&in, out, sizeof(out), &n));
+    CHECK(n == strlen(out));
+    CHECK(strstr(out, "m=video 0 RTP/AVP 96\r\n") != NULL);
+    CHECK(strstr(out, "a=control:trackID=0\r\n") != NULL);
+    CHECK(strstr(out, "m=audio 0 RTP/AVP 8\r\n"
+                      "a=rtpmap:8 PCMA/8000/1\r\n"
+                      "a=ptime:20\r\n"
+                      "a=control:trackID=1\r\n") != NULL);
     return 0;
 }
 
@@ -110,6 +129,7 @@ static int rejects_bad_parameters(void)
 int main(void)
 {
     RUN(without_parameter_sets);
+    RUN(with_audio_track);
     RUN(with_parameter_sets);
     RUN(invalid_cache_falls_back);
     RUN(rejects_bad_parameters);

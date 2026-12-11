@@ -1,5 +1,6 @@
 v380_lib_sources = files(
   'assert.c',
+  'audio.c',
   'auth.c',
   'config.c',
   'crypto.c',

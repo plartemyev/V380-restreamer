@@ -56,6 +56,7 @@ typedef struct {
     bool cam_set_username;
     bool cam_set_password_file;
     bool cam_set_streams;
+    bool cam_set_audio;
 } parser_ctx;
 
 typedef enum {
@@ -698,6 +699,31 @@ static v380_config_err apply_camera_ip(parser_ctx *p, v380_camera_config *cam,
     return V380_CONFIG_OK;
 }
 
+static v380_config_err apply_camera_audio(parser_ctx *p,
+                                          v380_camera_config *cam,
+                                          const char *key, size_t klen,
+                                          const char *val, size_t vlen,
+                                          unsigned line)
+{
+    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(cam != NULL) ||
+        !V380_ASSERT(val != NULL)) {
+        return V380_CONFIG_E_SYNTAX;
+    }
+    v380_config_err rc = dup_key(p, key, klen, line, &p->cam_set_audio);
+    if (rc != V380_CONFIG_OK) {
+        return rc;
+    }
+    if (span_is(val, vlen, "on")) {
+        cam->audio = true;
+    } else if (span_is(val, vlen, "off")) {
+        cam->audio = false;
+    } else {
+        set_err(p, line, "audio must be on|off");
+        return V380_CONFIG_E_VALUE;
+    }
+    return V380_CONFIG_OK;
+}
+
 static v380_config_err apply_camera_key(parser_ctx *p, const char *key,
                                         size_t klen, const char *val,
                                         size_t vlen, unsigned line)
@@ -735,6 +761,9 @@ static v380_config_err apply_camera_key(parser_ctx *p, const char *key,
             return rc;
         }
         return parse_streams(p, val, vlen, line);
+    }
+    if (span_is(key, klen, "audio")) {
+        return apply_camera_audio(p, cam, key, klen, val, vlen, line);
     }
     set_err_tok(p, line, "unknown key", key, klen);
     return V380_CONFIG_E_UNKNOWN_KEY;
@@ -782,6 +811,7 @@ static v380_config_err parse_section(parser_ctx *p, const char *s, size_t n,
         (void)memcpy(cam->name, nm.s, nm.n);
         cam->name[nm.n] = '\0';
         cam->port = V380_CONFIG_CAMERA_PORT_DEFAULT;
+        cam->audio = true; /* audio = on unless the section says otherwise */
         p->cfg->camera_count++;
         p->cam = cam;
         p->in_server = false;
@@ -791,6 +821,7 @@ static v380_config_err parse_section(parser_ctx *p, const char *s, size_t n,
         p->cam_set_username = false;
         p->cam_set_password_file = false;
         p->cam_set_streams = false;
+        p->cam_set_audio = false;
         return V380_CONFIG_OK;
     }
     set_err_tok(p, line, "unknown section", s, n);

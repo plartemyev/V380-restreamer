@@ -81,4 +81,11 @@ void v380_crypto_ecb_free(v380_crypto_ecb *ecb);
 [[nodiscard]] v380_crypto_err v380_crypto_ecb_decrypt_strided(
     v380_crypto_ecb *ecb, uint8_t *buf, size_t len);
 
+/* Decrypts one contiguous run of complete 16-byte blocks in place, without
+ * the video stride: the form audio uses (docs/PROTOCOL.md section 8.2). len
+ * must be a positive multiple of 16 and at most 4096; the context must have
+ * a key set. A trailing partial block is the caller's to drop. */
+[[nodiscard]] v380_crypto_err v380_crypto_ecb_decrypt(v380_crypto_ecb *ecb,
+                                                      uint8_t *buf, size_t len);
+
 #endif /* V380_CRYPTO_H */

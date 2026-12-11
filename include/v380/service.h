@@ -39,4 +39,12 @@ void v380_service_publish_frame(uint32_t camera_index,
                                 const uint8_t *au, size_t len,
                                 const v380_h264_info *info, bool key_hint);
 
+/* Frame bus for audio (M5): hands one decrypted audio frame of a camera
+ * stream to its RTSP subscribers. pcm holds packets 20 ms G.711 A-law
+ * packets on behalf of the clients that set up the audio track. Same
+ * contract as v380_service_publish_frame(). */
+void v380_service_publish_audio(uint32_t camera_index,
+                                v380_stream_kind quality,
+                                const uint8_t *pcm, size_t packets);
+
 #endif /* V380_SERVICE_H */

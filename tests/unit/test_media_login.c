@@ -23,7 +23,7 @@ static void build_response(uint8_t *r)
     v380_wr_le32(r + 14, 720u);
     v380_wr_le32(r + 18, 1400u);
     r[22] = 1u; /* audio frequency code */
-    r[23] = 8u; /* audio bits */
+    r[23] = 16u; /* audio bits: not the 8-bit A-law payload width */
     r[24] = 1u; /* audio channels */
     r[25] = 0x55u; /* reserved must be ignored */
 }
@@ -32,14 +32,18 @@ static int request_layout(void)
 {
     uint8_t req[V380_MEDIA_REQ_SIZE];
     (void)memset(req, 0xa5, sizeof(req)); /* catch missed zeroing */
-    CHECK(v380_media_build_request(12345u, 0xaabbccddu, true, V380_STREAM_HD,
+    CHECK(v380_media_build_request(12345u, 0xaabbccddu, V380_STREAM_HD,
                                    req) == V380_MEDIA_E_OK);
     CHECK(v380_rd_le32(req + 0) == 301u);
     CHECK(v380_rd_le32(req + 4) == 12345u);
     CHECK(v380_rd_le32(req + 8) == 0u); /* reserved */
     CHECK(v380_rd_le16(req + 12) == V380_MEDIA_FPS_REQUESTED);
     CHECK(v380_rd_le32(req + 14) == 0xaabbccddu);
-    CHECK(v380_rd_le32(req + 22) == V380_MEDIA_AUDIO_ON);
+    CHECK(v380_rd_le32(req + 18) == 0u); /* reserved */
+    /* The selector is the app's 0x1000 for app parity: it does not gate
+     * audio (docs/PROTOCOL.md section 5). */
+    CHECK(v380_rd_le32(req + 22) == V380_MEDIA_AUDIO_SELECTOR);
+    CHECK(V380_MEDIA_AUDIO_SELECTOR == 0x1000u);
     CHECK(v380_rd_le32(req + 26) == 1u); /* HD */
     CHECK(req[30] == 0x01u);
     CHECK(req[31] == 0x01u);
@@ -48,16 +52,16 @@ static int request_layout(void)
         CHECK(req[i] == 0);
     }
 
-    /* Audio off and SD quality. */
-    CHECK(v380_media_build_request(1u, 2u, false, V380_STREAM_SD, req) ==
+    /* SD quality carries the same selector. */
+    CHECK(v380_media_build_request(1u, 2u, V380_STREAM_SD, req) ==
           V380_MEDIA_E_OK);
-    CHECK(v380_rd_le32(req + 22) == V380_MEDIA_AUDIO_OFF);
+    CHECK(v380_rd_le32(req + 22) == V380_MEDIA_AUDIO_SELECTOR);
     CHECK(v380_rd_le32(req + 26) == 0u);
 
     /* Parameter validation. */
-    CHECK(v380_media_build_request(1u, 2u, true, (v380_stream_kind)9,
-                                   req) == V380_MEDIA_E_PARAM);
-    CHECK(v380_media_build_request(1u, 2u, true, V380_STREAM_SD, NULL) ==
+    CHECK(v380_media_build_request(1u, 2u, (v380_stream_kind)9, req) ==
+          V380_MEDIA_E_PARAM);
+    CHECK(v380_media_build_request(1u, 2u, V380_STREAM_SD, NULL) ==
           V380_MEDIA_E_PARAM);
     return 0;
 }
@@ -77,7 +81,7 @@ static int response_parse_no_ack(void)
     CHECK(resp.height == 720u);
     CHECK(resp.max_packet == 1400u);
     CHECK(resp.audio_freq_code == 1u);
-    CHECK(resp.audio_bits == 8u);
+    CHECK(resp.audio_bits == 16u);
     CHECK(resp.audio_channels == 1u);
 
     /* A failure result is parsed, not rejected. */

@@ -535,6 +535,43 @@ static int h264_cache_rejects_oversize_sps(void)
     return 0;
 }
 
+/* Media header layout (docs/PROTOCOL.md section 7) and outer frame-type
+ * classification (section 7 / 8). */
+static int media_header_and_kinds(void)
+{
+    uint8_t raw[V380_FRAME_MEDIA_HEADER_SIZE];
+    v380_media_header h;
+    const uint64_t ts = UINT64_C(0x0000018f22334455);
+    v380_wr_le32(raw + 0u, 0x01020304u);
+    v380_wr_le16(raw + 4u, V380_FRAME_TYPE_AUDIO);
+    v380_wr_le16(raw + 6u, 8000u);
+    v380_wr_le32(raw + 8u, (uint32_t)(ts & 0xffffffffu));
+    v380_wr_le32(raw + 12u, (uint32_t)(ts >> 32u));
+    CHECK(v380_frame_media_header(raw, sizeof(raw), &h) == V380_FRAME_OK);
+    CHECK(h.frame_id == 0x01020304u);
+    CHECK(h.media_type == V380_FRAME_TYPE_AUDIO);
+    CHECK(h.rate_hint == 8000u);
+    CHECK(h.timestamp_ms == ts);
+    CHECK(v380_frame_media_header(raw, sizeof(raw) - 1u, &h) ==
+          V380_FRAME_E_MALFORMED);
+    CHECK(v380_frame_media_header(NULL, sizeof(raw), &h) == V380_FRAME_E_PARAM);
+    CHECK(v380_frame_media_header(raw, sizeof(raw), NULL) ==
+          V380_FRAME_E_PARAM);
+
+    CHECK(v380_frame_kind_of(V380_FRAME_TYPE_I) == V380_FRAME_KIND_VIDEO);
+    CHECK(v380_frame_kind_of(V380_FRAME_TYPE_P) == V380_FRAME_KIND_VIDEO);
+    CHECK(v380_frame_kind_of(V380_FRAME_TYPE_AUDIO) == V380_FRAME_KIND_AUDIO);
+    CHECK(v380_frame_kind_of(V380_FRAME_TYPE_AUDIO_LEGACY) ==
+          V380_FRAME_KIND_AUDIO_LEGACY);
+    CHECK(v380_frame_kind_of(0x18u) == V380_FRAME_KIND_VIDEO_OTHER);
+    CHECK(v380_frame_kind_of(0x28u) == V380_FRAME_KIND_VIDEO_OTHER);
+    CHECK(v380_frame_kind_of(0x29u) == V380_FRAME_KIND_VIDEO_OTHER);
+    CHECK(v380_frame_kind_of(0x5cu) == V380_FRAME_KIND_VIDEO_OTHER);
+    CHECK(v380_frame_kind_of(0x5bu) == V380_FRAME_KIND_CONTROL);
+    CHECK(v380_frame_kind_of(0xfeu) == V380_FRAME_KIND_CONTROL);
+    return 0;
+}
+
 int main(void)
 {
     RUN(parser_single_fragment);
@@ -555,5 +592,6 @@ int main(void)
     RUN(h265_detection);
     RUN(h264_cache_update);
     RUN(h264_cache_rejects_oversize_sps);
+    RUN(media_header_and_kinds);
     return test_report();
 }

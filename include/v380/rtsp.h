@@ -2,26 +2,32 @@
 
 /* RTSP server (PLAN.md sections 6.2, 10.4 and 11; RFC 2326): one IPv4
  * listener, a fixed table of client sessions, TCP interleaved and unicast
- * UDP transports, and the fan-out of camera access units to subscribers.
+ * UDP transports, and the fan-out of camera media to subscribers.
  *
  * Session life: NEW -> (DESCRIBE) -> SETUP -> READY -> PLAY -> PLAYING
- * -> TEARDOWN/EOF. One connection carries one session and one video track;
- * the camera stream is selected at SETUP and streaming starts at PLAY
- * with the next keyframe (a client never joins mid-GOP).
+ * -> TEARDOWN/EOF. One connection carries one session on one camera
+ * stream, with up to two tracks: the H.264 video (trackID=0) and, when
+ * the stream offers audio, PCMA (trackID=1). A client that sets up only
+ * the video track never receives audio. Video starts at PLAY with the next
+ * keyframe (a client never joins mid-GOP); audio starts at the next audio
+ * frame.
  *
  * Fan-out: every published access unit is packetized into each
  * subscriber's own media queue, a ring of 64 KiB chunks taken from a pool
  * shared by all clients and holding interleaved frames ("$" channel
  * length packet) for both transports. Each chunk records its own fill
  * level, so a chunk closed on a frame boundary is sent without padding.
- * The queue is bounded (PLAN.md section 10.4): a client whose queue stays
- * non-empty for more than 2 s loses non-keyframes, one that cannot drain
- * within 10 s is disconnected, and a slow client never delays the camera
- * or the other clients.
+ * Audio waits in a second, fixed queue of its own, 20 packets (400 ms):
+ * it takes no chunk from the video pool and is dropped first when a client
+ * falls behind. The queues are bounded (PLAN.md section 10.4): a client
+ * whose video queue stays non-empty for more than 2 s loses non-keyframes
+ * and audio, one that cannot drain within 10 s is disconnected, and a slow
+ * client never delays the camera or the other clients.
  *
  * Liveness: each client owns one loop timer. A session is closed after
- * 60 s without an RTSP request or RTCP packet from the client; a
- * streaming client also receives an RTCP sender report every 5 s. */
+ * 60 s without an RTSP request or RTCP packet from the client; a streaming
+ * client also receives an RTCP sender report for every set-up track every
+ * 5 s. */
 
 #ifndef V380_RTSP_H
 #define V380_RTSP_H
@@ -60,6 +66,14 @@
 #define V380_RTSP_CHUNK_SIZE 65536u
 #define V380_RTSP_POOL_CHUNKS 1024u
 #define V380_RTSP_QUEUE_CHUNKS (V380_RTSP_QUEUE_MAX / V380_RTSP_CHUNK_SIZE)
+/* The audio queue holds whole frames in fixed slots: one slot is a 20 ms
+ * packet with its RTP and interleaved headers (the RTCP report and BYE
+ * of the audio track are shorter). Twenty slots are 400 ms of audio
+ * (PLAN.md section 10.4: "a few hundred milliseconds"). */
+#define V380_RTSP_AUDIO_FRAME_MAX                                       \
+    ((size_t)V380_RTP_INTERLEAVED_HEADER + (size_t)V380_RTP_HEADER_LEN + \
+     (size_t)V380_AUDIO_PACKET_BYTES)
+#define V380_RTSP_AUDIO_Q_PACKETS 20u
 /* Timeouts and pacing (PLAN.md sections 6.2, 10.4 and 11.3). */
 #define V380_RTSP_SESSION_TIMEOUT_MS 60000u
 #define V380_RTSP_SR_INTERVAL_MS 5000u
@@ -88,17 +102,52 @@ typedef enum {
     V380_RTSP_TR_UDP       /* unicast UDP to the client's port pair */
 } v380_rtsp_transport;
 
+/* The media tracks of a session, named by their RTSP control trackID
+ * (PLAN.md section 11.3): the video and, when the stream offers it, the
+ * audio track. */
+#define V380_RTSP_TRACK_VIDEO 0u
+#define V380_RTSP_TRACK_AUDIO 1u
+#define V380_RTSP_TRACKS 2u
+
+/* One media track of a session (M5). Its RTP identity is drawn at the
+ * track's SETUP so that the answer can name the SSRC; the audio track has
+ * a sequence number and an SSRC of its own. The endpoints belong to the
+ * session's transport: interleaved channels, or a UDP socket pair and the
+ * client's port pair that this track sends to. */
+typedef struct {
+    uint64_t packets;    /* RTP packets queued (sender report) */
+    uint64_t octets;     /* media bytes queued (sender report) */
+    uint64_t dropped;    /* media units dropped at this track */
+    struct sockaddr_in peer;      /* UDP RTP target */
+    struct sockaddr_in rtcp_peer; /* UDP RTCP target */
+    uint32_t ssrc;    /* RTP identity; random per session and track */
+    uint32_t seq;     /* sequence number of the next packet */
+    uint32_t last_ts; /* RTP timestamp of the last queued media unit */
+    int rtp_fd;       /* UDP RTP socket (send only), or -1 */
+    int rtcp_fd;      /* UDP RTCP socket, or -1 */
+    int rtcp_watch;   /* watcher slot of rtcp_fd, or -1 */
+    uint16_t server_port; /* server RTP port (UDP transport) */
+    uint8_t rtp_channel;  /* interleaved channel of the data packets */
+    uint8_t rtcp_channel; /* interleaved channel of the RTCP packets */
+    bool set_up; /* SETUP was accepted for this track */
+    bool keyed;   /* video: the client started from a keyframe */
+} v380_rtsp_track;
+
+/* One slot of the audio queue: an interleaved frame, never larger than a
+ * 20 ms packet with all its headers. */
+typedef struct {
+    uint8_t frame[V380_RTSP_AUDIO_FRAME_MAX];
+    uint16_t len;
+} v380_rtsp_audio_slot;
+
 /* Fields are grouped by size so the table of 64 clients wastes no memory
  * on padding; inside a group the order follows the session life. */
 typedef struct {
     /* 64-bit counters, clocks, and sizes. */
-    uint64_t packets;          /* RTP packets queued (sender report) */
-    uint64_t octets;           /* media bytes queued (sender report) */
     uint64_t last_activity_ms; /* last RTSP request or RTCP packet */
-    uint64_t last_sr_ms;       /* last sender report */
     uint64_t sdp_deadline_ms;  /* end of the DESCRIBE wait */
-    uint64_t queued_since_ms;  /* when the media queue went non-empty */
-    uint64_t dropped;          /* access units dropped at this client */
+    uint64_t queued_since_ms;  /* when the video queue went non-empty */
+    uint64_t sr_due_ms;        /* when the next sender-report round is due */
     uint64_t rate_window_ms;   /* start of the current request window */
     uint64_t requests;         /* RTSP requests received */
     uint64_t rtcp_rx;          /* RTCP packets received */
@@ -107,20 +156,16 @@ typedef struct {
     size_t ctrl_len;           /* bytes queued in ctrl */
     size_t q_first; /* bytes of the oldest media chunk already sent */
     size_t q_used;  /* bytes held in the newest media chunk */
-    size_t q_bytes; /* total media bytes queued */
+    size_t q_bytes; /* total video bytes queued */
+    /* Per-track state; the video track also owns the chunk queue above. */
+    v380_rtsp_track track[V380_RTSP_TRACKS];
     /* Descriptors and 32-bit state. */
     int fd;         /* control connection */
     int watch;      /* watcher slot of fd, or -1 */
-    int rtcp_fd;    /* UDP RTCP socket, or -1 */
-    int rtp_fd;     /* UDP RTP socket (send only), or -1 */
-    int rtcp_watch; /* watcher slot of rtcp_fd, or -1 */
     int timer;      /* loop timer handle, or -1 */
     v380_rtsp_client_state state;
-    v380_rtsp_transport transport;
+    v380_rtsp_transport transport; /* one transport for the whole session */
     uint32_t camera;   /* index into the server's camera table */
-    uint32_t ssrc;     /* RTP identity; random per session */
-    uint32_t seq;      /* sequence number of the next packet */
-    uint32_t last_ts;  /* RTP timestamp of the last queued access unit */
     uint32_t sdp_cseq; /* CSeq of the DESCRIBE being answered */
     uint32_t sdp_camera;
     v380_stream_kind sdp_quality;
@@ -128,34 +173,32 @@ typedef struct {
     uint32_t skip_left;  /* body or oversized frame bytes to drop */
     uint32_t q_head;     /* ring index of the oldest media chunk */
     uint32_t q_count;    /* media chunks held */
+    uint32_t audio_head;  /* ring index of the oldest queued audio frame */
+    uint32_t audio_count; /* audio frames queued */
     /* Fill level of every ring slot: non-newest chunks are closed on a
      * frame boundary and are usually not full. */
     uint32_t q_used_ring[V380_RTSP_QUEUE_CHUNKS];
     /* Addresses. */
-    struct sockaddr_in peer;      /* control peer; with UDP its port is
-                                   * replaced by the client's RTP port */
-    struct sockaddr_in rtcp_peer; /* UDP RTCP target */
-    uint16_t server_port;         /* server RTP port (UDP transport) */
-    /* Media send queue: ring of pool chunks holding whole interleaved
+    struct sockaddr_in peer; /* control peer */
+    /* Video send queue: ring of pool chunks holding whole interleaved
      * frames; only the newest chunk is open for appends (q_used), and
      * q_used_ring records every chunk's fill level. */
     uint16_t q_chunks[V380_RTSP_QUEUE_CHUNKS];
     /* Bytes. */
-    uint8_t rtp_channel;
-    uint8_t rtcp_channel;
     char peer_ip[INET_ADDRSTRLEN];
     char local_ip[INET_ADDRSTRLEN]; /* server side of the connection */
     char session[V380_RTSP_SESSION_ID_LEN + 1];
     char sdp_base[V380_RTSP_URL_MAX]; /* Content-Base of that DESCRIBE */
     bool active;
     bool bound;    /* SETUP selected a camera stream */
-    bool keyed;    /* the client started from a keyframe */
     bool wait_sdp; /* a DESCRIBE waits for SPS/PPS (PLAN.md 11.3) */
     bool sdp_has_cseq;
     bool want_out; /* current EPOLLOUT interest */
     /* Buffers. */
     uint8_t ctrl[V380_RTSP_CTRL_MAX]; /* responses waiting for the socket */
     uint8_t rx[V380_RTSP_RX_SIZE];    /* request heads, interleaved frames */
+    /* Audio send queue (the audio track's), a bounded ring of its own. */
+    v380_rtsp_audio_slot audio_q[V380_RTSP_AUDIO_Q_PACKETS];
 } v380_rtsp_client;
 
 typedef struct {
@@ -171,6 +214,11 @@ typedef struct {
     size_t free_count;
     /* RTP timestamp of the latest access unit published per stream. */
     uint32_t stream_ts[V380_CONFIG_MAX_CAMERAS][V380_STREAM_COUNT];
+    /* Audio: where the latest published frame ended, which is the
+     * timestamp of the next audio packet. A frame never starts before
+     * it, so audio bursts cannot overlap on the timeline. */
+    uint32_t stream_audio_ts[V380_CONFIG_MAX_CAMERAS][V380_STREAM_COUNT];
+    bool stream_audio_valid[V380_CONFIG_MAX_CAMERAS][V380_STREAM_COUNT];
     v380_rtsp_client clients[V380_RTSP_MAX_CLIENTS];
 } v380_rtsp_server;
 
@@ -288,5 +336,14 @@ void v380_rtsp_on_timer(v380_rtsp_server *rs, uint32_t id, v380_loop *loop);
 void v380_rtsp_publish(v380_rtsp_server *rs, v380_loop *loop, uint32_t camera,
                        v380_stream_kind quality, const uint8_t *au, size_t len,
                        const v380_h264_info *info, bool key_hint);
+
+/* Fans one decrypted audio frame (the frame bus for audio) out to the
+ * PLAYING subscribers that set up the audio track: pcm holds packets
+ * 20 ms G.711 A-law packets, on the same publish clock as the video. Audio
+ * has no keyframe gate and goes through the bounded audio queue of each
+ * client; a queue that cannot hold the whole frame drops it. */
+void v380_rtsp_publish_audio(v380_rtsp_server *rs, v380_loop *loop,
+                             uint32_t camera, v380_stream_kind quality,
+                             const uint8_t *pcm, size_t packets);
 
 #endif /* V380_RTSP_H */

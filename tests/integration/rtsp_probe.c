@@ -9,6 +9,7 @@
  * TEARDOWN.
  *
  * usage: rtsp_probe <rtsp-url> [tcp|udp] [seconds] [expect-describe=<code>]
+ *                   [video-only] [expect-audio=yes|no|0]
  *        rtsp_probe --free-port        print a free TCP port and exit
  *
  * Prints one summary line and exits 0 when every check passed. Harness
@@ -29,10 +30,12 @@
 
 #include "v380/log.h" /* V380_PRINTF_FMT, the project's format annotation */
 
+#define PT_PCMA 8u
 #define PT_H264 96u
 #define PT_SR 200u
 #define PT_RR 201u
 #define PT_BYE 203u
+#define AUDIO_PACKET_BYTES 160u
 #define NAL_NON_IDR 1u
 #define NAL_IDR 5u
 #define NAL_SPS 7u
@@ -46,10 +49,14 @@
 #define IO_TIMEOUT_US 500000
 
 static int g_fd = -1;
-static int g_rtp = -1;  /* client RTP socket of the UDP transport */
-static int g_rtcp = -1; /* client RTCP socket of the UDP transport */
+static int g_rtp = -1;   /* client video RTP socket of the UDP transport */
+static int g_rtcp = -1;  /* client video RTCP socket of the UDP transport */
+static int g_artp = -1;  /* client audio RTP socket of the UDP transport */
+static int g_artcp = -1; /* client audio RTCP socket of the UDP transport */
 static int g_rtp_channel = 0;
 static int g_rtcp_channel = 1;
+static int g_audio_rtp_channel = 2;
+static int g_audio_rtcp_channel = 3;
 static unsigned g_cseq = 0;
 static char g_url[384];
 static char g_host[64];
@@ -57,7 +64,12 @@ static unsigned g_port = 0;
 static char g_session[64];
 static uint32_t g_ssrc = 0;
 static int g_have_ssrc = 0;
+static uint32_t g_audio_ssrc = 0;
+static int g_have_audio_ssrc = 0;
 static unsigned g_server_rtcp_port = 0;
+static unsigned g_audio_server_rtcp_port = 0;
+static int g_sdp_has_audio = 0;
+static int g_audio_setup = 0;
 
 static uint8_t g_buf[RX_MAX];
 static size_t g_len = 0;
@@ -66,7 +78,7 @@ static size_t g_resp_len = 0;
 static int g_resp_status = -1; /* status of the complete response */
 static int g_eof = 0;
 
-/* RTP state and statistics. */
+/* Video RTP state and statistics. */
 static uint32_t g_seq = 0;
 static int g_have_seq = 0;
 static uint32_t g_last_ts = 0; /* timestamp of the previous access unit */
@@ -89,6 +101,16 @@ static unsigned long g_keyframes = 0;
 static unsigned long g_p_frames = 0;
 static unsigned long g_sr = 0;
 static unsigned long g_keepalives = 0;
+
+/* Audio RTP state and statistics (PCMA, PT 8, 8 kHz mono). */
+static uint32_t g_audio_seq = 0;
+static int g_have_audio_seq = 0;
+static uint32_t g_audio_last_ts = 0;
+static int g_have_audio_last_ts = 0;
+static unsigned g_audio_info_seq = 0;
+static int g_have_audio_info_seq = 0;
+static unsigned long g_audio_packets = 0;
+static unsigned long g_audio_sr = 0;
 
 static void die(const char *fmt, ...) V380_PRINTF_FMT(1, 2);
 
@@ -338,25 +360,88 @@ static void on_rtp(const uint8_t *p, size_t len)
     g_bytes += len + 12u;
 }
 
-static void on_rtcp(const uint8_t *p, size_t len)
+static void on_audio_rtp(const uint8_t *p, size_t len)
+{
+    uint16_t seq;
+    uint32_t ts;
+    uint32_t ssrc;
+    if (!g_audio_setup) {
+        die("audio RTP received without audio SETUP");
+    }
+    if (len != 12u + AUDIO_PACKET_BYTES) {
+        die("audio RTP length %zu, expected %u", len, 12u + AUDIO_PACKET_BYTES);
+    }
+    if (((p[0] >> 6) != 2u) || ((p[0] & 0x3fu) != 0u)) {
+        die("unexpected audio RTP flags");
+    }
+    if ((p[1] & 0x7fu) != PT_PCMA) {
+        die("unexpected audio RTP payload type %u", (unsigned)(p[1] & 0x7fu));
+    }
+    if ((p[1] & 0x80u) != 0u) {
+        die("audio RTP packet has marker bit set");
+    }
+    seq = (uint16_t)(((uint32_t)p[2] << 8u) | p[3]);
+    ts = be32(p + 4);
+    ssrc = be32(p + 8);
+    if (!g_have_audio_seq) {
+        if (g_have_audio_info_seq && (seq != g_audio_info_seq)) {
+            die("first audio sequence %u differs from RTP-Info %u", seq,
+                g_audio_info_seq);
+        }
+        g_have_audio_seq = 1;
+    } else if (seq != (uint16_t)(g_audio_seq + 1u)) {
+        die("audio sequence jump: %u after %u (%lu packets)", seq, g_audio_seq,
+            g_audio_packets);
+    }
+    g_audio_seq = seq;
+    if (g_have_audio_ssrc && (ssrc != g_audio_ssrc)) {
+        die("audio SSRC changed mid-stream");
+    }
+    if (g_have_ssrc && (ssrc == g_ssrc)) {
+        die("audio SSRC collides with video SSRC");
+    }
+    g_audio_ssrc = ssrc;
+    g_have_audio_ssrc = 1;
+    if (g_have_audio_last_ts) {
+        uint32_t delta = ts - g_audio_last_ts;
+        if ((delta < AUDIO_PACKET_BYTES) || (delta > 0x80000000u)) {
+            die("audio timestamp overlapped or went backwards: %u after %u", ts,
+                g_audio_last_ts);
+        }
+    }
+    g_audio_last_ts = ts;
+    g_have_audio_last_ts = 1;
+    g_audio_packets++;
+}
+
+static void on_rtcp(const uint8_t *p, size_t len, uint32_t expected_ssrc,
+                    int have_ssrc, unsigned long *sr_count)
 {
     if ((len < 4u) || (p[0] >> 6) != 2u) {
         die("malformed RTCP packet from the server");
     }
     if (p[1] == PT_SR) {
-        if ((len != 28u) || (be32(p + 4) != g_ssrc)) {
+        if ((len != 28u) || (have_ssrc && (be32(p + 4) != expected_ssrc))) {
             die("bad sender report");
         }
-        g_sr++;
+        (*sr_count)++;
+    } else if (p[1] == PT_BYE) {
+        if ((len != 8u) || (have_ssrc && (be32(p + 4) != expected_ssrc))) {
+            die("bad BYE packet");
+        }
     }
 }
 
 static void on_stream_frame(int channel, const uint8_t *p, size_t len)
 {
     if (channel == g_rtcp_channel) {
-        on_rtcp(p, len);
+        on_rtcp(p, len, g_ssrc, g_have_ssrc, &g_sr);
     } else if (channel == g_rtp_channel) {
         on_rtp(p, len);
+    } else if (g_audio_setup && (channel == g_audio_rtcp_channel)) {
+        on_rtcp(p, len, g_audio_ssrc, g_have_audio_ssrc, &g_audio_sr);
+    } else if (g_audio_setup && (channel == g_audio_rtp_channel)) {
+        on_audio_rtp(p, len);
     } else {
         die("interleaved frame on unknown channel %d", channel);
     }
@@ -406,7 +491,7 @@ static void read_control(void)
     feed();
 }
 
-static void read_datagram(int fd, int rtcp)
+static void read_datagram(int fd, int audio, int rtcp)
 {
     static uint8_t datagram[65536];
     ssize_t n = recv(fd, datagram, sizeof(datagram), 0);
@@ -414,7 +499,14 @@ static void read_datagram(int fd, int rtcp)
         die("recv on the UDP socket");
     }
     if (rtcp) {
-        on_rtcp(datagram, (size_t)n);
+        if (audio) {
+            on_rtcp(datagram, (size_t)n, g_audio_ssrc, g_have_audio_ssrc,
+                    &g_audio_sr);
+        } else {
+            on_rtcp(datagram, (size_t)n, g_ssrc, g_have_ssrc, &g_sr);
+        }
+    } else if (audio) {
+        on_audio_rtp(datagram, (size_t)n);
     } else {
         on_rtp(datagram, (size_t)n);
     }
@@ -425,11 +517,13 @@ static void read_datagram(int fd, int rtcp)
 static void pump(int want_response, uint64_t deadline_ms)
 {
     for (;;) {
-        struct pollfd fds[3];
+        struct pollfd fds[5];
         int n = 0;
         int rc;
         int rtp_slot = -1;
         int rtcp_slot = -1;
+        int artp_slot = -1;
+        int artcp_slot = -1;
         if (want_response && (g_resp_status >= 0)) {
             return;
         }
@@ -457,6 +551,20 @@ static void pump(int want_response, uint64_t deadline_ms)
             fds[n].revents = 0;
             n++;
         }
+        if (g_artp >= 0) {
+            artp_slot = n;
+            fds[n].fd = g_artp;
+            fds[n].events = POLLIN;
+            fds[n].revents = 0;
+            n++;
+        }
+        if (g_artcp >= 0) {
+            artcp_slot = n;
+            fds[n].fd = g_artcp;
+            fds[n].events = POLLIN;
+            fds[n].revents = 0;
+            n++;
+        }
         rc = poll(fds, (nfds_t)n, 200);
         if (rc < 0) {
             if (errno == EINTR) {
@@ -465,10 +573,16 @@ static void pump(int want_response, uint64_t deadline_ms)
             die("poll");
         }
         if ((rtp_slot >= 0) && (fds[rtp_slot].revents != 0)) {
-            read_datagram(g_rtp, 0);
+            read_datagram(g_rtp, 0, 0);
         }
         if ((rtcp_slot >= 0) && (fds[rtcp_slot].revents != 0)) {
-            read_datagram(g_rtcp, 1);
+            read_datagram(g_rtcp, 0, 1);
+        }
+        if ((artp_slot >= 0) && (fds[artp_slot].revents != 0)) {
+            read_datagram(g_artp, 1, 0);
+        }
+        if ((artcp_slot >= 0) && (fds[artcp_slot].revents != 0)) {
+            read_datagram(g_artcp, 1, 1);
         }
         if (fds[0].revents != 0) {
             read_control();
@@ -485,11 +599,11 @@ static void pump(int want_response, uint64_t deadline_ms)
 /* --- requests --------------------------------------------------------------
  */
 
-static int request(const char *method, const char *headers)
+static int request_url(const char *method, const char *url, const char *headers)
 {
     char req[1024];
     int n = snprintf(req, sizeof(req), "%s %s RTSP/1.0\r\nCSeq: %u\r\n%s\r\n",
-                     method, g_url, ++g_cseq, headers);
+                     method, url, ++g_cseq, headers);
     size_t sent = 0;
     if ((n <= 0) || ((size_t)n >= sizeof(req))) {
         die("request does not fit");
@@ -520,6 +634,11 @@ static int request(const char *method, const char *headers)
     return g_resp_status;
 }
 
+static int request(const char *method, const char *headers)
+{
+    return request_url(method, g_url, headers);
+}
+
 static void expect(int status, int wanted, const char *what)
 {
     if (status != wanted) {
@@ -528,8 +647,8 @@ static void expect(int status, int wanted, const char *what)
     }
 }
 
-/* Binds the client's UDP port pair on loopback: even RTP, odd RTCP. */
-static void open_udp_pair(unsigned *port)
+/* Binds a UDP port pair on loopback: even RTP, odd RTCP. */
+static void open_udp_pair_into(int *rtp_fd, int *rtcp_fd, unsigned *port)
 {
     struct sockaddr_in sa;
     struct sockaddr_in actual;
@@ -566,8 +685,8 @@ static void open_udp_pair(unsigned *port)
             a = -1;
             continue;
         }
-        g_rtp = a;
-        g_rtcp = b;
+        *rtp_fd = a;
+        *rtcp_fd = b;
         return;
     }
     die("no even UDP port pair on loopback");
@@ -575,24 +694,24 @@ static void open_udp_pair(unsigned *port)
 
 /* Receiver report to the server's RTCP socket: what a player sends to
  * keep a UDP session alive. */
-static void send_receiver_report(void)
+static void send_receiver_report(int rtcp_fd, unsigned server_rtcp_port)
 {
     static const uint8_t rr[8] = {0x80, PT_RR, 0, 1, 0, 0, 0, 0};
     struct sockaddr_in sa;
     memset(&sa, 0, sizeof(sa));
     sa.sin_family = AF_INET;
-    sa.sin_port = htons((uint16_t)g_server_rtcp_port);
+    sa.sin_port = htons((uint16_t)server_rtcp_port);
     if (inet_pton(AF_INET, g_host, &sa.sin_addr) != 1) {
         die("bad server address");
     }
-    if (sendto(g_rtcp, rr, sizeof(rr), 0, (const struct sockaddr *)&sa,
+    if (sendto(rtcp_fd, rr, sizeof(rr), 0, (const struct sockaddr *)&sa,
                sizeof(sa)) != (ssize_t)sizeof(rr)) {
         die("sendto RTCP");
     }
 }
 
-/* Streams for seconds, sending a keepalive (and, over UDP, a receiver
- * report) once a second. */
+/* Streams for seconds, sending a keepalive (and, over UDP, receiver
+ * reports) once a second. */
 static void stream_for(unsigned seconds)
 {
     char headers[96];
@@ -602,8 +721,11 @@ static void stream_for(unsigned seconds)
         snprintf(headers, sizeof(headers), "Session: %s\r\n", g_session);
         expect(request("GET_PARAMETER", headers), 200, "keepalive");
         g_keepalives++;
-        if (g_rtp >= 0) {
-            send_receiver_report();
+        if (g_rtcp >= 0) {
+            send_receiver_report(g_rtcp, g_server_rtcp_port);
+        }
+        if (g_artcp >= 0) {
+            send_receiver_report(g_artcp, g_audio_server_rtcp_port);
         }
     }
 }
@@ -703,42 +825,85 @@ static void describe(int expect_describe, int wanted)
     if (strstr(g_resp, "a=control:trackID=0\r\n") == NULL) {
         die("SDP lacks the track control URL");
     }
+    if (strstr(g_resp, "m=audio 0 RTP/AVP 8\r\n") != NULL) {
+        if ((strstr(g_resp, "a=rtpmap:8 PCMA/8000/1\r\n") == NULL) ||
+            (strstr(g_resp, "a=ptime:20\r\n") == NULL) ||
+            (strstr(g_resp, "a=control:trackID=1\r\n") == NULL)) {
+            die("SDP audio track is incomplete: %.300s", g_resp);
+        }
+        g_sdp_has_audio = 1;
+    } else if (strstr(g_resp, "m=audio") != NULL) {
+        die("unexpected audio media line in SDP: %.300s", g_resp);
+    }
 }
 
-/* SETUP over the chosen transport; remembers the session, the SSRC, and
- * (over UDP) the server's RTCP port. */
-static void setup(int udp)
+/* SETUP one track (0 = video, 1 = audio) over the chosen transport. */
+static void setup_track(int track, int udp)
 {
+    char url[416];
     char headers[256];
     char transport[256];
     char session[64];
     const char *value;
-    const char *ssrc;
+    const char *ssrc_str;
     unsigned port = 0;
+    int rtp_ch = (track == 0) ? g_rtp_channel : g_audio_rtp_channel;
+    int rtcp_ch = (track == 0) ? g_rtcp_channel : g_audio_rtcp_channel;
+    snprintf(url, sizeof(url), "%s/trackID=%d", g_url, track);
     if (udp) {
-        open_udp_pair(&port);
+        if (track == 0) {
+            open_udp_pair_into(&g_rtp, &g_rtcp, &port);
+        } else {
+            open_udp_pair_into(&g_artp, &g_artcp, &port);
+        }
+        if (track == 0) {
+            snprintf(headers, sizeof(headers),
+                     "Transport: RTP/AVP;unicast;client_port=%u-%u\r\n", port,
+                     port + 1u);
+        } else {
+            snprintf(headers, sizeof(headers),
+                     "Session: %s\r\n"
+                     "Transport: RTP/AVP;unicast;client_port=%u-%u\r\n",
+                     g_session, port, port + 1u);
+        }
+    } else if (track == 0) {
         snprintf(headers, sizeof(headers),
-                 "Transport: RTP/AVP;unicast;client_port=%u-%u\r\n", port,
-                 port + 1u);
+                 "Transport: RTP/AVP/TCP;unicast;interleaved=%d-%d\r\n", rtp_ch,
+                 rtcp_ch);
     } else {
         snprintf(headers, sizeof(headers),
+                 "Session: %s\r\n"
                  "Transport: RTP/AVP/TCP;unicast;interleaved=%d-%d\r\n",
-                 g_rtp_channel, g_rtcp_channel);
+                 g_session, rtp_ch, rtcp_ch);
     }
-    expect(request("SETUP", headers), 200, "SETUP");
+    expect(request_url("SETUP", url, headers), 200,
+           (track == 0) ? "SETUP video" : "SETUP audio");
     value = header_value("Session: ", session, sizeof(session));
     if ((value == NULL) || (strchr(session, ';') == NULL)) {
         die("SETUP answer lacks a session with a timeout: %.200s", g_resp);
     }
     *strchr(session, ';') = '\0';
-    snprintf(g_session, sizeof(g_session), "%s", session);
+    if (track == 0) {
+        snprintf(g_session, sizeof(g_session), "%s", session);
+    } else if (strcmp(g_session, session) != 0) {
+        die("audio SETUP returned a different session id");
+    }
     value = header_value("Transport: ", transport, sizeof(transport));
-    ssrc = (value != NULL) ? strstr(transport, ";ssrc=") : NULL;
-    if (ssrc == NULL) {
+    ssrc_str = (value != NULL) ? strstr(transport, ";ssrc=") : NULL;
+    if (ssrc_str == NULL) {
         die("SETUP answer lacks the transport parameters: %.200s", g_resp);
     }
-    g_ssrc = (uint32_t)strtoul(ssrc + 6, NULL, 16);
-    g_have_ssrc = 1;
+    if (track == 0) {
+        g_ssrc = (uint32_t)strtoul(ssrc_str + 6, NULL, 16);
+        g_have_ssrc = 1;
+    } else {
+        g_audio_ssrc = (uint32_t)strtoul(ssrc_str + 6, NULL, 16);
+        g_have_audio_ssrc = 1;
+        if (g_audio_ssrc == g_ssrc) {
+            die("audio SETUP reused the video SSRC");
+        }
+        g_audio_setup = 1;
+    }
     if (udp) {
         int lo = 0;
         int hi = 0;
@@ -754,12 +919,18 @@ static void setup(int udp)
             (server_lo <= 0)) {
             die("UDP ports were not echoed: %.100s", transport);
         }
-        g_server_rtcp_port = (unsigned)server_hi;
+        if (track == 0) {
+            g_server_rtcp_port = (unsigned)server_hi;
+        } else {
+            if ((unsigned)server_hi == g_server_rtcp_port) {
+                die("audio UDP track reused the video server ports");
+            }
+            g_audio_server_rtcp_port = (unsigned)server_hi;
+        }
     } else {
         char expected[96];
         snprintf(expected, sizeof(expected),
-                 "RTP/AVP/TCP;unicast;interleaved=%d-%d;", g_rtp_channel,
-                 g_rtcp_channel);
+                 "RTP/AVP/TCP;unicast;interleaved=%d-%d;", rtp_ch, rtcp_ch);
         if (strncmp(transport, expected, strlen(expected)) != 0) {
             die("bad TCP Transport header: %.100s", transport);
         }
@@ -770,6 +941,11 @@ int main(int argc, char **argv)
 {
     int udp = 0;
     int wanted = -1;
+    int video_only = 0;
+    /* expect_audio: -1 = auto (require packets iff SDP has audio),
+     * 0 = require SDP has no audio, 1 = require SDP + packets,
+     * 2 = require SDP has audio, expect 0 audio packets. */
+    int expect_audio = -1;
     unsigned seconds = 3u;
     char headers[96];
     const char *info;
@@ -778,10 +954,11 @@ int main(int argc, char **argv)
         print_free_port();
         return 0;
     }
-    if ((argc < 2) || (argc > 5)) {
+    if ((argc < 2) || (argc > 7)) {
         fprintf(stderr,
                 "usage: %s <rtsp-url> [tcp|udp] [seconds] "
-                "[expect-describe=<code>]\n       %s --free-port\n",
+                "[expect-describe=<code>] [video-only] "
+                "[expect-audio=yes|no|0]\n       %s --free-port\n",
                 argv[0], argv[0]);
         return 2;
     }
@@ -790,6 +967,14 @@ int main(int argc, char **argv)
             udp = 0;
         } else if (strcmp(argv[i], "udp") == 0) {
             udp = 1;
+        } else if (strcmp(argv[i], "video-only") == 0) {
+            video_only = 1;
+        } else if (strcmp(argv[i], "expect-audio=yes") == 0) {
+            expect_audio = 1;
+        } else if (strcmp(argv[i], "expect-audio=no") == 0) {
+            expect_audio = 0;
+        } else if (strcmp(argv[i], "expect-audio=0") == 0) {
+            expect_audio = 2;
         } else if (strncmp(argv[i], "expect-describe=", 16) == 0) {
             wanted = atoi(argv[i] + 16);
         } else {
@@ -803,15 +988,34 @@ int main(int argc, char **argv)
     connect_control();
     expect(request("OPTIONS", ""), 200, "OPTIONS");
     describe(wanted >= 0, wanted);
-    setup(udp);
+    if ((expect_audio == 0) && g_sdp_has_audio) {
+        die("expected no audio in SDP, but trackID=1 was advertised");
+    }
+    if (((expect_audio == 1) || (expect_audio == 2)) && !g_sdp_has_audio) {
+        die("expected audio in SDP, but trackID=1 was absent");
+    }
+    setup_track(0, udp);
+    if (g_sdp_has_audio && !video_only) {
+        setup_track(1, udp);
+    }
     snprintf(headers, sizeof(headers), "Session: %s\r\n", g_session);
     expect(request("PLAY", headers), 200, "PLAY");
-    info = strstr(g_resp, ";seq=");
+    info = strstr(g_resp, "trackID=0;seq=");
     if (info == NULL) {
-        die("PLAY answer lacks RTP-Info: %.200s", g_resp);
+        die("PLAY answer lacks video RTP-Info: %.200s", g_resp);
     }
-    g_info_seq = (unsigned)strtoul(info + 5, NULL, 10);
+    g_info_seq = (unsigned)strtoul(info + 14, NULL, 10);
     g_have_info_seq = 1;
+    if (g_audio_setup) {
+        const char *ainfo = strstr(g_resp, "trackID=1;seq=");
+        if (ainfo == NULL) {
+            die("PLAY answer lacks audio RTP-Info: %.200s", g_resp);
+        }
+        g_audio_info_seq = (unsigned)strtoul(ainfo + 14, NULL, 10);
+        g_have_audio_info_seq = 1;
+    } else if (strstr(g_resp, "trackID=1") != NULL) {
+        die("PLAY RTP-Info mentioned trackID=1 when audio was not set up");
+    }
     au_reset();
     stream_for(seconds);
     /* The packets were checked as they arrived; media must have flowed. */
@@ -831,9 +1035,24 @@ int main(int argc, char **argv)
     if ((seconds >= 6u) && (g_sr == 0u)) {
         die("no sender report within %u seconds", seconds);
     }
+    if (g_audio_setup) {
+        if (expect_audio == 2) {
+            if (g_audio_packets != 0u) {
+                die("expected 0 audio packets, received %lu", g_audio_packets);
+            }
+        } else {
+            if (g_audio_packets == 0u) {
+                die("no audio RTP received");
+            }
+            if ((seconds >= 6u) && (g_audio_sr == 0u)) {
+                die("no audio sender report within %u seconds", seconds);
+            }
+        }
+    } else if (g_audio_packets != 0u) {
+        die("unexpected audio packets without audio SETUP");
+    }
     expect(request("TEARDOWN", headers), 200, "TEARDOWN");
-    /* A clean teardown: a playing client gets its BYE, then the end of
-     * the connection. */
+    /* A clean teardown: a playing client gets its BYE(s), then EOF. */
     deadline = now_ms() + 2000u;
     while (!g_eof) {
         if (now_ms() >= deadline) {
@@ -843,8 +1062,9 @@ int main(int argc, char **argv)
     }
     printf("rtsp_probe: ok transport=%s seconds=%u packets=%lu aus=%lu "
            "keyframes=%lu inter=%lu bytes=%lu sender_reports=%lu "
-           "keepalives=%lu min_ts_delta=%u\n",
+           "audio_packets=%lu audio_sr=%lu keepalives=%lu min_ts_delta=%u\n",
            udp ? "udp" : "tcp", seconds, g_packets, g_aus, g_keyframes,
-           g_p_frames, g_bytes, g_sr, g_keepalives, g_min_ts_delta);
+           g_p_frames, g_bytes, g_sr, g_audio_packets, g_audio_sr,
+           g_keepalives, g_min_ts_delta);
     return 0;
 }

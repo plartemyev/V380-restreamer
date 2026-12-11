@@ -1,11 +1,13 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 #
-# Optional M4 acceptance test (PLAN.md section 19: "ffprobe/VLC play mock
-# stream"): a real FFmpeg client plays the mock camera through the
-# service over TCP interleaved and over UDP. ffprobe must recognise the
-# H.264 stream and its size, and ffmpeg must decode two seconds without a
-# single error. Runs only where ffprobe and ffmpeg are installed.
+# Optional M4/M5 acceptance test (PLAN.md section 19: "ffprobe shows
+# H.264 + PCMA 8 kHz mono; audio plays in ffmpeg/VLC and stays aligned with
+# video"): a real FFmpeg client plays the mock camera through the service
+# over TCP interleaved and over UDP. ffprobe must recognise both tracks,
+# ffmpeg must decode two seconds without error, and a 3 s remux must keep
+# video and audio timelines aligned. Runs only where ffprobe and ffmpeg are
+# installed.
 # args: <service binary> <mock camera binary> <rtsp probe binary> <ffprobe>
 
 set -eu
@@ -65,26 +67,54 @@ printf '[server]\nbind = 127.0.0.1\nrtsp_port = %s\n[camera front]\nid = 12345\n
 svc_pid=$!
 i=0
 while [ $i -lt 150 ]; do
-    if grep -q 'event=h264_ready camera=front stream=sd' "$base/svc.log" 2>/dev/null; then
+    if grep -q 'event=h264_ready camera=front stream=sd' "$base/svc.log" 2>/dev/null &&
+        grep -q 'event=audio_ready camera=front stream=sd' "$base/svc.log" 2>/dev/null; then
         break
     fi
     i=$((i + 1))
     sleep 0.1
 done
 grep -q 'event=h264_ready camera=front stream=sd' "$base/svc.log" ||
-    fail "service never streamed: $(tail -n 3 "$base/svc.log")"
+    fail "service never streamed video: $(tail -n 3 "$base/svc.log")"
+grep -q 'event=audio_ready camera=front stream=sd' "$base/svc.log" ||
+    fail "service never streamed audio: $(tail -n 3 "$base/svc.log")"
 
 url=rtsp://127.0.0.1:$rtsp_port/cam/front/sd
 for transport in tcp udp; do
-    # The mock clip is 160x90 H.264 (tests/mock/mock_clip.h).
-    out=$("$ffprobe" -v error -rtsp_transport "$transport" -i "$url" \
-        -show_entries stream=codec_name,width,height -of csv=p=0) ||
-        fail "ffprobe could not open the $transport stream"
-    [ "$out" = "h264,160,90" ] || fail "ffprobe saw '$out' over $transport"
-    # -err_detect explode turns any decode error into a failure.
+    # The mock clip is 160x90 H.264 + 8 kHz mono G.711 A-law (PCMA).
+    vout=$("$ffprobe" -v error -rtsp_transport "$transport" -i "$url" \
+        -select_streams v -show_entries stream=codec_name,width,height \
+        -of csv=p=0) ||
+        fail "ffprobe could not open the $transport video stream"
+    [ "$vout" = "h264,160,90" ] || fail "ffprobe saw video '$vout' over $transport"
+    aout=$("$ffprobe" -v error -rtsp_transport "$transport" -i "$url" \
+        -select_streams a \
+        -show_entries stream=codec_name,sample_rate,channel_layout \
+        -of csv=p=0) ||
+        fail "ffprobe could not open the $transport audio stream"
+    [ "$aout" = "pcm_alaw,8000,mono" ] ||
+        fail "ffprobe saw audio '$aout' over $transport"
+    # -err_detect explode turns any decode error on either track into a failure.
     "$ffmpeg" -v error -err_detect explode -rtsp_transport "$transport" \
         -i "$url" -t 2 -f null - > "$base/decode.$transport" 2>&1 ||
         fail "ffmpeg could not decode the $transport stream: $(cat "$base/decode.$transport")"
+    # Remux 3 s into Matroska and verify both tracks stay aligned in time.
+    mkv=$base/av.$transport.mkv
+    "$ffmpeg" -v error -rtsp_transport "$transport" -i "$url" -t 3 \
+        -c copy "$mkv" -y > "$base/remux.$transport" 2>&1 ||
+        fail "ffmpeg could not remux $transport: $(cat "$base/remux.$transport")"
+    vspan=$("$ffprobe" -v error -select_streams v -show_entries packet=pts_time \
+        -of csv=p=0 "$mkv" | awk 'NR==1{f=$1} {l=$1; n++} END{printf "%d %.3f %.3f", n+0, f+0, (l-f)+0}')
+    aspan=$("$ffprobe" -v error -select_streams a -show_entries packet=pts_time \
+        -of csv=p=0 "$mkv" | awk 'NR==1{f=$1} {l=$1; n++} END{printf "%d %.3f %.3f", n+0, f+0, (l-f)+0}')
+    awk -v vs="$vspan" -v as="$aspan" 'BEGIN {
+        split(vs, v, " "); split(as, a, " ");
+        if (v[1] < 20 || a[1] < 60) exit 1;
+        if (v[3] < 1.5 || a[3] < 1.5) exit 2;
+        df = v[2] - a[2]; if (df < 0) df = -df;
+        ds = v[3] - a[3]; if (ds < 0) ds = -ds;
+        if (df > 0.6 || ds > 0.6) exit 3;
+    }' || fail "A/V alignment check failed over $transport (video=[$vspan] audio=[$aspan])"
 done
 
 kill -TERM "$svc_pid"

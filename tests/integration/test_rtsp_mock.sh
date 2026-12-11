@@ -2,14 +2,16 @@
 # SPDX-License-Identifier: GPL-2.0-only
 #
 # Integration test: RTSP against the mock camera (PLAN.md sections 17 and
-# 19, M4 acceptance). Scenarios: a TCP-interleaved client plays the mock
-# stream, a second client joins it and leaves early without disturbing the
-# first, a UDP client keeps its session alive with receiver reports and is
-# sent a sender report, an unknown stream is refused, and the service
-# shuts down cleanly while a client is still attached. The mock now sends
-# a non-zero media header, so the stream reaching the clients also shows
-# that the decoder skips it. Every scenario asserts that no secret
-# material appears in the logs.
+# 19, M4/M5 acceptance). Scenarios: a TCP-interleaved client plays H.264 +
+# PCMA audio, a video-only client receives only video on an audio-enabled
+# stream, a second client joins and leaves early without disturbing the
+# first, a UDP client keeps its two-track session alive with receiver
+# reports and receives both sender reports, an unknown stream is refused,
+# the service shuts down cleanly while a client is attached, audio = off
+# produces a valid video-only stream while the mock still sends audio,
+# silence passes through, malformed and legacy type-0x16 audio drop without
+# affecting video, and mid-stream audio stop leaves video running. Every
+# scenario asserts that no secret material appears in the logs.
 # args: <service binary> <mock camera binary> <rtsp probe binary>
 
 set -eu
@@ -47,8 +49,12 @@ fail() {
     exit 1
 }
 
-start_mock() { # $1=port (0 = ephemeral), $2=mode
-    "$mock" "$1" 1001 "$2" > "$base/mock.out" 2>&1 &
+start_mock() { # $1=port (0 = ephemeral), $2=mode, [$3=audio mode]
+    if [ -n "${3:-}" ]; then
+        "$mock" "$1" 1001 "$2" "$3" > "$base/mock.out" 2>&1 &
+    else
+        "$mock" "$1" 1001 "$2" > "$base/mock.out" 2>&1 &
+    fi
     mock_pid=$!
     i=0
     while [ $i -lt 50 ]; do
@@ -69,10 +75,27 @@ stop_mock() {
     mock_pid=0
 }
 
-write_conf() { # $1=camera port; the listener takes a free loopback port
+stop_svc() {
+    kill -TERM "$svc_pid"
+    i=0
+    while kill -0 "$svc_pid" 2>/dev/null && [ $i -lt 60 ]; do
+        i=$((i + 1))
+        sleep 0.1
+    done
+    kill -0 "$svc_pid" 2>/dev/null && fail "service did not stop within 6 s"
+    rc=0
+    wait "$svc_pid" || rc=$?
+    svc_pid=0
+    [ "$rc" -eq 0 ] || fail "service did not exit cleanly (rc=$rc)"
+}
+
+write_conf() { # $1=camera port, [$2=audio on|off]
     rtsp_port=$("$probe" --free-port)
     printf '[server]\nbind = 127.0.0.1\nrtsp_port = %s\n[camera front]\nid = 12345\nip = 127.0.0.1\nport = %s\nstreams = sd\npassword_file = %s\n' \
         "$rtsp_port" "$1" "$pw" > "$base/v380.conf"
+    if [ -n "${2:-}" ]; then
+        printf 'audio = %s\n' "$2" >> "$base/v380.conf"
+    fi
 }
 
 start_svc() {
@@ -131,20 +154,27 @@ start_mock 0 stream:1000
 write_conf "$mock_port"
 start_svc
 wait_log 'event=h264_ready camera=front stream=sd profile_level_id=0x42c00c'
+wait_log 'event=audio_ready camera=front stream=sd bytes=480 packets=3'
 
-# A TCP-interleaved client: keyframe-gated start, continuous sequence,
-# parameter sets ahead of the first IDR, clean teardown.
-probe_url front/sd tcp 3 || fail "TCP client failed"
-grep -q 'event=play .*camera=front stream=sd transport=tcp' "$base/svc.log" ||
-    fail "TCP play was not logged"
+# A TCP-interleaved client: keyframe-gated video + 20 ms PCMA audio,
+# continuous sequences, parameter sets ahead of the first IDR, clean teardown.
+probe_url front/sd tcp 3 expect-audio=yes || fail "TCP client failed"
+grep -q 'event=play .*camera=front stream=sd transport=tcp audio=1' "$base/svc.log" ||
+    fail "TCP play with audio was not logged"
+
+# A video-only client on an audio-enabled stream sets up only trackID=0 and
+# must not receive any audio packets.
+probe_url front/sd tcp 2 video-only || fail "video-only client failed"
+grep -q 'event=play .*camera=front stream=sd transport=tcp audio=0' "$base/svc.log" ||
+    fail "video-only play was not logged"
 
 # A second client joins a running stream and leaves first; the other one
 # keeps receiving across that teardown and, staying for more than five
-# seconds, is sent a sender report over TCP.
-probe_url front/sd tcp 7 > "$base/long.out" 2>&1 &
+# seconds, is sent sender reports for both tracks over TCP.
+probe_url front/sd tcp 7 expect-audio=yes > "$base/long.out" 2>&1 &
 long_pid=$!
 sleep 1
-probe_url front/sd tcp 2 > "$base/short.out" 2>&1 &
+probe_url front/sd tcp 2 expect-audio=yes > "$base/short.out" 2>&1 &
 short_pid=$!
 rc_long=0
 wait "$long_pid" || rc_long=$?
@@ -153,13 +183,13 @@ wait "$short_pid" || rc_short=$?
 [ "$rc_short" -eq 0 ] || fail "second client failed: $(cat "$base/short.out")"
 [ "$rc_long" -eq 0 ] || fail "first client failed: $(cat "$base/long.out")"
 count=$(grep -c 'event=teardown' "$base/svc.log" || true)
-[ "$count" -ge 3 ] || fail "expected three teardowns (got $count)"
+[ "$count" -ge 4 ] || fail "expected four teardowns (got $count)"
 
-# A UDP client: session kept alive by receiver reports, sender report
-# received, media never on the control connection.
-probe_url front/sd udp 7 || fail "UDP client failed"
-grep -q 'event=play .*camera=front stream=sd transport=udp' "$base/svc.log" ||
-    fail "UDP play was not logged"
+# A UDP client: two-track session kept alive by receiver reports, sender
+# reports received on both RTCP sockets, media never on the control socket.
+probe_url front/sd udp 7 expect-audio=yes || fail "UDP client failed"
+grep -q 'event=play .*camera=front stream=sd transport=udp audio=1' "$base/svc.log" ||
+    fail "UDP play with audio was not logged"
 
 # Unknown camera: refused at DESCRIBE, no session.
 probe_url nope/sd tcp expect-describe=404 ||
@@ -182,20 +212,85 @@ done
 [ "$plays_before" -lt "$(grep -c 'event=play ' "$base/svc.log" || true)" ] ||
     fail "the attached client never played"
 
-kill -TERM "$svc_pid"
-i=0
-while kill -0 "$svc_pid" 2>/dev/null && [ $i -lt 60 ]; do
-    i=$((i + 1))
-    sleep 0.1
-done
-kill -0 "$svc_pid" 2>/dev/null && fail "service did not stop within 6 s"
-rc=0
-wait "$svc_pid" || rc=$?
-svc_pid=0
-[ "$rc" -eq 0 ] || fail "service did not exit cleanly with a client attached (rc=$rc)"
+stop_svc
 grep -q 'component=rtsp event=stopped' "$base/svc.log" ||
     fail "the RTSP server was not shut down cleanly"
 wait "$attached_pid" 2>/dev/null || true
 check_no_secrets
+stop_mock
+
+# --- scenario: audio = off drops type-0x1a locally -------------------------
+
+start_mock 0 stream:400 tone
+write_conf "$mock_port" off
+start_svc
+wait_log 'event=h264_ready camera=front stream=sd profile_level_id=0x42c00c'
+probe_url front/sd tcp 2 expect-audio=no || fail "audio=off stream failed"
+if grep -q 'event=audio_ready' "$base/svc.log"; then
+    fail "audio_ready logged while audio = off"
+fi
+if grep -q '^badselector' "$base/mock.out"; then
+    fail "cmd 301 did not send the 0x1000 selector when audio = off"
+fi
+check_no_client_errors
+check_no_secrets
+stop_svc
+stop_mock
+
+# --- scenario: A-law silence (0x55) is valid audio -------------------------
+
+start_mock 0 stream:400 silence
+write_conf "$mock_port" on
+start_svc
+wait_log 'event=audio_ready camera=front stream=sd bytes=480 packets=3'
+probe_url front/sd tcp 2 expect-audio=yes || fail "silence audio stream failed"
+if grep -q 'event=audio_dropped' "$base/svc.log"; then
+    fail "silence audio triggered audio_dropped"
+fi
+check_no_client_errors
+check_no_secrets
+stop_svc
+stop_mock
+
+# --- scenario: malformed type-0x1a drops without affecting video -----------
+
+start_mock 0 stream:400 malformed
+write_conf "$mock_port" on
+start_svc
+wait_log 'event=h264_ready camera=front stream=sd profile_level_id=0x42c00c'
+wait_log 'event=audio_dropped camera=front stream=sd reason=malformed'
+probe_url front/sd tcp 2 expect-audio=0 ||
+    fail "video failed while malformed audio was dropped"
+check_no_client_errors
+check_no_secrets
+stop_svc
+stop_mock
+
+# --- scenario: legacy type-0x16 disables audio without affecting video -----
+
+start_mock 0 stream:400 legacy
+write_conf "$mock_port" on
+start_svc
+wait_log 'event=h264_ready camera=front stream=sd profile_level_id=0x42c00c'
+wait_log 'event=audio_unsupported camera=front stream=sd'
+probe_url front/sd tcp 2 expect-audio=no ||
+    fail "video failed after legacy 0x16 audio disabled the audio track"
+check_no_client_errors
+check_no_secrets
+stop_svc
+stop_mock
+
+# --- scenario: audio stops mid-stream while video continues ----------------
+
+start_mock 0 stream:400 stop
+write_conf "$mock_port" on
+start_svc
+wait_log 'event=audio_ready camera=front stream=sd bytes=480 packets=3'
+probe_url front/sd tcp 3 expect-audio=yes ||
+    fail "video failed after audio stopped mid-stream"
+check_no_client_errors
+check_no_secrets
+stop_svc
+stop_mock
 
 echo "rtsp integration tests passed"

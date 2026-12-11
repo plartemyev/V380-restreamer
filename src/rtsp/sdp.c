@@ -58,6 +58,14 @@ static bool build_fmtp(const v380_h264_cache *cache, char *out, size_t cap,
     return true;
 }
 
+/* The audio track (PLAN.md section 11.3): payload type 8, G.711 A-law,
+ * 8 kHz mono, in 20 ms packets. */
+static const char v380_sdp_audio[] =
+    "m=audio 0 RTP/AVP 8\r\n"
+    "a=rtpmap:8 PCMA/8000/1\r\n"
+    "a=ptime:20\r\n"
+    "a=control:trackID=1\r\n";
+
 bool v380_sdp_build(const v380_sdp_input *in, char *out, size_t cap,
                     size_t *out_len)
 {
@@ -85,10 +93,11 @@ bool v380_sdp_build(const v380_sdp_input *in, char *out, size_t cap,
                      "m=video 0 RTP/AVP %u\r\n"
                      "a=rtpmap:%u H264/90000\r\n"
                      "%.*s"
-                     "a=control:trackID=0\r\n",
+                     "a=control:trackID=0\r\n"
+                     "%s",
                      in->address, in->name, v380_stream_name(in->quality),
                      in->address, V380_RTP_PT_H264, V380_RTP_PT_H264,
-                     (int)fmtp_len, fmtp);
+                     (int)fmtp_len, fmtp, in->audio ? v380_sdp_audio : "");
     if (!V380_ASSERT((n >= 0) && ((size_t)n < cap))) {
         return false;
     }

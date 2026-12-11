@@ -7,21 +7,25 @@
  *   - cmd 1167: validates the envelope layout, replies 256 bytes (1168)
  *     with the configured result code and a synthetic ticket.
  *   - cmd 377: validates the ticket, replies 16 bytes (477).
- *   - cmd 301: optionally sends the 6-byte zero ack, replies 32 bytes
- *     (401) with synthetic negotiated values, then validates cmd 303 and
- *     sends H.264 frames from the synthetic clip in mock_clip.h: a
- *     non-zero 16-byte media header, then Annex-B access units (SPS/PPS
- *     and IDR every tenth unit, non-IDR slices in between), encrypted
- *     with the derived media key over 64 of every 80 bytes and split into
- *     fragments.
+ *   - cmd 301: validates the ticket, selector (0x1000), and quality,
+ *     optionally sends the 6-byte zero ack, replies 32 bytes (401) with
+ *     synthetic negotiated values, then validates cmd 303 and sends H.264
+ *     frames from the synthetic clip in mock_clip.h: a spec-layout 16-byte
+ *     media header, then Annex-B access units (SPS/PPS and IDR every tenth
+ *     unit, non-IDR slices in between), encrypted with the derived media key
+ *     over 64 of every 80 bytes and split into fragments. In stream mode,
+ *     interleaves 60 ms type-0x1a G.711 A-law audio frames (16-byte media
+ *     header + 480 bytes contiguous AES-128-ECB) on a 10 ms monotonic tick.
  *
  * Modes: normal | ack | close | truncate | early | noprelogin |
  * badprelogin | badmedia | badframe | h265 | delay:<ms> | mediadelay:<ms> |
- * stream[:<frames>]. The default modes send three frames at 100 ms and
- * close; "stream" plays the clip looped at 20 fps for 400 frames (or the
- * given count, 1..2000) so RTSP clients can attach, then closes and the
- * service reconnects. "h265" sends one synthetic H.265 parameter-set
- * access unit instead, for the unsupported-codec path. Prints
+ * stream[:<frames>]. Optional 4th argument selects stream-mode audio:
+ * tone (default) | silence | malformed | legacy | stop | none.
+ * The default modes send three video frames at 100 ms and close; "stream"
+ * plays the clip looped at 20 fps for 400 frames (or the given count,
+ * 1..2000) with real-time 60 ms audio so RTSP clients can attach, then
+ * closes and the service reconnects. "h265" sends one synthetic H.265
+ * parameter-set access unit instead, for the unsupported-codec path. Prints
  * "ready <port>" once bound (port 0 picks an ephemeral port), "media_done
  * quality=<n>" after each validated cmd 303, "frames_done quality=<n>"
  * after the synthetic frames, and "bad<what>" lines on protocol
@@ -55,18 +59,24 @@
 #define LOGIN_REQ_SIZE 256
 #define MEDIA_RESP_SIZE 32
 #define MEDIA_START_TOKEN 0x00003001u
+#define MEDIA_AUDIO_SELECTOR 0x1000u
 #define MAX_CONNECTIONS 256
 #define RECV_TIMEOUT_SEC 5
 #define FRAMES_SENT 3
 #define STREAM_FRAMES 400 /* 20 s of clip at 20 fps */
 #define STREAM_MAX_FRAMES 2000
 #define MEDIA_HEADER_SIZE 16
+#define AUDIO_LEGACY_HEADER_SIZE 20
+#define AUDIO_PAYLOAD_BYTES 480 /* 60 ms of 8 kHz G.711 A-law */
+#define AUDIO_STOP_FRAMES 15    /* ~0.9 s before the "stop" variant goes silent */
 #define FRAGMENT_HEADER_SIZE 12
 #define FRAGMENT_PAYLOAD 100
 /* The media header plus the largest access unit of the clip. */
 #define FRAME_SCRATCH (MEDIA_HEADER_SIZE + 2048)
 /* The ticket every 1168 response carries; 377/301 must echo it. */
 #define MOCK_TICKET 0x5a5a5a5au
+/* Synthetic Unix epoch ms base for media headers (docs/PROTOCOL.md 7/8). */
+#define MOCK_EPOCH_MS UINT64_C(1700000000000)
 
 typedef enum {
     MODE_NORMAL = 0,
@@ -82,7 +92,17 @@ typedef enum {
     MODE_STREAM,        /* play the clip looped at 20 fps, then close */
 } mock_mode;
 
+typedef enum {
+    AUDIO_TONE = 0,  /* 400 Hz G.711 A-law tone in 496-byte 0x1a frames */
+    AUDIO_SILENCE,   /* 0x55 A-law silence in 496-byte 0x1a frames */
+    AUDIO_MALFORMED, /* short 116-byte 0x1a frames (< 176-byte minimum) */
+    AUDIO_LEGACY,    /* type-0x16 frames with a 20-byte header */
+    AUDIO_STOP,      /* valid tone for ~0.9 s, then audio stops */
+    AUDIO_NONE,      /* no audio frames at all */
+} mock_audio_mode;
+
 static mock_mode mode = MODE_NORMAL;
+static mock_audio_mode audio_mode = AUDIO_TONE;
 static int extra_delay_ms = 0;      /* delay before every response */
 static int media_delay_ms = 0;      /* delay before the 401 response */
 static int stream_frames = STREAM_FRAMES;
@@ -105,6 +125,53 @@ static void wr_le16(uint8_t *p, uint16_t v)
 {
     p[0] = (uint8_t)(v & 0xffu);
     p[1] = (uint8_t)((v >> 8) & 0xffu);
+}
+
+static void wr_le64(uint8_t *p, uint64_t v)
+{
+    wr_le32(p, (uint32_t)(v & 0xffffffffu));
+    wr_le32(p + 4, (uint32_t)(v >> 32u));
+}
+
+static uint64_t monotonic_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0u;
+    }
+    return ((uint64_t)ts.tv_sec * 1000u) + ((uint64_t)ts.tv_nsec / 1000000u);
+}
+
+/* ITU-T G.711 A-law encoding of a 16-bit signed linear PCM sample. */
+static uint8_t alaw_encode(int16_t sample)
+{
+    uint8_t sign = (sample >= 0) ? 0x80u : 0x00u;
+    int mag = (sample < 0) ? -(int)sample : (int)sample;
+    if (mag > 32767) {
+        mag = 32767;
+    }
+    uint8_t out;
+    if (mag < 256) {
+        out = (uint8_t)(sign | (uint8_t)((mag >> 4) & 0x0f));
+    } else {
+        int seg = 7;
+        while ((seg > 1) && ((mag & (1 << (seg + 7))) == 0)) {
+            seg--;
+        }
+        uint8_t mant = (uint8_t)((mag >> (seg + 3)) & 0x0f);
+        out = (uint8_t)(sign | (uint8_t)(seg << 4) | mant);
+    }
+    return (uint8_t)(out ^ 0x55u);
+}
+
+/* Writes the 16-byte plaintext media header (docs/PROTOCOL.md section 7/8). */
+static void write_media_header(uint8_t *hdr, uint32_t frame_id, uint16_t type,
+                               uint16_t rate_hint, uint64_t ts_ms)
+{
+    wr_le32(hdr + 0, frame_id);
+    wr_le16(hdr + 4, type);
+    wr_le16(hdr + 6, rate_hint);
+    wr_le64(hdr + 8, ts_ms);
 }
 
 static void build_auth_response(uint8_t *r, uint32_t result, uint32_t device_id)
@@ -145,7 +212,7 @@ static void build_media_response(uint8_t *r, uint32_t result,
     }
     wr_le32(r + 18, 1400u); /* max packet size */
     r[22] = 0u;             /* audio frequency code */
-    r[23] = 8u;             /* audio bits (PCMA) */
+    r[23] = 16u;            /* real v31 reports 16; not the 8-bit A-law width */
     r[24] = 1u;             /* audio channels */
 }
 
@@ -250,22 +317,96 @@ static void handle_prelogin(int fd, const uint8_t *cmd)
 }
 
 /* Loads clip access unit index (the clip is looped) behind the 16-byte
- * media header; *key tells whether the unit carries an IDR slice. The
- * header is deliberately non-zero: a decoder that parsed H.264 from the
- * start of the frame instead of after the header would find no start
- * code and drop every frame. Returns the unit length after the header. */
-static size_t load_frame(uint8_t *frame, uint32_t index, bool *key)
+ * spec media header; *key tells whether the unit carries an IDR slice. The
+ * header is non-zero (frame_id >= 1, epoch ms timestamp): a decoder that
+ * parsed H.264 from offset 0 would find no start code and drop every frame.
+ * Returns the unit length after the header. */
+static size_t load_frame(uint8_t *frame, uint32_t index, uint32_t frame_id,
+                         uint64_t ts_ms, bool *key)
 {
     size_t i = index % MOCK_CLIP_FRAMES;
     size_t begin = mock_clip_au_start[i];
     size_t len = (size_t)mock_clip_au_start[i + 1u] - begin;
     assert((MEDIA_HEADER_SIZE + len) <= FRAME_SCRATCH);
-    for (size_t k = 0; k < MEDIA_HEADER_SIZE; k++) {
-        frame[k] = (uint8_t)(0x11u + k);
-    }
-    memcpy(frame + MEDIA_HEADER_SIZE, mock_clip + begin, len);
     *key = (i % MOCK_CLIP_GOP) == 0u;
+    write_media_header(frame, frame_id, (uint16_t)(*key ? 0x00u : 0x01u),
+                       MOCK_CLIP_FPS, ts_ms);
+    memcpy(frame + MEDIA_HEADER_SIZE, mock_clip + begin, len);
     return len;
+}
+
+/* Sends one complete single-fragment frame on the given outer type/channel. */
+static int send_single_fragment(int fd, uint8_t type, uint8_t channel,
+                                const uint8_t *frame, size_t len)
+{
+    uint8_t hdr[FRAGMENT_HEADER_SIZE];
+    hdr[0] = 0x7fu;
+    hdr[1] = type;
+    hdr[2] = channel;
+    wr_le16(hdr + 3, 1u);
+    wr_le16(hdr + 5, 0u);
+    wr_le16(hdr + 7, (uint16_t)len);
+    hdr[9] = 0u;
+    hdr[10] = 0u;
+    hdr[11] = 0u;
+    if ((write_all(fd, hdr, sizeof(hdr)) != 0) ||
+        (write_all(fd, frame, len) != 0)) {
+        return -1;
+    }
+    return 0;
+}
+
+/* Sends one 60 ms audio frame according to audio_mode (docs/PROTOCOL.md 8). */
+static int send_audio_frame(int fd, const uint8_t key[V380_CRYPTO_MEDIA_KEY_LEN],
+                            uint32_t frame_id, uint64_t ts_ms,
+                            uint32_t audio_index)
+{
+    /* One period of a 400 Hz sine wave at 8 kHz (20 samples = exact cycle). */
+    static const int16_t tone20[20] = {
+        0,      3708,   7053,   9708,   11413,  12000,  11413,
+        9708,   7053,   3708,   0,      -3708,  -7053,  -9708,
+        -11413, -12000, -11413, -9708,  -7053,  -3708,
+    };
+    uint8_t plain[AUDIO_PAYLOAD_BYTES];
+    uint8_t enc[AUDIO_PAYLOAD_BYTES];
+    uint8_t frame[AUDIO_LEGACY_HEADER_SIZE + AUDIO_PAYLOAD_BYTES];
+
+    if (audio_mode == AUDIO_NONE) {
+        return 0;
+    }
+    if ((audio_mode == AUDIO_STOP) && (audio_index >= AUDIO_STOP_FRAMES)) {
+        return 0;
+    }
+    if (audio_mode == AUDIO_MALFORMED) {
+        /* 16-byte header + 100 bytes (< 176 minimum): must be dropped cleanly. */
+        write_media_header(frame, frame_id, 0x1au, 8000u, ts_ms);
+        memset(frame + MEDIA_HEADER_SIZE, 0x55, 100u);
+        return send_single_fragment(fd, 0x1au, 2u, frame,
+                                    MEDIA_HEADER_SIZE + 100u);
+    }
+    if (audio_mode == AUDIO_SILENCE) {
+        memset(plain, 0x55, sizeof(plain));
+    } else {
+        for (size_t i = 0; i < sizeof(plain); i++) {
+            plain[i] = alaw_encode(tone20[i % 20u]);
+        }
+    }
+    if (v380_crypto_aes128_ecb_encrypt(key, plain, sizeof(plain), enc) !=
+        V380_CRYPTO_OK) {
+        return -1;
+    }
+    if (audio_mode == AUDIO_LEGACY) {
+        /* Legacy type-0x16 variant with a 20-byte header. */
+        memset(frame, 0, AUDIO_LEGACY_HEADER_SIZE);
+        write_media_header(frame, frame_id, 0x16u, 8000u, ts_ms);
+        memcpy(frame + AUDIO_LEGACY_HEADER_SIZE, enc, sizeof(enc));
+        return send_single_fragment(fd, 0x16u, 2u, frame,
+                                    AUDIO_LEGACY_HEADER_SIZE + sizeof(enc));
+    }
+    write_media_header(frame, frame_id, 0x1au, 8000u, ts_ms);
+    memcpy(frame + MEDIA_HEADER_SIZE, enc, sizeof(enc));
+    return send_single_fragment(fd, 0x1au, 2u, frame,
+                                MEDIA_HEADER_SIZE + sizeof(enc));
 }
 
 /* Encrypts 64 of every 80 payload bytes (PROTOCOL.md section 7); a trailing
@@ -382,18 +523,61 @@ static void serve_stream(int fd, uint32_t quality)
         sleep_ms(500);
         return;
     }
-    int frames = (mode == MODE_STREAM) ? stream_frames : FRAMES_SENT;
-    for (int i = 0; i < frames; i++) {
-        bool is_key = false;
-        size_t au = load_frame(frame, (uint32_t)i, &is_key);
-        if (encrypt_frame_payload(frame + MEDIA_HEADER_SIZE, au, key) != 0) {
-            return;
+    uint32_t frame_id = 1u;
+    if (mode == MODE_STREAM) {
+        /* Real-time 10 ms tick loop: video every 5th tick (50 ms = 20 fps),
+         * audio every 6th tick (60 ms = 480 A-law samples at 8 kHz). */
+        uint64_t start_ms = monotonic_ms();
+        uint32_t video_sent = 0u;
+        uint32_t audio_sent = 0u;
+        int total_ticks = stream_frames * 5;
+        for (int tick = 0; tick < total_ticks; tick++) {
+            uint64_t tick_ms = (uint64_t)tick * 10u;
+            if ((tick % 5) == 0) {
+                bool is_key = false;
+                size_t au = load_frame(frame, video_sent, frame_id++,
+                                       MOCK_EPOCH_MS + tick_ms, &is_key);
+                if (encrypt_frame_payload(frame + MEDIA_HEADER_SIZE, au, key) !=
+                    0) {
+                    return;
+                }
+                uint8_t type = is_key ? (uint8_t)0x00u : (uint8_t)0x01u;
+                if (send_fragmented(fd, type, frame, MEDIA_HEADER_SIZE + au) !=
+                    0) {
+                    return;
+                }
+                video_sent++;
+            }
+            if ((tick % 6) == 0) {
+                if (send_audio_frame(fd, key, frame_id++,
+                                     MOCK_EPOCH_MS + tick_ms + 25u,
+                                     audio_sent) != 0) {
+                    return;
+                }
+                audio_sent++;
+            }
+            uint64_t target = start_ms + ((uint64_t)(tick + 1) * 10u);
+            uint64_t now = monotonic_ms();
+            if (target > now) {
+                sleep_ms((int)(target - now));
+            }
         }
-        uint8_t type = is_key ? (uint8_t)0x00u : (uint8_t)0x01u;
-        if (send_fragmented(fd, type, frame, MEDIA_HEADER_SIZE + au) != 0) {
-            return;
+    } else {
+        for (int i = 0; i < FRAMES_SENT; i++) {
+            bool is_key = false;
+            size_t au = load_frame(frame, (uint32_t)i, frame_id++,
+                                   MOCK_EPOCH_MS + ((uint64_t)i * 100u),
+                                   &is_key);
+            if (encrypt_frame_payload(frame + MEDIA_HEADER_SIZE, au, key) !=
+                0) {
+                return;
+            }
+            uint8_t type = is_key ? (uint8_t)0x00u : (uint8_t)0x01u;
+            if (send_fragmented(fd, type, frame, MEDIA_HEADER_SIZE + au) != 0) {
+                return;
+            }
+            sleep_ms(100);
         }
-        sleep_ms((mode == MODE_STREAM) ? (1000 / MOCK_CLIP_FPS) : 100);
     }
     printf("frames_done quality=%u\n", (unsigned)quality);
     fflush(stdout);
@@ -414,9 +598,15 @@ static void handle_media(int fd, const uint8_t *cmd)
     }
     assert(rd_le32(cmd) == 301u);
     /* req is the request after the leading command: the ticket sits at
-     * absolute offset 14 (req + 10) and the quality at absolute 26. */
+     * absolute offset 14 (req + 10), selector at 22 (req + 18), quality at
+     * absolute 26 (req + 22). */
     if (rd_le32(req + 10) != MOCK_TICKET) {
         printf("badticket\n");
+        fflush(stdout);
+        return;
+    }
+    if (rd_le32(req + 18) != MEDIA_AUDIO_SELECTOR) {
+        printf("badselector\n");
         fflush(stdout);
         return;
     }
@@ -454,17 +644,18 @@ static void handle_media(int fd, const uint8_t *cmd)
 int main(int argc, char **argv)
 {
     signal(SIGPIPE, SIG_IGN);
-    if ((argc < 3) || (argc > 4)) {
+    if ((argc < 3) || (argc > 5)) {
         fprintf(stderr,
                 "usage: mock_camera <port> <auth-result> [normal|ack|close|"
                 "truncate|early|noprelogin|badprelogin|badmedia|badframe|"
-                "h265|delay:<ms>|mediadelay:<ms>|stream[:<frames>]]\n");
+                "h265|delay:<ms>|mediadelay:<ms>|stream[:<frames>]] "
+                "[tone|silence|malformed|legacy|stop|none]\n");
         return 2;
     }
     int port = atoi(argv[1]);
     assert(port >= 0 && port <= 65535);
     uint32_t result = (uint32_t)strtoul(argv[2], NULL, 10);
-    if (argc == 4) {
+    if (argc >= 4) {
         const char *m = argv[3];
         if (strcmp(m, "ack") == 0) {
             mode = MODE_ACK;
@@ -498,6 +689,25 @@ int main(int argc, char **argv)
             assert(media_delay_ms >= 0 && media_delay_ms <= 30000);
         } else if (strcmp(m, "normal") != 0) {
             fprintf(stderr, "unknown mode: %s\n", m);
+            return 2;
+        }
+    }
+    if (argc == 5) {
+        const char *a = argv[4];
+        if (strcmp(a, "tone") == 0) {
+            audio_mode = AUDIO_TONE;
+        } else if (strcmp(a, "silence") == 0) {
+            audio_mode = AUDIO_SILENCE;
+        } else if (strcmp(a, "malformed") == 0) {
+            audio_mode = AUDIO_MALFORMED;
+        } else if (strcmp(a, "legacy") == 0) {
+            audio_mode = AUDIO_LEGACY;
+        } else if (strcmp(a, "stop") == 0) {
+            audio_mode = AUDIO_STOP;
+        } else if (strcmp(a, "none") == 0) {
+            audio_mode = AUDIO_NONE;
+        } else {
+            fprintf(stderr, "unknown audio mode: %s\n", a);
             return 2;
         }
     }

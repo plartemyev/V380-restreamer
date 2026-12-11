@@ -19,4 +19,4 @@ ip = 192.0.2.10
 # username defaults to the device ID when omitted
 password_file = /etc/v380-restreamer/front.password
 streams = sd,hd
-# audio = on            # M5: on (default) or off (drop type-0x1a locally)
+# audio = on            # on (default) or off (drop type-0x1a locally)

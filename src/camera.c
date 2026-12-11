@@ -306,10 +306,13 @@ static void enter_backoff(v380_camera *cam, v380_camera_stream *st,
     }
     if (st->state == V380_CAM_STREAMING) {
         v380_log(V380_LOG_INFO, V380_CAM_COMPONENT, "stream_down",
-                 "camera=%s stream=%s frames=%llu other=%llu malformed=%llu "
+                 "camera=%s stream=%s frames=%llu audio=%llu "
+                 "audio_dropped=%llu other=%llu malformed=%llu "
                  "oversize=%llu timed_out=%llu",
                  cam->cfg->name, quality_name(st),
                  (unsigned long long)st->frames,
+                 (unsigned long long)st->audio_frames,
+                 (unsigned long long)st->audio_dropped,
                  (unsigned long long)st->other_frames,
                  (unsigned long long)st->parser.malformed,
                  (unsigned long long)st->parser.oversize,
@@ -610,10 +613,10 @@ static void start_prelogin(v380_camera *cam, v380_camera_stream *st,
 static void start_media(v380_camera *cam, v380_camera_stream *st,
                         v380_loop *loop)
 {
-    bool audio = st->audio_cap;
+    /* The request carries the app's audio selector for parity only: the
+     * camera streams audio whatever its value (docs/PROTOCOL.md 5). */
     v380_media_err mrc = v380_media_build_request(
-        cam->cfg->id, st->ticket, audio, (v380_stream_kind)st->quality,
-        st->tx);
+        cam->cfg->id, st->ticket, (v380_stream_kind)st->quality, st->tx);
     if (mrc != V380_MEDIA_E_OK) {
         enter_backoff(cam, st, loop, "media_build");
         return;
@@ -650,6 +653,10 @@ static void handle_media_ok(v380_camera *cam, v380_camera_stream *st,
     st->audio_freq_code = resp->audio_freq_code;
     st->audio_bits = resp->audio_bits;
     st->audio_channels = resp->audio_channels;
+    /* The cmd 401 audio fields do not describe the payload; the frame type
+     * does. Audio is offered once the handshake succeeded and the config
+     * enables it, unless this camera turned out to use the 0x16 variant. */
+    st->audio_enabled = cam->cfg->audio && !st->audio_unsupported;
     if (v380_media_build_start(st->tx) != V380_MEDIA_E_OK) {
         enter_backoff(cam, st, loop, "stream_build");
         return;
@@ -676,6 +683,9 @@ static void enter_streaming(v380_camera *cam, v380_camera_stream *st,
     v380_frame_parser_reset(&st->parser);
     st->frame_error_logged = false;
     st->h265_detected = false;
+    st->audio_error_logged = false;
+    st->legacy_audio_logged = false;
+    st->other_video_logged = false;
     if (v380_loop_watch_set(loop, st->watch_slot, V380_LO_IN) != 0) {
         enter_backoff(cam, st, loop, "watch_failed");
         return;
@@ -880,17 +890,53 @@ static void frame_dropped(v380_camera *cam, v380_camera_stream *st,
              quality_name(st), reason);
 }
 
-/* Processes one assembled fragment set: skip non-video types, decrypt the
- * media payload, validate H.264 Annex-B, and update the SPS/PPS cache. */
-static void handle_stream_frame(v380_camera *cam, v380_camera_stream *st,
-                                const v380_frame *fr, uint64_t now_ms)
+/* Caches the parameter sets, then hands a validated access unit to the
+ * frame bus: the RTSP subscribers of this stream (no-op without a running
+ * service). The unit is published whole or dropped at each client; the
+ * buffer is reused by the next frame afterwards. */
+static void publish_video(v380_camera *cam, v380_camera_stream *st,
+                          const v380_frame *fr, const v380_h264_info *info,
+                          uint64_t now_ms)
+{
+    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(st != NULL) ||
+        !V380_ASSERT((fr != NULL) && (fr->data != NULL)) ||
+        !V380_ASSERT(info != NULL)) {
+        return;
+    }
+    const uint8_t *au = fr->data + V380_FRAME_MEDIA_HEADER_SIZE;
+    size_t au_len = fr->len - V380_FRAME_MEDIA_HEADER_SIZE;
+    bool was_valid = st->h264.valid;
+    v380_h264_cache_update(&st->h264, info, fr->len, now_ms);
+    st->frames++;
+    if (!was_valid && st->h264.valid) {
+        v380_log(V380_LOG_INFO, V380_CAM_COMPONENT, "h264_ready",
+                 "camera=%s stream=%s profile_level_id=0x%06x sps_len=%zu "
+                 "pps_len=%zu",
+                 cam->cfg->name, quality_name(st),
+                 (unsigned)st->h264.profile_level_id, st->h264.sps_len,
+                 st->h264.pps_len);
+    }
+    if (st->frames == 1u) {
+        v380_log(V380_LOG_DEBUG, V380_CAM_COMPONENT, "frame_first",
+                 "camera=%s stream=%s type=%u bytes=%zu nals=%u "
+                 "media_ts_ms=%llu",
+                 cam->cfg->name, quality_name(st), fr->type, fr->len,
+                 (unsigned)info->nal_count,
+                 (unsigned long long)st->video_ts_ms);
+    }
+    v380_service_publish_frame(cam->index, (v380_stream_kind)st->quality, au,
+                               au_len, info, fr->type == V380_FRAME_TYPE_I);
+}
+
+/* Processes one assembled video frame: skip the media header, decrypt with
+ * the 64/80-byte stride, validate H.264 Annex-B, and update the SPS/PPS
+ * cache. The camera timestamp of the media header is kept for A/V
+ * validation (docs/PROTOCOL.md section 7.2). */
+static void handle_video_frame(v380_camera *cam, v380_camera_stream *st,
+                               const v380_frame *fr, uint64_t now_ms)
 {
     if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(st != NULL) ||
         !V380_ASSERT(fr != NULL)) {
-        return;
-    }
-    if ((fr->type != V380_FRAME_TYPE_I) && (fr->type != V380_FRAME_TYPE_P)) {
-        st->other_frames++; /* audio and other media types (M5 audio) */
         return;
     }
     v380_frame_err rc = v380_frame_decrypt(st->media_ecb, fr->data, fr->len);
@@ -923,29 +969,129 @@ static void handle_stream_frame(v380_camera *cam, v380_camera_stream *st,
         frame_dropped(cam, st, "h264");
         return;
     }
-    bool was_valid = st->h264.valid;
-    v380_h264_cache_update(&st->h264, &info, fr->len, now_ms);
-    st->frames++;
-    if (!was_valid && st->h264.valid) {
-        v380_log(V380_LOG_INFO, V380_CAM_COMPONENT, "h264_ready",
-                 "camera=%s stream=%s profile_level_id=0x%06x sps_len=%zu "
-                 "pps_len=%zu",
+    v380_media_header header;
+    rc = v380_frame_media_header(fr->data, fr->len, &header);
+    if (rc != V380_FRAME_OK) {
+        frame_dropped(cam, st, "media_header");
+        return;
+    }
+    st->video_ts_ms = header.timestamp_ms;
+    st->video_frame_id = header.frame_id;
+    publish_video(cam, st, fr, &info, now_ms);
+}
+
+/* Logs the first audio drop of a streaming session and counts every one:
+ * audio is best-effort and never affects video (docs/PROTOCOL.md 8.3). */
+static void audio_dropped(v380_camera *cam, v380_camera_stream *st,
+                          const char *reason)
+{
+    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(st != NULL) ||
+        !V380_ASSERT(reason != NULL)) {
+        return;
+    }
+    st->audio_dropped++;
+    if (st->audio_error_logged) {
+        return;
+    }
+    st->audio_error_logged = true;
+    v380_log(V380_LOG_WARN, V380_CAM_COMPONENT, "audio_dropped",
+             "camera=%s stream=%s reason=%s", cam->cfg->name,
+             quality_name(st), reason);
+}
+
+/* Processes one assembled type-0x1a frame: a contiguous AES run behind the
+ * media header, then the frame bus to the RTSP subscribers. */
+static void handle_audio_frame(v380_camera *cam, v380_camera_stream *st,
+                               const v380_frame *fr)
+{
+    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(st != NULL) ||
+        !V380_ASSERT(fr != NULL)) {
+        return;
+    }
+    v380_audio_frame audio;
+    v380_audio_err rc =
+        v380_audio_decode(st->media_ecb, fr->data, fr->len, &audio);
+    if (rc != V380_AUDIO_OK) {
+        const char *reason = (rc == V380_AUDIO_E_OVERSIZE)  ? "oversize"
+                             : (rc == V380_AUDIO_E_CRYPTO) ? "decrypt"
+                                                           : "malformed";
+        audio_dropped(cam, st, reason);
+        return;
+    }
+    st->audio_frames++;
+    st->audio_ts_ms = audio.header.timestamp_ms;
+    st->audio_frame_id = audio.header.frame_id;
+    if (st->audio_frames == 1u) {
+        v380_log(V380_LOG_INFO, V380_CAM_COMPONENT, "audio_ready",
+                 "camera=%s stream=%s bytes=%zu packets=%zu media_ts_ms=%llu",
                  cam->cfg->name, quality_name(st),
-                 (unsigned)st->h264.profile_level_id, st->h264.sps_len,
-                 st->h264.pps_len);
+                 audio.packets * (size_t)V380_AUDIO_PACKET_BYTES, audio.packets,
+                 (unsigned long long)st->audio_ts_ms);
     }
-    if (st->frames == 1u) {
-        v380_log(V380_LOG_DEBUG, V380_CAM_COMPONENT, "frame_first",
-                 "camera=%s stream=%s type=%u bytes=%zu nals=%u",
-                 cam->cfg->name, quality_name(st), fr->type, fr->len,
-                 (unsigned)info.nal_count);
+    v380_service_publish_audio(cam->index, (v380_stream_kind)st->quality,
+                               audio.data, audio.packets);
+}
+
+/* A frame type this service cannot decode: the legacy 0x16 audio variant
+ * and video that is not H.264 (docs/PROTOCOL.md sections 7.1 and 8.4). The
+ * frame is counted and dropped; video continues. Each kind is logged once
+ * per streaming session, and a camera that sends the 0x16 variant is no
+ * longer offered an audio track. */
+static void unsupported_frame(v380_camera *cam, v380_camera_stream *st,
+                              uint8_t type, v380_frame_kind kind)
+{
+    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(st != NULL) ||
+        !V380_ASSERT((kind == V380_FRAME_KIND_VIDEO_OTHER) ||
+                     (kind == V380_FRAME_KIND_AUDIO_LEGACY))) {
+        return; /* control traffic is not an error */
     }
-    /* Frame bus: the RTSP subscribers of this stream (no-op without a
-     * running service). The unit is published whole or dropped at each
-     * client; the buffer is reused by the next frame afterwards. */
-    v380_service_publish_frame(
-        cam->index, (v380_stream_kind)st->quality, au, au_len, &info,
-        fr->type == V380_FRAME_TYPE_I);
+    bool legacy = (kind == V380_FRAME_KIND_AUDIO_LEGACY);
+    bool logged =
+        legacy ? st->legacy_audio_logged : st->other_video_logged;
+    if (logged) {
+        return;
+    }
+    if (legacy) {
+        st->legacy_audio_logged = true;
+        /* No decodable audio on this camera: keep it that way. */
+        st->audio_unsupported = true;
+        st->audio_enabled = false;
+    } else {
+        st->other_video_logged = true;
+    }
+    v380_log(V380_LOG_WARN, V380_CAM_COMPONENT,
+             legacy ? "audio_unsupported" : "codec_unsupported",
+             "camera=%s stream=%s type=0x%02x", cam->cfg->name,
+             quality_name(st), type);
+}
+
+/* Processes one assembled frame by its outer type (docs/PROTOCOL.md 7.1):
+ * audio goes to the audio layer, video through decryption and H.264
+ * validation, and every other type is counted and dropped. */
+static void handle_stream_frame(v380_camera *cam, v380_camera_stream *st,
+                                const v380_frame *fr, uint64_t now_ms)
+{
+    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(st != NULL) ||
+        !V380_ASSERT(fr != NULL)) {
+        return;
+    }
+    v380_frame_kind kind = v380_frame_kind_of(fr->type);
+    if (kind == V380_FRAME_KIND_AUDIO) {
+        if (st->audio_enabled) {
+            handle_audio_frame(cam, st, fr);
+        } else {
+            /* audio = off: the camera cannot be asked to stop, so the
+             * frame is dropped here (docs/PROTOCOL.md section 5). */
+            st->other_frames++;
+        }
+        return;
+    }
+    if (kind != V380_FRAME_KIND_VIDEO) {
+        st->other_frames++; /* control traffic and undecodable codecs */
+        unsupported_frame(cam, st, fr->type, kind);
+        return;
+    }
+    handle_video_frame(cam, st, fr, now_ms);
 }
 
 /* Feeds one socket read-batch through the incremental frame parser. The

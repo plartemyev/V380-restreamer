@@ -67,14 +67,17 @@ printf '[server]\nbind = 127.0.0.1\nrtsp_port = %s\n[camera front]\nid = 12345\n
 svc_pid=$!
 i=0
 while [ $i -lt 150 ]; do
-    if grep -q 'event=h264_ready camera=front stream=sd' "$base/svc.log" 2>/dev/null; then
+    if grep -q 'event=h264_ready camera=front stream=sd' "$base/svc.log" 2>/dev/null &&
+        grep -q 'event=audio_ready camera=front stream=sd' "$base/svc.log" 2>/dev/null; then
         break
     fi
     i=$((i + 1))
     sleep 0.1
 done
 grep -q 'event=h264_ready camera=front stream=sd' "$base/svc.log" ||
-    fail "service never streamed: $(tail -n 3 "$base/svc.log")"
+    fail "service never streamed video: $(tail -n 3 "$base/svc.log")"
+grep -q 'event=audio_ready camera=front stream=sd' "$base/svc.log" ||
+    fail "service never streamed audio: $(tail -n 3 "$base/svc.log")"
 
 # The regression signal is a request the service rejects: live555 sends
 # its RTCP receiver report behind a request on the same connection, and a
@@ -98,23 +101,31 @@ for transport in tcp udp; do
     fi
     n=0
     while [ $n -lt 3 ]; do
-        out=$base/out-$transport-$n.ts
-        # VLC plays for three seconds and exits; the timeout only bounds a
-        # VLC that fails to stop. Its exit status is not meaningful.
+        out=$base/out-$transport-$n.mkv
+        # VLC plays for three seconds and exits; Matroska carries both H.264
+        # and PCMA (MPEG-TS drops G.711 A-law). The timeout only bounds a
+        # VLC that fails to stop; its exit status is not meaningful.
         timeout 25 "$cvlc" $extra --play-and-exit --run-time 3 \
             "rtsp://127.0.0.1:$rtsp_port/cam/front/sd" \
-            --sout "#std{access=file,mux=ts,dst=$out}" \
+            --sout "#std{access=file,mux=mkv,dst=$out}" \
             > "$base/vlc-$transport-$n.log" 2>&1 || true
         [ -f "$out" ] || fail "VLC demuxed nothing over $transport"
         size=$(wc -c < "$out")
         [ "$size" -gt 2000 ] ||
             fail "VLC demuxed only $size bytes over $transport"
         if [ -n "$ffprobe" ]; then
-            info=$("$ffprobe" -v error -show_entries stream=codec_name,width,height \
+            vinfo=$("$ffprobe" -v error -select_streams v \
+                -show_entries stream=codec_name,width,height \
                 -of csv=p=0 "$out") ||
-                fail "ffprobe cannot read what VLC demuxed over $transport"
-            [ "$info" = "h264,160,90" ] ||
-                fail "ffprobe saw '$info' in the VLC $transport remux"
+                fail "ffprobe cannot read video VLC demuxed over $transport"
+            [ "$vinfo" = "h264,160,90" ] ||
+                fail "ffprobe saw video '$vinfo' in the VLC $transport remux"
+            ainfo=$("$ffprobe" -v error -select_streams a \
+                -show_entries stream=codec_name,sample_rate,channels \
+                -of csv=p=0 "$out") ||
+                fail "ffprobe cannot read audio VLC demuxed over $transport"
+            [ "$ainfo" = "pcm_alaw,8000,1" ] ||
+                fail "ffprobe saw audio '$ainfo' in the VLC $transport remux"
         fi
         check_log
         n=$((n + 1))

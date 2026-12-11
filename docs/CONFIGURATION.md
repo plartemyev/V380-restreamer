@@ -22,7 +22,7 @@ port = 8800
 username = <device-id>
 password_file = /etc/v380-restreamer/front.password
 streams = sd,hd
-# audio = on          # M5: on (default) or off; off drops type-0x1a locally
+audio = on
 ```
 
 ## Sections and keys
@@ -54,17 +54,17 @@ or digit; they appear in RTSP URLs and log fields.
 | `username` | 1..32 printable ASCII, no spaces | no; defaults to `id` |
 | `password_file` | path, 1..1023 bytes | yes |
 | `streams` | unique subset of `sd,hd`, at least one | yes |
-| `audio` | `on`, `off` (M5; default `on`) | no |
+| `audio` | `on`, `off` (default `on`) | no |
 
 Duplicate camera names and duplicate device ids are errors.
 
-`audio` is the M5 audio switch. The camera sends audio regardless of the cmd 301
-audio selector, so `audio = off` keeps the media session but discards
-type-`0x1a` frames locally and omits the PCMA track from SDP and ONVIF.
+The camera sends audio regardless of the cmd 301 audio selector, so
+`audio = off` keeps the media session but discards type-`0x1a` frames locally
+and omits the PCMA track from SDP (and ONVIF in M7).
 
 ## Streams
 
-Each configured camera quality is published over RTSP (M4 video; M5 adds the
+Each configured camera quality is published over RTSP (H.264 video plus the
 PCMA audio track when `audio = on`):
 
 ```

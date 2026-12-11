@@ -22,6 +22,11 @@ static inline uint32_t v380_rd_le32(const uint8_t *p)
            ((uint32_t)p[2] << 16u) | ((uint32_t)p[3] << 24u);
 }
 
+static inline uint64_t v380_rd_le64(const uint8_t *p)
+{
+    return (uint64_t)v380_rd_le32(p) | ((uint64_t)v380_rd_le32(p + 4) << 32u);
+}
+
 static inline void v380_wr_le16(uint8_t *p, uint16_t v)
 {
     p[0] = (uint8_t)(v & 0xffu);

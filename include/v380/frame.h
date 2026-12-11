@@ -10,8 +10,8 @@
  * arbitrary TCP reads. Fragments of one frame are ordered on TCP, so a
  * sequence mismatch is camera corruption; the parser drops the partial
  * frame and resynchronizes on the next 0x7f header. Media types other than
- * I/P fragments (for example audio, docs/PROTOCOL.md section 8) are
- * assembled but reported by type; the caller decides what to do with them.
+ * I/P fragments are assembled and reported by type; the caller decides what
+ * to do with them (v380_frame_kind_of: audio, control, or unsupported).
  * All buffers are caller-owned and fixed; nothing allocates here. */
 
 #ifndef V380_FRAME_H
@@ -32,9 +32,30 @@
 #define V380_FRAME_TIMEOUT_MS 2000u
 #define V380_FRAME_TYPE_I 0x00u
 #define V380_FRAME_TYPE_P 0x01u
+/* Audio of the tested v31 firmware: G.711 A-law behind the same media
+ * header (docs/PROTOCOL.md section 8). */
+#define V380_FRAME_TYPE_AUDIO 0x1au
+/* Legacy audio variant of older firmware (reported ADPCM): logged as an
+ * unsupported variant and dropped (docs/PROTOCOL.md section 8.4). */
+#define V380_FRAME_TYPE_AUDIO_LEGACY 0x16u
 /* One feed call is a single socket-read batch; cameras pass at most 64 KiB.
  * The cap keeps the internal scan statically bounded (rule 2). */
 #define V380_FRAME_FEED_MAX (1024u * 1024u)
+
+/* What an outer frame type means to this service (docs/PROTOCOL.md
+ * section 7.1). */
+typedef enum {
+    V380_FRAME_KIND_VIDEO = 0,     /* 0x00 I-frame and 0x01 P-frame: H.264 */
+    V380_FRAME_KIND_AUDIO,         /* 0x1a: PCMA (M5) */
+    V380_FRAME_KIND_CONTROL,       /* 0x5b and unknown types: consume, discard */
+    V380_FRAME_KIND_VIDEO_OTHER,   /* 0x18, 0x28, 0x29, 0x5c: video that is
+                                     * not H.264 on some firmware */
+    V380_FRAME_KIND_AUDIO_LEGACY   /* 0x16: audio this service cannot decode */
+} v380_frame_kind;
+
+/* Pure classification of the type byte: it selects the decoder, so the
+ * camera module never feeds another type to the video path. */
+v380_frame_kind v380_frame_kind_of(uint8_t type);
 
 /* H.264 NAL unit types this layer recognizes (PLAN.md section 10.2). */
 #define V380_H264_NAL_NON_IDR 1u
@@ -92,6 +113,23 @@ typedef struct {
 /* Binds the parser to a caller-owned buffer. cap is clamped to
  * V380_FRAME_MAX_SIZE. */
 void v380_frame_parser_init(v380_frame_parser *p, uint8_t *buf, size_t cap);
+
+/* The 16-byte plaintext media header at the start of every assembled frame
+ * (docs/PROTOCOL.md section 7.2). Audio and video share the frame-ID
+ * counter and the millisecond clock. */
+typedef struct {
+    uint32_t frame_id;     /* one global counter shared by audio and video */
+    uint16_t media_type;   /* mirrors the outer frame type */
+    uint16_t rate_hint;    /* informational: video 16, audio 13..18 */
+    uint64_t timestamp_ms; /* Unix epoch milliseconds, both tracks */
+} v380_media_header;
+
+/* Parses the media header at the start of buf (at least 16 bytes). The
+ * camera timestamp is kept for A/V validation and the M9 timestamp
+ * decision; RTP timestamps come from the service clock (PLAN.md 11.4). */
+[[nodiscard]] v380_frame_err v380_frame_media_header(const uint8_t *buf,
+                                                     size_t len,
+                                                     v380_media_header *out);
 
 /* Drops any partial frame/header but keeps the buffer and the counters. */
 void v380_frame_parser_reset(v380_frame_parser *p);

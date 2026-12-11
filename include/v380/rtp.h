@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
 /* RTP for the RTSP server (PLAN.md section 11.4; RFC 3550, RFC 6184):
- * H.264 packetization, the RTCP sender report, and RTCP BYE. Every packet
- * is emitted as an RTSP interleaved frame, "$" channel length:u16be
- * packet, which is the wire form of the TCP transport; the UDP transport
- * strips the four header bytes and sends the rest as one datagram.
+ * H.264 packetization, PCMA packets, the RTCP sender report, and RTCP BYE.
+ * Every packet is emitted as an RTSP interleaved frame, "$" channel
+ * length:u16be packet, which is the wire form of the TCP transport; the UDP
+ * transport strips the four header bytes and sends the rest as one datagram.
  *
  * Pure functions over a caller-owned v380_rtp_buf: no sockets, no
  * allocation, no clocks. The module performs no I/O; the RTSP server
@@ -13,6 +13,7 @@
 #ifndef V380_RTP_H
 #define V380_RTP_H
 
+#include "v380/audio.h"
 #include "v380/frame.h"
 #include "v380/util.h"
 
@@ -22,6 +23,8 @@
 
 /* Dynamic payload type of the H.264 track (PLAN.md section 11.3). */
 #define V380_RTP_PT_H264 96u
+/* Static payload type of the PCMA audio track: G.711 A-law, 8 kHz. */
+#define V380_RTP_PT_PCMA 8u
 /* First byte of an RTSP interleaved frame. */
 #define V380_RTP_MAGIC '$'
 #define V380_RTP_HEADER_LEN 12u
@@ -35,6 +38,7 @@
 #define V380_RTP_FU_CHUNK (V380_RTP_PACKET_MAX - V380_RTP_HEADER_LEN - 2u)
 #define V380_RTP_FU_A 28u
 #define V380_RTP_CLOCK_HZ 90000u
+#define V380_RTP_AUDIO_CLOCK_HZ 8000u
 #define V380_RTCP_PT_SR 200u
 #define V380_RTCP_PT_BYE 203u
 /* RTCP length fields count 32-bit words after the first eight bytes. */
@@ -52,12 +56,13 @@ typedef struct {
     size_t len;
 } v380_rtp_buf;
 
-/* Identity carried by the RTP packets of one client. seq is a free-running
- * counter of the next packet; its low 16 bits go on the wire. */
+/* Identity carried by the RTP packets of one track of a client. seq is a
+ * free-running counter of the next packet; its low 16 bits go on the wire.
+ * Each track (video, audio) has its own sequence, SSRC, and channel. */
 typedef struct {
     uint32_t ssrc;
     uint32_t seq;
-    uint32_t timestamp; /* 90 kHz; one value per access unit */
+    uint32_t timestamp; /* one value per video access unit, per audio packet */
     uint8_t channel;    /* interleaved channel of the data packets */
 } v380_rtp_stream;
 
@@ -69,6 +74,11 @@ static inline uint16_t v380_rtp_seq16(uint32_t seq)
 
 /* 90 kHz timestamp of a monotonic microsecond reading (wraps mod 2^32). */
 uint32_t v380_rtp_ts_from_us(uint64_t us);
+
+/* 8 kHz timestamp of the packet'th 20 ms packet of an audio frame
+ * published at us: the same clock as the video, 160 ticks per packet
+ * (wraps mod 2^32). */
+uint32_t v380_rtp_audio_ts_from_us(uint64_t us, uint32_t packet);
 
 /* Interleaved frame length and channel of a four-byte prefix. */
 static inline uint16_t v380_rtp_frame_len(const uint8_t *prefix)
@@ -94,6 +104,12 @@ static inline uint8_t v380_rtp_frame_channel(const uint8_t *prefix)
 [[nodiscard]] bool v380_rtp_put_single(v380_rtp_buf *out, v380_rtp_stream *s,
                                        const uint8_t *nal, size_t nal_len,
                                        bool marker);
+
+/* One PCMA packet: exactly V380_AUDIO_PACKET_BYTES payload bytes, no
+ * marker (docs/PROTOCOL.md section 8.3). s->timestamp goes on the wire as
+ * it is, so the caller sets it per packet. */
+[[nodiscard]] bool v380_rtp_put_pcma(v380_rtp_buf *out, v380_rtp_stream *s,
+                                     const uint8_t *pcm, size_t len);
 
 /* Packet-by-packet cursor over one Annex-B access unit. */
 typedef struct {

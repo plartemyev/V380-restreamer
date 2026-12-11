@@ -4,8 +4,9 @@
  * server runs on a real loop on loopback against one synthetic camera
  * stream; the test supplies the dispatch the service module performs.
  * Covered: the request flow and its error answers, TCP interleaved and
- * UDP transports, keyframe gating, fan-out, backpressure, RTCP, request
- * framing, and liveness. */
+ * UDP transports, single-track and two-track (H.264 + PCMA) sessions,
+ * keyframe gating, fan-out, video backpressure and bounded audio queueing,
+ * RTCP SR and BYE, request framing, and liveness. */
 
 #include "test_util.h"
 #include "v380/camera.h"
@@ -82,8 +83,9 @@ static void pump(uint32_t ms)
 }
 
 /* One camera whose SD stream is live; with_params decides whether its
- * SPS/PPS cache is already valid. */
-static void server_start(bool with_params)
+ * SPS/PPS cache is already valid, and audio whether the stream offers the
+ * audio track (audio = on and a media login that succeeded). */
+static void server_start(bool with_params, bool audio)
 {
     v380_server_config srv;
     v380_camera_stream *st = NULL;
@@ -100,6 +102,7 @@ static void server_start(bool with_params)
     st = &g_cam.streams[V380_STREAM_SD];
     st->configured = true;
     st->state = V380_CAM_STREAMING;
+    st->audio_enabled = audio;
     st->h264.valid = with_params;
     (void)memcpy(st->h264.sps, sps, sizeof(sps));
     st->h264.sps_len = sizeof(sps);
@@ -233,6 +236,25 @@ static void publish(void)
                       false);
 }
 
+/* One camera audio frame (M5): 480 bytes of A-law, the tested 60 ms frame,
+ * with a byte pattern that lets a test follow the payload. */
+static uint8_t g_audio[3u * V380_AUDIO_PACKET_BYTES];
+#define AUDIO_PACKETS 3u
+
+static void fill_audio(void)
+{
+    for (size_t i = 0; i < sizeof(g_audio); i++) {
+        g_audio[i] = (uint8_t)(i * 7u + 1u);
+    }
+}
+
+/* Publishes g_audio as the camera layer does: three 20 ms packets. */
+static void publish_audio(void)
+{
+    v380_rtsp_publish_audio(g_rs, g_loop, 0u, V380_STREAM_SD, g_audio,
+                           AUDIO_PACKETS);
+}
+
 /* --- test client -----------------------------------------------------------
  */
 
@@ -240,8 +262,13 @@ typedef struct {
     int fd;
     int rtp;  /* client RTP socket of the UDP transport, or -1 */
     int rtcp; /* client RTCP socket of the UDP transport, or -1 */
+    int artp;  /* the audio track's UDP RTP socket, or -1 */
+    int artcp; /* the audio track's UDP RTCP socket, or -1 */
     char session[V380_RTSP_SESSION_ID_LEN + 1];
     unsigned ssrc;
+    unsigned audio_ssrc;
+    unsigned audio_seq; /* RTP-Info sequence of the audio track */
+    bool audio_set;     /* true once the test set up trackID=1 */
     uint8_t buf[262144];
     size_t len;
     char resp[RESP_MAX];
@@ -252,6 +279,7 @@ static tclient g_tc[TEST_CLIENTS];
 /* One parsed interleaved RTP frame. */
 typedef struct {
     uint8_t channel;
+    uint8_t pt;
     bool marker;
     uint16_t seq;
     uint32_t ts;
@@ -307,9 +335,14 @@ static void tc_open_with_rcvbuf(tclient *tc, int rcvbuf)
     tc->fd = fd;
     tc->rtp = -1;
     tc->rtcp = -1;
+    tc->artp = -1;
+    tc->artcp = -1;
     tc->len = 0;
     tc->session[0] = '\0';
     tc->ssrc = 0u;
+    tc->audio_ssrc = 0u;
+    tc->audio_seq = 0u;
+    tc->audio_set = false;
 }
 
 static void tc_open(tclient *tc)
@@ -326,6 +359,12 @@ static void tc_close(tclient *tc)
         CHECKV(close(tc->rtcp) == 0);
         tc->rtp = -1;
         tc->rtcp = -1;
+    }
+    if (tc->artp >= 0) {
+        CHECKV(close(tc->artp) == 0);
+        CHECKV(close(tc->artcp) == 0);
+        tc->artp = -1;
+        tc->artcp = -1;
     }
     pump(PUMP_MS); /* the server observes the EOF */
 }
@@ -524,15 +563,17 @@ static void remember_session(tclient *tc)
     CHECKV(strstr(value, ";timeout=60") == value + n);
 }
 
-/* Parses the interleaved RTP frame at *off and advances past it. */
-static void get_frame(const tclient *tc, size_t *off, rtp_pkt *p)
+/* Parses the interleaved RTP frame at *off and advances past it, whatever
+ * its payload type. */
+static void get_any_frame(const tclient *tc, size_t *off, rtp_pkt *p)
 {
     const uint8_t *f = tc->buf + *off;
     size_t len = (size_t)v380_rtp_frame_len(f);
     CHECKV(tc->len - *off >= V380_RTP_INTERLEAVED_HEADER + len);
     CHECKV((f[0] == V380_RTP_MAGIC) && (len >= V380_RTP_HEADER_LEN));
-    CHECKV((f[4] == 0x80u) && ((f[5] & 0x7fu) == V380_RTP_PT_H264));
+    CHECKV((f[4] == 0x80u) && ((f[4] & 0x0fu) == 0u));
     p->channel = v380_rtp_frame_channel(f);
+    p->pt = f[5] & 0x7fu;
     p->marker = (f[5] & 0x80u) != 0u;
     p->seq = be16(f + 6);
     p->ts = be32(f + 8);
@@ -542,60 +583,15 @@ static void get_frame(const tclient *tc, size_t *off, rtp_pkt *p)
     *off += V380_RTP_INTERLEAVED_HEADER + len;
 }
 
-/* DESCRIBE, SETUP over TCP on channels a-b, and PLAY. Returns the
- * sequence number that RTP-Info announces for the first packet. */
-static unsigned play_tcp(tclient *tc, unsigned a, unsigned b)
+/* Parses the next interleaved frame, which must carry H.264. */
+static void get_frame(const tclient *tc, size_t *off, rtp_pkt *p)
 {
-    char req[512];
-    char transport[96];
-    const char *ri;
-    snprintf(
-        req, sizeof(req),
-        "DESCRIBE rtsp://127.0.0.1:%u/cam/front/sd RTSP/1.0\r\nCSeq: 1\r\n\r\n",
-        (unsigned)g_rs->port);
-    CHECK(tc_request(tc, req) == 200);
-    snprintf(
-        req, sizeof(req),
-        "SETUP rtsp://127.0.0.1:%u/cam/front/sd/trackID=0 RTSP/1.0\r\n"
-        "CSeq: 2\r\nTransport: RTP/AVP/TCP;unicast;interleaved=%u-%u\r\n\r\n",
-        (unsigned)g_rs->port, a, b);
-    CHECK(tc_request(tc, req) == 200);
-    remember_session(tc);
-    CHECK(header_value(tc, "Transport: ", transport, sizeof(transport)) !=
-          NULL);
-    snprintf(req, sizeof(req), "RTP/AVP/TCP;unicast;interleaved=%u-%u;", a, b);
-    CHECK(strstr(transport, req) == transport);
-    CHECK(sscanf(transport + strlen(req), "ssrc=%x", &tc->ssrc) == 1);
-    snprintf(req, sizeof(req),
-             "PLAY rtsp://127.0.0.1:%u/cam/front/sd RTSP/1.0\r\nCSeq: 3\r\n"
-             "Session: %s\r\n\r\n",
-             (unsigned)g_rs->port, tc->session);
-    CHECK(tc_request(tc, req) == 200);
-    snprintf(req, sizeof(req),
-             "RTP-Info: url=rtsp://127.0.0.1:%u/cam/front/"
-             "sd/trackID=0;seq=",
-             (unsigned)g_rs->port);
-    CHECK(strstr(tc->resp, req) != NULL);
-    CHECK(strstr(tc->resp, "\r\nRange: npt=now-\r\n") != NULL);
-    ri = strstr(tc->resp, ";seq=");
-    return (unsigned)strtoul(ri + 5, NULL, 10);
+    get_any_frame(tc, off, p);
+    CHECKV(p->pt == V380_RTP_PT_H264);
 }
 
-/* Drops any interleaved frames still buffered, then TEARDOWN. */
-static void teardown(tclient *tc, unsigned cseq)
-{
-    char req[512];
-    tc_drop_frames(tc);
-    snprintf(
-        req, sizeof(req),
-        "TEARDOWN rtsp://127.0.0.1:%u/cam/front/sd RTSP/1.0\r\nCSeq: %u\r\n"
-        "Session: %s\r\n\r\n",
-        (unsigned)g_rs->port, cseq, tc->session);
-    CHECKV(tc_request(tc, req) == 200);
-}
-
-/* Binds the client's UDP port pair on loopback: even RTP, odd RTCP. */
-static void tc_open_udp(tclient *tc, uint16_t *port)
+/* Binds a UDP port pair on loopback for one track: even RTP, odd RTCP. */
+static void open_udp_pair_sockets(int *rtp, int *rtcp, uint16_t *port)
 {
     struct sockaddr_in sa;
     struct sockaddr_in actual;
@@ -625,16 +621,70 @@ static void tc_open_udp(tclient *tc, uint16_t *port)
         }
         set_timeout(a);
         set_timeout(b);
-        tc->rtp = a;
-        tc->rtcp = b;
+        *rtp = a;
+        *rtcp = b;
         return;
     }
     CHECKV(0 && "no even UDP port pair");
 }
 
-/* SETUP over UDP and PLAY. Returns the RTP-Info sequence; *server_port
- * receives the server's RTP port. */
-static unsigned play_udp(tclient *tc, unsigned *server_port)
+/* Binds the client's UDP port pair for the video track. */
+static void tc_open_udp(tclient *tc, uint16_t *port)
+{
+    open_udp_pair_sockets(&tc->rtp, &tc->rtcp, port);
+}
+
+/* DESCRIBE and SETUP of the video track over TCP on channels a-b. */
+static void setup_video_tcp(tclient *tc, unsigned a, unsigned b)
+{
+    char req[512];
+    char transport[96];
+    snprintf(
+        req, sizeof(req),
+        "DESCRIBE rtsp://127.0.0.1:%u/cam/front/sd RTSP/1.0\r\nCSeq: 1\r\n\r\n",
+        (unsigned)g_rs->port);
+    CHECKV(tc_request(tc, req) == 200);
+    snprintf(
+        req, sizeof(req),
+        "SETUP rtsp://127.0.0.1:%u/cam/front/sd/trackID=0 RTSP/1.0\r\n"
+        "CSeq: 2\r\nTransport: RTP/AVP/TCP;unicast;interleaved=%u-%u\r\n\r\n",
+        (unsigned)g_rs->port, a, b);
+    CHECKV(tc_request(tc, req) == 200);
+    remember_session(tc);
+    CHECKV(header_value(tc, "Transport: ", transport, sizeof(transport)) !=
+           NULL);
+    snprintf(req, sizeof(req), "RTP/AVP/TCP;unicast;interleaved=%u-%u;", a, b);
+    CHECKV(strstr(transport, req) == transport);
+    CHECKV(sscanf(transport + strlen(req), "ssrc=%x", &tc->ssrc) == 1);
+}
+
+/* SETs up the audio track over TCP on channels a-b. Returns the status
+ * code; a success records the track's SSRC. */
+static int setup_audio_tcp(tclient *tc, unsigned a, unsigned b)
+{
+    char req[512];
+    char transport[96];
+    int status = 0;
+    snprintf(req, sizeof(req),
+             "SETUP rtsp://127.0.0.1:%u/cam/front/sd/trackID=1 RTSP/1.0\r\n"
+             "CSeq: 20\r\nSession: %s\r\n"
+             "Transport: RTP/AVP/TCP;unicast;interleaved=%u-%u\r\n\r\n",
+             (unsigned)g_rs->port, tc->session, a, b);
+    status = tc_request(tc, req);
+    if (status != 200) {
+        return status;
+    }
+    snprintf(req, sizeof(req), "RTP/AVP/TCP;unicast;interleaved=%u-%u;", a, b);
+    CHECK(header_value(tc, "Transport: ", transport, sizeof(transport)) !=
+          NULL);
+    CHECK(strstr(transport, req) == transport);
+    CHECK(sscanf(transport + strlen(req), "ssrc=%x", &tc->audio_ssrc) == 1);
+    tc->audio_set = true;
+    return status;
+}
+
+/* SETUP of the video track over UDP on a fresh client port pair. */
+static void setup_video_udp(tclient *tc, unsigned *server_port)
 {
     char req[512];
     char transport[160];
@@ -643,29 +693,129 @@ static unsigned play_udp(tclient *tc, unsigned *server_port)
     unsigned slo = 0;
     unsigned shi = 0;
     uint16_t port = 0;
-    const char *ri;
     tc_open_udp(tc, &port);
     snprintf(req, sizeof(req),
              "SETUP rtsp://127.0.0.1:%u/cam/front/sd RTSP/1.0\r\nCSeq: 2\r\n"
              "Transport: RTP/AVP;unicast;client_port=%u-%u\r\n\r\n",
              (unsigned)g_rs->port, (unsigned)port, (unsigned)port + 1u);
-    CHECK(tc_request(tc, req) == 200);
+    CHECKV(tc_request(tc, req) == 200);
     remember_session(tc);
-    CHECK(header_value(tc, "Transport: ", transport, sizeof(transport)) !=
-          NULL);
-    CHECK(sscanf(transport,
-                 "RTP/AVP;unicast;client_port=%u-%u;server_port=%u-%u;ssrc=%x",
-                 &lo, &hi, &slo, &shi, &tc->ssrc) == 5);
-    CHECK((lo == (unsigned)port) && (hi == (unsigned)port + 1u));
-    CHECK((shi == slo + 1u) && (slo != 0u) && ((slo & 1u) == 0u));
+    CHECKV(header_value(tc, "Transport: ", transport, sizeof(transport)) !=
+           NULL);
+    CHECKV(sscanf(transport,
+                  "RTP/AVP;unicast;client_port=%u-%u;server_port=%u-%u;ssrc=%x",
+                  &lo, &hi, &slo, &shi, &tc->ssrc) == 5);
+    CHECKV((lo == (unsigned)port) && (hi == (unsigned)port + 1u));
+    CHECKV((shi == slo + 1u) && (slo != 0u) && ((slo & 1u) == 0u));
     *server_port = slo;
+}
+
+/* SETs up the audio track over UDP on a fresh client port pair; *server_port
+ * receives the server's RTP port for it. */
+static void setup_audio_udp(tclient *tc, unsigned *server_port)
+{
+    char req[512];
+    char transport[160];
+    unsigned lo = 0;
+    unsigned hi = 0;
+    unsigned slo = 0;
+    unsigned shi = 0;
+    uint16_t port = 0;
+    open_udp_pair_sockets(&tc->artp, &tc->artcp, &port);
+    snprintf(req, sizeof(req),
+             "SETUP rtsp://127.0.0.1:%u/cam/front/sd/trackID=1 RTSP/1.0\r\n"
+             "CSeq: 20\r\nSession: %s\r\n"
+             "Transport: RTP/AVP;unicast;client_port=%u-%u\r\n\r\n",
+             (unsigned)g_rs->port, tc->session, (unsigned)port,
+             (unsigned)port + 1u);
+    CHECKV(tc_request(tc, req) == 200);
+    CHECKV(header_value(tc, "Transport: ", transport, sizeof(transport)) !=
+           NULL);
+    CHECKV(sscanf(transport,
+                  "RTP/AVP;unicast;client_port=%u-%u;server_port=%u-%u;ssrc=%x",
+                  &lo, &hi, &slo, &shi, &tc->audio_ssrc) == 5);
+    CHECKV((lo == (unsigned)port) && (hi == (unsigned)port + 1u));
+    CHECKV((shi == slo + 1u) && (slo != 0u) && ((slo & 1u) == 0u));
+    *server_port = slo;
+    tc->audio_set = true;
+}
+
+/* PLAY for the whole session and its RTP-Info (RFC 2326 section 12.33):
+ * the return value is the video sequence number, and the audio track's
+ * entry follows the video one when the client set it up. */
+static unsigned play_session(tclient *tc)
+{
+    char req[512];
+    const char *ri;
     snprintf(req, sizeof(req),
              "PLAY rtsp://127.0.0.1:%u/cam/front/sd RTSP/1.0\r\nCSeq: 3\r\n"
              "Session: %s\r\n\r\n",
              (unsigned)g_rs->port, tc->session);
     CHECK(tc_request(tc, req) == 200);
-    ri = strstr(tc->resp, ";seq=");
-    return (unsigned)strtoul(ri + 5, NULL, 10);
+    snprintf(req, sizeof(req),
+             "RTP-Info: url=rtsp://127.0.0.1:%u/cam/front/"
+             "sd/trackID=0;seq=",
+             (unsigned)g_rs->port);
+    ri = strstr(tc->resp, req);
+    CHECK(ri != NULL);
+    CHECK(strstr(tc->resp, "\r\nRange: npt=now-\r\n") != NULL);
+    ri += strlen(req);
+    if (tc->audio_set) {
+        const char *audio = strstr(ri, ",url=rtsp://127.0.0.1:");
+        snprintf(req, sizeof(req),
+                 ",url=rtsp://127.0.0.1:%u/cam/front/sd/trackID=1;seq=",
+                 (unsigned)g_rs->port);
+        CHECK((audio != NULL) && (strncmp(audio, req, strlen(req)) == 0));
+        tc->audio_seq = (unsigned)strtoul(audio + strlen(req), NULL, 10);
+    } else {
+        CHECK(strstr(ri, "trackID=1") == NULL);
+    }
+    return (unsigned)strtoul(ri, NULL, 10);
+}
+
+/* DESCRIBE, SETUP over TCP on channels a-b, and PLAY. Returns the
+ * sequence number that RTP-Info announces for the first packet. */
+static unsigned play_tcp(tclient *tc, unsigned a, unsigned b)
+{
+    setup_video_tcp(tc, a, b);
+    return play_session(tc);
+}
+
+/* Drops any interleaved frames still buffered, then TEARDOWN. */
+static void teardown(tclient *tc, unsigned cseq)
+{
+    char req[512];
+    tc_drop_frames(tc);
+    snprintf(
+        req, sizeof(req),
+        "TEARDOWN rtsp://127.0.0.1:%u/cam/front/sd RTSP/1.0\r\nCSeq: %u\r\n"
+        "Session: %s\r\n\r\n",
+        (unsigned)g_rs->port, cseq, tc->session);
+    CHECKV(tc_request(tc, req) == 200);
+}
+
+/* SETUP over UDP and PLAY. Returns the RTP-Info sequence; *server_port
+ * receives the server's RTP port. */
+static unsigned play_udp(tclient *tc, unsigned *server_port)
+{
+    setup_video_udp(tc, server_port);
+    return play_session(tc);
+}
+
+/* The RTCP frame at *off: channel, payload type, sender SSRC, and byte length. */
+static void get_rtcp(const tclient *tc, size_t *off, uint8_t *channel,
+                     uint8_t *type, uint32_t *ssrc, size_t *rlen)
+{
+    const uint8_t *f = tc->buf + *off;
+    size_t len = (size_t)v380_rtp_frame_len(f);
+    CHECKV(tc->len - *off >= V380_RTP_INTERLEAVED_HEADER + len);
+    CHECKV((f[0] == V380_RTP_MAGIC) && (len >= 8u) &&
+           ((f[4] & 0xc0u) == 0x80u));
+    *channel = v380_rtp_frame_channel(f);
+    *type = f[5];
+    *ssrc = be32(f + 8);
+    *rlen = len;
+    *off += V380_RTP_INTERLEAVED_HEADER + len;
 }
 
 /* Reads one UDP datagram into buf; false on timeout. */
@@ -686,7 +836,7 @@ static int request_flow(void)
 {
     tclient *tc = &g_tc[0];
     char req[512];
-    server_start(true);
+    server_start(true, false);
     tc_open(tc);
     CHECK(tc_request(tc, "OPTIONS * RTSP/1.0\r\nCSeq: 7\r\n\r\n") == 200);
     CHECK(strstr(tc->resp, "CSeq: 7\r\n") != NULL);
@@ -704,6 +854,7 @@ static int request_flow(void)
     CHECK(strstr(tc->resp, "sprop-parameter-sets=Z0LADKY=,aMhC") != NULL);
     CHECK(strstr(tc->resp, "profile-level-id=42c00c") != NULL);
     CHECK(strstr(tc->resp, "a=control:trackID=0\r\n") != NULL);
+    CHECK(strstr(tc->resp, "m=audio") == NULL);
     /* A path-only target gets the server side of the connection. */
     CHECK(tc_request(
               tc, "DESCRIBE /cam/front/sd RTSP/1.0\r\nCSeq: 9\r\n\r\n") == 200);
@@ -735,13 +886,13 @@ static int error_answers(void)
 {
     tclient *tc = &g_tc[0];
     char req[512];
-    server_start(true);
+    server_start(true, false);
     tc_open(tc);
     CHECK(tc_request(tc, "FOO * RTSP/1.0\r\nCSeq: 1\r\n\r\n") == 405);
     CHECK(strstr(tc->resp, "Allow: OPTIONS, DESCRIBE, SETUP, PLAY") != NULL);
     CHECK(tc_request(tc, "PAUSE * RTSP/1.0\r\nCSeq: 2\r\n\r\n") == 405);
     CHECK(tc_request(tc, "PLAY * RTSP/1.0\r\nCSeq: 3\r\n\r\n") == 455);
-    /* The audio track (M5) is not offered yet. */
+    /* This stream has audio off, so trackID=1 does not exist. */
     CHECK(tc_request(
               tc,
               "SETUP /cam/front/sd/trackID=1 RTSP/1.0\r\nCSeq: 4\r\n"
@@ -799,7 +950,7 @@ static int tcp_play_and_rtcp(void)
     size_t off = 0;
     uint32_t slot;
     size_t octets;
-    server_start(true);
+    server_start(true, false);
     tc_open(tc);
     first = play_tcp(tc, 2u, 3u); /* not the default channels */
     slot = active_slot();
@@ -809,7 +960,8 @@ static int tcp_play_and_rtcp(void)
     publish();
     tc_collect(tc);
     CHECK(tc->len == 0u);
-    CHECK(g_rs->clients[slot].dropped == 0u); /* waiting is not a drop */
+    CHECK(g_rs->clients[slot].track[V380_RTSP_TRACK_VIDEO].dropped ==
+          0u); /* waiting is not a drop */
     /* A keyframe with its own parameter sets: three packets on the RTP
      * channel sharing one timestamp, the marker on the last of them. */
     build_au(true, true, 140u);
@@ -840,7 +992,7 @@ static int tcp_play_and_rtcp(void)
     tc_drop_frames(tc);
     /* The sender report is due five seconds after PLAY: RTCP on channel 3
      * with the session's SSRC and the queue counters. */
-    g_rs->clients[slot].last_sr_ms -= V380_RTSP_SR_INTERVAL_MS;
+    g_rs->clients[slot].sr_due_ms -= V380_RTSP_SR_INTERVAL_MS;
     fire_timer(slot);
     tc_collect(tc);
     off = 0;
@@ -875,7 +1027,7 @@ static int keyframe_gets_cached_params(void)
     unsigned first = 0;
     rtp_pkt p;
     size_t off = 0;
-    server_start(true);
+    server_start(true, false);
     tc_open(tc);
     first = play_tcp(tc, 0u, 1u);
     build_au(false, true, 10u); /* an IDR only */
@@ -908,7 +1060,7 @@ static int two_clients(void)
     size_t fa = 0;
     size_t fb = 0;
     unsigned packets = 0;
-    server_start(true);
+    server_start(true, false);
     tc_open(a);
     tc_open(b);
     seq_a = play_tcp(a, 0u, 1u);
@@ -958,7 +1110,7 @@ static int udp_transport(void)
     size_t len = 0;
     struct sockaddr_in sa;
     static const uint8_t rr[8] = {0x80, 201, 0, 1, 0, 0, 0, 0};
-    server_start(true);
+    server_start(true, false);
     tc_open(tc);
     first = play_udp(tc, &server_port);
     slot = active_slot();
@@ -983,7 +1135,7 @@ static int udp_transport(void)
     wait_interleaved(slot);
     CHECK(g_rs->clients[slot].rtcp_rx == 1u);
     /* The sender report travels over the client's RTCP socket. */
-    g_rs->clients[slot].last_sr_ms -= V380_RTSP_SR_INTERVAL_MS;
+    g_rs->clients[slot].sr_due_ms -= V380_RTSP_SR_INTERVAL_MS;
     fire_timer(slot);
     CHECK(udp_read(tc->rtcp, datagram, sizeof(datagram), &len));
     CHECK((len == V380_RTCP_SR_BYTES) && (datagram[1] == V380_RTCP_PT_SR) &&
@@ -1006,7 +1158,7 @@ static int describe_waits_for_params(void)
         "DESCRIBE /cam/front/sd RTSP/1.0\r\nCSeq: 5\r\n\r\n";
     static const char describe8[] =
         "DESCRIBE /cam/front/sd RTSP/1.0\r\nCSeq: 8\r\n\r\n";
-    server_start(false); /* the stream has not delivered SPS/PPS yet */
+    server_start(false, false); /* the stream has not delivered SPS/PPS yet */
     tc_open(tc);
     tc_send(tc, describe5, strlen(describe5));
     slot = wait_active_slot();
@@ -1054,7 +1206,7 @@ static int chunk_rollover(void)
     uint32_t slot;
     size_t off = 0;
     unsigned frames = 0;
-    server_start(true);
+    server_start(true, false);
     tc_open(tc);
     (void)play_tcp(tc, 0u, 1u);
     slot = active_slot();
@@ -1099,7 +1251,7 @@ static int chunk_rollover_udp(void)
     size_t len = 0;
     size_t payload = 0;
     unsigned packets = 0;
-    server_start(true);
+    server_start(true, false);
     tc_open(tc);
     first = play_udp(tc, &server_port);
     slot = active_slot();
@@ -1140,7 +1292,7 @@ static int response_while_backlogged(void)
     uint32_t slot;
     int sndbuf = 4096;
     const uint8_t *head = NULL;
-    server_start(true);
+    server_start(true, false);
     tc_open_with_rcvbuf(tc, 4096);
     (void)play_tcp(tc, 0u, 1u);
     slot = active_slot();
@@ -1202,7 +1354,7 @@ static int backpressure(void)
     CHECK(v380_rtsp_queue_decision(10000u, true) == V380_RTSP_Q_SEND);
     CHECK(v380_rtsp_queue_decision(10001u, true) == V380_RTSP_Q_SLOW);
     CHECK(v380_rtsp_queue_decision(10001u, false) == V380_RTSP_Q_SLOW);
-    server_start(true);
+    server_start(true, false);
     /* A client that stops reading, with tiny socket buffers on both sides
      * (the server's is shrunk from the test): one large keyframe overflows
      * them and stays genuinely queued. */
@@ -1214,17 +1366,17 @@ static int backpressure(void)
     build_au(true, true, 200000u);
     publish();
     c = &g_rs->clients[slot];
-    CHECK(c->keyed);
+    CHECK(c->track[V380_RTSP_TRACK_VIDEO].keyed);
     CHECK((c->q_bytes > 0u) && (c->q_count > 0u));
-    queued = c->packets;
+    queued = c->track[V380_RTSP_TRACK_VIDEO].packets;
     /* Only the age of the backlog is simulated: three seconds. */
     c->queued_since_ms -= 3000u;
     build_au(false, false, 30u);
     publish();
-    CHECK((c->packets == queued) && (c->dropped == 1u));
+    CHECK((c->track[V380_RTSP_TRACK_VIDEO].packets == queued) && (c->track[V380_RTSP_TRACK_VIDEO].dropped == 1u));
     build_au(false, true, 30u);
     publish();
-    CHECK(c->packets == queued + 1u); /* a keyframe is still queued */
+    CHECK(c->track[V380_RTSP_TRACK_VIDEO].packets == queued + 1u); /* a keyframe is still queued */
     /* Eleven seconds without draining: the client is disconnected. */
     c->queued_since_ms -= 8000u;
     build_au(false, false, 30u);
@@ -1253,7 +1405,7 @@ static int liveness_and_limits(void)
     uint32_t slot;
     static char flood[(V380_RTSP_RATE_LIMIT + 6u) * 40u];
     size_t used = 0;
-    server_start(true);
+    server_start(true, false);
     /* A client that never sends anything is dropped at the timeout. */
     tc_open(tc);
     slot = wait_active_slot();
@@ -1313,7 +1465,7 @@ static int framing(void)
     uint32_t slot;
     static uint8_t big[V380_RTP_INTERLEAVED_HEADER + 20000u];
     static const uint8_t rr[8] = {0x80, 201, 0, 1, 0, 0, 0, 0};
-    server_start(true);
+    server_start(true, false);
     tc_open(tc);
     CHECK(tc_request(tc, "SET_PARAMETER * RTSP/1.0\r\nCSeq: 1\r\n"
                          "Content-Length: 5\r\n\r\nabcde"
@@ -1377,7 +1529,7 @@ static int request_limits(void)
     size_t pad;
     size_t used;
     int n;
-    server_start(true);
+    server_start(true, false);
     tc_open(tc);
     n = snprintf(head, sizeof(head),
                  "OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nX-Pad: ");
@@ -1405,6 +1557,374 @@ static int request_limits(void)
     CHECK(strstr(tc->resp, "CSeq: 2\r\n") != NULL);
     CHECK(tc_request(tc, "TEARDOWN * RTSP/1.0\r\nCSeq: 3\r\n\r\n") == 200);
     CHECK(tc_at_eof(tc));
+    tc_close(tc);
+    table_is_idle();
+    server_stop();
+    return 0;
+}
+
+/* M5: SDP advertises trackID=1 when audio is enabled; SETUP enforces channel
+ * uniqueness, single transport per session, and session-stream binding. */
+static int audio_track_offered(void)
+{
+    tclient *tc = &g_tc[0];
+    char req[512];
+    unsigned saved_ssrc = 0;
+    server_start(true, true);
+    /* Configure HD too so cross-stream SETUP tests session binding (454),
+     * not missing stream (404). */
+    g_cam.streams[V380_STREAM_HD].configured = true;
+    g_cam.streams[V380_STREAM_HD].audio_enabled = true;
+    tc_open(tc);
+    CHECK(tc_request(tc, "DESCRIBE /cam/front/sd RTSP/1.0\r\nCSeq: 1\r\n\r\n") ==
+          200);
+    CHECK(strstr(tc->resp, "m=audio 0 RTP/AVP 8\r\n") != NULL);
+    CHECK(strstr(tc->resp, "a=rtpmap:8 PCMA/8000/1\r\n") != NULL);
+    CHECK(strstr(tc->resp, "a=ptime:20\r\n") != NULL);
+    CHECK(strstr(tc->resp, "a=control:trackID=1\r\n") != NULL);
+    CHECK(tc_request(
+              tc,
+              "DESCRIBE /cam/front/sd/trackID=1 RTSP/1.0\r\nCSeq: 2\r\n\r\n") ==
+          200);
+    CHECK(tc_request(
+              tc,
+              "DESCRIBE /cam/front/sd/trackID=2 RTSP/1.0\r\nCSeq: 3\r\n\r\n") ==
+          404);
+    setup_video_tcp(tc, 0u, 1u);
+    /* Interleaved channel collisions and transport switches are 461. */
+    CHECK(setup_audio_tcp(tc, 0u, 1u) == 461);
+    CHECK(setup_audio_tcp(tc, 1u, 2u) == 461);
+    snprintf(req, sizeof(req),
+             "SETUP rtsp://127.0.0.1:%u/cam/front/sd/trackID=1 RTSP/1.0\r\n"
+             "CSeq: 21\r\nSession: %s\r\n"
+             "Transport: RTP/AVP;unicast;client_port=50000-50001\r\n\r\n",
+             (unsigned)g_rs->port, tc->session);
+    CHECK(tc_request(tc, req) == 461);
+    /* Another stream in the same session is 454. */
+    snprintf(req, sizeof(req),
+             "SETUP rtsp://127.0.0.1:%u/cam/front/hd/trackID=1 RTSP/1.0\r\n"
+             "CSeq: 22\r\nSession: %s\r\n"
+             "Transport: RTP/AVP/TCP;unicast;interleaved=4-5\r\n\r\n",
+             (unsigned)g_rs->port, tc->session);
+    CHECK(tc_request(tc, req) == 454);
+    /* Disjoint TCP channels succeed with their own SSRC. */
+    CHECK(setup_audio_tcp(tc, 4u, 5u) == 200);
+    CHECK(tc->audio_ssrc != tc->ssrc);
+    saved_ssrc = tc->audio_ssrc;
+    /* Re-SETUP of an already-configured track echoes its transport. */
+    CHECK(setup_audio_tcp(tc, 4u, 5u) == 200);
+    CHECK(tc->audio_ssrc == saved_ssrc);
+    (void)play_session(tc);
+    CHECK(setup_audio_tcp(tc, 4u, 5u) == 200);
+    teardown(tc, 30u);
+    CHECK(tc_at_eof(tc));
+    tc_close(tc);
+    table_is_idle();
+    server_stop();
+    return 0;
+}
+
+/* M5: two-track TCP interleaved session. Audio flows without waiting for a
+ * video keyframe, carries PT 8 with 160-byte payloads and +160 timestamps
+ * under its own SSRC/sequence, and both tracks emit SR and BYE. */
+static int two_tracks_tcp(void)
+{
+    tclient *tc = &g_tc[0];
+    unsigned vseq = 0;
+    uint32_t first_ats = 0;
+    uint32_t slot;
+    rtp_pkt p;
+    size_t off = 0;
+    uint8_t ch = 0;
+    uint8_t pt = 0;
+    uint32_t ssrc = 0;
+    size_t rlen = 0;
+    server_start(true, true);
+    fill_audio();
+    tc_open(tc);
+    setup_video_tcp(tc, 0u, 1u);
+    CHECK(setup_audio_tcp(tc, 2u, 3u) == 200);
+    CHECK(tc->audio_ssrc != tc->ssrc);
+    vseq = play_session(tc);
+    slot = active_slot();
+    /* Audio is delivered immediately, before any video keyframe arrives. */
+    publish_audio();
+    tc_collect(tc);
+    off = 0u;
+    for (unsigned i = 0; i < AUDIO_PACKETS; i++) {
+        get_any_frame(tc, &off, &p);
+        if (i == 0u) {
+            first_ats = p.ts;
+        }
+        CHECK((p.channel == 2u) && (p.pt == V380_RTP_PT_PCMA) && !p.marker);
+        CHECK((p.ssrc == tc->audio_ssrc) &&
+              (p.seq == (uint16_t)(tc->audio_seq + i)));
+        CHECK(p.ts == first_ats + (i * V380_AUDIO_PACKET_BYTES));
+        CHECK((p.len == V380_AUDIO_PACKET_BYTES) &&
+              (memcmp(p.payload, g_audio + (i * V380_AUDIO_PACKET_BYTES),
+                      V380_AUDIO_PACKET_BYTES) == 0));
+    }
+    CHECK(off == tc->len);
+    tc_drop_frames(tc);
+    /* Video arrives on its own channel and SSRC once a keyframe is published. */
+    build_au(true, true, 120u);
+    publish();
+    tc_collect(tc);
+    off = 0u;
+    for (unsigned i = 0; i < 3u; i++) {
+        get_frame(tc, &off, &p);
+        CHECK((p.channel == 0u) && (p.ssrc == tc->ssrc) &&
+              (p.seq == (uint16_t)(vseq + i)));
+    }
+    CHECK(off == tc->len);
+    tc_drop_frames(tc);
+    /* One RTCP SR per set-up track on its own RTCP channel and SSRC. */
+    g_rs->clients[slot].sr_due_ms -= V380_RTSP_SR_INTERVAL_MS;
+    fire_timer(slot);
+    tc_collect(tc);
+    off = 0u;
+    get_rtcp(tc, &off, &ch, &pt, &ssrc, &rlen);
+    CHECK((ch == 1u) && (pt == V380_RTCP_PT_SR) && (ssrc == tc->ssrc) &&
+          (rlen == V380_RTCP_SR_BYTES));
+    get_rtcp(tc, &off, &ch, &pt, &ssrc, &rlen);
+    CHECK((ch == 3u) && (pt == V380_RTCP_PT_SR) && (ssrc == tc->audio_ssrc) &&
+          (rlen == V380_RTCP_SR_BYTES));
+    CHECK(off == tc->len);
+    teardown(tc, 40u);
+    /* Two RTCP BYEs (one per track), then EOF. */
+    tc_collect(tc);
+    off = 0u;
+    get_rtcp(tc, &off, &ch, &pt, &ssrc, &rlen);
+    CHECK((ch == 1u) && (pt == V380_RTCP_PT_BYE) && (ssrc == tc->ssrc) &&
+          (rlen == V380_RTCP_BYE_BYTES));
+    get_rtcp(tc, &off, &ch, &pt, &ssrc, &rlen);
+    CHECK((ch == 3u) && (pt == V380_RTCP_PT_BYE) && (ssrc == tc->audio_ssrc) &&
+          (rlen == V380_RTCP_BYE_BYTES));
+    CHECK(off == tc->len);
+    tc->len = 0u;
+    CHECK(tc_at_eof(tc));
+    tc_close(tc);
+    table_is_idle();
+    server_stop();
+    return 0;
+}
+
+/* M5: a client that sets up only video receives no audio frames, only one SR,
+ * and cannot add trackID=1 after PLAY (455). */
+static int video_only_client_gets_no_audio(void)
+{
+    tclient *tc = &g_tc[0];
+    uint32_t slot;
+    rtp_pkt p;
+    size_t off = 0;
+    uint8_t ch = 0;
+    uint8_t pt = 0;
+    uint32_t ssrc = 0;
+    size_t rlen = 0;
+    server_start(true, true);
+    fill_audio();
+    tc_open(tc);
+    (void)play_tcp(tc, 0u, 1u);
+    slot = active_slot();
+    CHECK(setup_audio_tcp(tc, 2u, 3u) == 455);
+    publish_audio();
+    tc_collect(tc);
+    CHECK(tc->len == 0u);
+    build_au(true, true, 40u);
+    publish();
+    tc_collect(tc);
+    off = 0u;
+    for (unsigned i = 0; i < 3u; i++) {
+        get_frame(tc, &off, &p);
+        CHECK((p.channel == 0u) && (p.pt == V380_RTP_PT_H264));
+    }
+    CHECK(off == tc->len);
+    tc_drop_frames(tc);
+    g_rs->clients[slot].sr_due_ms -= V380_RTSP_SR_INTERVAL_MS;
+    fire_timer(slot);
+    tc_collect(tc);
+    off = 0u;
+    get_rtcp(tc, &off, &ch, &pt, &ssrc, &rlen);
+    CHECK((ch == 1u) && (pt == V380_RTCP_PT_SR) && (ssrc == tc->ssrc) &&
+          (rlen == V380_RTCP_SR_BYTES));
+    CHECK(off == tc->len);
+    teardown(tc, 40u);
+    tc_collect(tc);
+    off = 0u;
+    get_rtcp(tc, &off, &ch, &pt, &ssrc, &rlen);
+    CHECK((ch == 1u) && (pt == V380_RTCP_PT_BYE) && (ssrc == tc->ssrc) &&
+          (rlen == V380_RTCP_BYE_BYTES));
+    CHECK(off == tc->len);
+    tc->len = 0u;
+    CHECK(tc_at_eof(tc));
+    tc_close(tc);
+    table_is_idle();
+    server_stop();
+    return 0;
+}
+
+/* M5: two-track UDP transport uses distinct server port pairs, delivers RTP
+ * and RTCP independently per track, and drains client RRs on audio RTCP. */
+static int two_tracks_udp(void)
+{
+    tclient *tc = &g_tc[0];
+    unsigned vport = 0;
+    unsigned aport = 0;
+    unsigned vseq = 0;
+    uint32_t first_ats = 0;
+    uint32_t slot;
+    static uint8_t datagram[2048];
+    size_t len = 0;
+    struct sockaddr_in sa;
+    static const uint8_t rr[8] = {0x80, 201, 0, 1, 0, 0, 0, 0};
+    server_start(true, true);
+    fill_audio();
+    tc_open(tc);
+    setup_video_udp(tc, &vport);
+    setup_audio_udp(tc, &aport);
+    CHECK((aport != vport) && (aport != vport + 1u));
+    CHECK(tc->audio_ssrc != tc->ssrc);
+    vseq = play_session(tc);
+    slot = active_slot();
+    publish_audio();
+    for (unsigned i = 0; i < AUDIO_PACKETS; i++) {
+        CHECK(udp_read(tc->artp, datagram, sizeof(datagram), &len));
+        CHECK((len == V380_RTP_HEADER_LEN + V380_AUDIO_PACKET_BYTES) &&
+              (datagram[0] == 0x80u) && (datagram[1] == V380_RTP_PT_PCMA));
+        CHECK(be16(datagram + 2) == (uint16_t)(tc->audio_seq + i));
+        if (i == 0u) {
+            first_ats = be32(datagram + 4);
+        }
+        CHECK(be32(datagram + 4) ==
+              first_ats + (i * V380_AUDIO_PACKET_BYTES));
+        CHECK(be32(datagram + 8) == tc->audio_ssrc);
+        CHECK(memcmp(datagram + V380_RTP_HEADER_LEN,
+                     g_audio + (i * V380_AUDIO_PACKET_BYTES),
+                     V380_AUDIO_PACKET_BYTES) == 0);
+    }
+    /* No audio leaked onto the video socket. */
+    CHECK(recv(tc->rtp, datagram, sizeof(datagram), MSG_DONTWAIT) < 0);
+    build_au(true, true, 120u);
+    publish();
+    CHECK(udp_read(tc->rtp, datagram, sizeof(datagram), &len));
+    CHECK((datagram[0] == 0x80u) && (datagram[1] == V380_RTP_PT_H264) &&
+          (be16(datagram + 2) == (uint16_t)vseq) &&
+          (be32(datagram + 8) == tc->ssrc));
+    /* No video leaked onto the audio socket. */
+    CHECK(recv(tc->artp, datagram, sizeof(datagram), MSG_DONTWAIT) < 0);
+    /* A receiver report on the audio RTCP port reaches the server. */
+    (void)memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((uint16_t)(aport + 1u));
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(sendto(tc->artcp, rr, sizeof(rr), 0, (const struct sockaddr *)&sa,
+                 sizeof(sa)) == (ssize_t)sizeof(rr));
+    wait_interleaved(slot);
+    CHECK(g_rs->clients[slot].rtcp_rx == 1u);
+    /* SRs and BYEs arrive on both RTCP sockets with matching SSRCs. */
+    g_rs->clients[slot].sr_due_ms -= V380_RTSP_SR_INTERVAL_MS;
+    fire_timer(slot);
+    CHECK(udp_read(tc->rtcp, datagram, sizeof(datagram), &len));
+    CHECK((len == V380_RTCP_SR_BYTES) && (datagram[1] == V380_RTCP_PT_SR) &&
+          (be32(datagram + 4) == tc->ssrc));
+    CHECK(udp_read(tc->artcp, datagram, sizeof(datagram), &len));
+    CHECK((len == V380_RTCP_SR_BYTES) && (datagram[1] == V380_RTCP_PT_SR) &&
+          (be32(datagram + 4) == tc->audio_ssrc));
+    teardown(tc, 50u);
+    CHECK(udp_read(tc->rtcp, datagram, sizeof(datagram), &len));
+    CHECK((len == V380_RTCP_BYE_BYTES) && (datagram[1] == V380_RTCP_PT_BYE) &&
+          (be32(datagram + 4) == tc->ssrc));
+    CHECK(udp_read(tc->artcp, datagram, sizeof(datagram), &len));
+    CHECK((len == V380_RTCP_BYE_BYTES) && (datagram[1] == V380_RTCP_PT_BYE) &&
+          (be32(datagram + 4) == tc->audio_ssrc));
+    CHECK(tc_at_eof(tc));
+    tc_close(tc);
+    table_is_idle();
+    server_stop();
+    return 0;
+}
+
+/* M5: the audio queue is fixed-size, drops whole frames once full, and never
+ * touches the shared video chunk pool. */
+static int audio_queue_is_bounded(void)
+{
+    v380_rtsp_client *c = NULL;
+    tclient *tc = &g_tc[0];
+    uint32_t slot;
+    int sndbuf = 4096;
+    server_start(true, true);
+    fill_audio();
+    tc_open_with_rcvbuf(tc, 4096);
+    setup_video_tcp(tc, 0u, 1u);
+    CHECK(setup_audio_tcp(tc, 2u, 3u) == 200);
+    (void)play_session(tc);
+    slot = active_slot();
+    c = &g_rs->clients[slot];
+    CHECK(setsockopt(c->fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf)) ==
+          0);
+    /* Stall TCP sends without ever draining on the client side until the
+     * audio ring fills and starts dropping frames. */
+    for (unsigned i = 0;
+         (i < 500u) && (c->track[V380_RTSP_TRACK_AUDIO].dropped < 3u); i++) {
+        publish_audio();
+    }
+    CHECK((c->audio_count > 0u) &&
+          (c->audio_count <= V380_RTSP_AUDIO_Q_PACKETS));
+    CHECK(c->track[V380_RTSP_TRACK_AUDIO].dropped >= 3u);
+    CHECK(g_rs->free_count == V380_RTSP_POOL_CHUNKS);
+    tc_close(tc);
+    table_is_idle();
+    server_stop();
+    return 0;
+}
+
+/* M5: back-to-back audio frames never overlap on the 8 kHz RTP timeline, and
+ * a stale video backlog drops audio as non-keyframe traffic. */
+static int audio_timeline(void)
+{
+    v380_rtsp_client *c = NULL;
+    tclient *tc = &g_tc[0];
+    uint32_t slot;
+    uint32_t first_ats = 0;
+    uint64_t queued_audio = 0;
+    rtp_pkt p;
+    size_t off = 0;
+    int sndbuf = 4096;
+    server_start(true, true);
+    fill_audio();
+    tc_open_with_rcvbuf(tc, 4096);
+    setup_video_tcp(tc, 0u, 1u);
+    CHECK(setup_audio_tcp(tc, 2u, 3u) == 200);
+    (void)play_session(tc);
+    slot = active_slot();
+    c = &g_rs->clients[slot];
+    /* Two frames published back-to-back (< 60 ms apart) advance monotonically
+     * by 160 samples per packet instead of overlapping. */
+    publish_audio();
+    publish_audio();
+    tc_collect(tc);
+    off = 0u;
+    for (unsigned i = 0; i < (2u * AUDIO_PACKETS); i++) {
+        get_any_frame(tc, &off, &p);
+        if (i == 0u) {
+            first_ats = p.ts;
+        }
+        CHECK((p.channel == 2u) && (p.pt == V380_RTP_PT_PCMA));
+        CHECK(p.ts == first_ats + (i * V380_AUDIO_PACKET_BYTES));
+    }
+    CHECK(off == tc->len);
+    tc_drop_frames(tc);
+    /* A stale (> 2 s) video backlog drops audio just like video P-frames. */
+    CHECK(setsockopt(c->fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf)) ==
+          0);
+    build_au(true, true, 200000u);
+    publish();
+    CHECK(c->q_bytes > 0u);
+    c->queued_since_ms -= 3000u;
+    queued_audio = c->track[V380_RTSP_TRACK_AUDIO].packets;
+    publish_audio();
+    CHECK((c->track[V380_RTSP_TRACK_AUDIO].packets == queued_audio) &&
+          (c->track[V380_RTSP_TRACK_AUDIO].dropped == 1u));
     tc_close(tc);
     table_is_idle();
     server_stop();
@@ -1461,6 +1981,12 @@ int main(void)
     RUN(liveness_and_limits);
     RUN(framing);
     RUN(request_limits);
+    RUN(audio_track_offered);
+    RUN(two_tracks_tcp);
+    RUN(video_only_client_gets_no_audio);
+    RUN(two_tracks_udp);
+    RUN(audio_queue_is_bounded);
+    RUN(audio_timeline);
     assert_log_check();
     return test_report();
 }

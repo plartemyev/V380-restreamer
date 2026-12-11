@@ -8,7 +8,7 @@ if fuzz_cc.get_id() == 'clang'
   fuzz_sanitize = ['-fsanitize=fuzzer,address', '-fno-omit-frame-pointer']
   fuzz_runner = find_program('run_fuzz.sh')
 
-  foreach harness : ['frame', 'rtsp']
+  foreach harness : ['frame', 'audio', 'rtsp']
     fuzz_exe = executable(
       'fuzz_' + harness,
       v380_lib_sources + files('fuzz_' + harness + '.c'),

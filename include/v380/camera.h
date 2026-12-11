@@ -14,14 +14,18 @@
  * socket watcher and at most one outstanding loop timer, keyed by the
  * stream slot id = camera index * 2 + quality.
  *
- * STREAMING assembles and decrypts video frames (src/frame.c): each stream
- * owns one fixed assembly buffer and one reusable AES-128-ECB context,
- * both created by v380_camera_init() and released by v380_camera_shutdown().
- * Non-video fragment types are counted but not decoded (audio lands later). */
+ * STREAMING assembles the media frames (src/frame.c): video is decrypted
+ * with the 64/80-byte stride and validated as H.264, audio (M5) with a
+ * contiguous AES run and repacketized as PCMA (src/audio.c). Each stream
+ * owns one fixed assembly buffer and one reusable AES-128-ECB context, both
+ * created by v380_camera_init() and released by v380_camera_shutdown().
+ * Every other frame type is consumed and discarded; it never blocks
+ * video. */
 
 #ifndef V380_CAMERA_H
 #define V380_CAMERA_H
 
+#include "v380/audio.h"
 #include "v380/auth.h"
 #include "v380/config.h"
 #include "v380/crypto.h"
@@ -76,7 +80,19 @@ typedef struct {
     /* Auth results; opaque, never logged (docs/PROTOCOL.md section 3.2). */
     uint32_t ticket;
     uint32_t session;
-    bool audio_cap; /* cmd 1168 audio capability byte; drives the 301 code */
+    /* cmd 1168 audio capability byte; logged with auth_ok. The cmd 301
+     * audio selector is fixed (docs/PROTOCOL.md section 5). */
+    bool audio_cap;
+    /* Audio track (M5). audio_enabled is set when a media login succeeds
+     * with audio = on, and stays set across reconnects so a client that
+     * describes the stream during a camera hiccup still gets the track;
+     * it is withdrawn for a camera that sends the undecodable 0x16 variant
+     * (audio_unsupported stays set for the life of the process). */
+    bool audio_enabled;     /* type-0x1a frames are published; SDP offers audio */
+    bool audio_unsupported; /* the legacy audio variant was seen */
+    bool audio_error_logged; /* first audio drop of this streaming session */
+    bool legacy_audio_logged; /* the 0x16 variant was logged this session */
+    bool other_video_logged;  /* a non-H.264 video type was logged this session */
     /* Secrets: random key + encrypted password material. Zeroized after
      * use and never logged. */
     uint8_t envelope[V380_AUTH_ENVELOPE_LEN];
@@ -105,7 +121,18 @@ typedef struct {
     bool frame_error_logged; /* first drop of this streaming session logged */
     bool h265_detected;      /* H.265 identified; video frames are dropped */
     uint64_t frames;         /* decrypted and validated video frames */
-    uint64_t other_frames;   /* non-video fragment types (audio and others) */
+    uint64_t other_frames;   /* non-video fragment types (control, unsupported) */
+    uint64_t audio_frames;   /* decrypted audio frames (M5) */
+    uint64_t audio_dropped;  /* audio frames lost to length or decryption */
+    /* Media header of the latest frame of each track (docs/PROTOCOL.md
+     * section 7.2): the camera's frame-ID counter and its epoch-millisecond
+     * clock, shared by audio and video. Kept for A/V validation and the M9
+     * timestamp decision (PLAN.md section 11.4); RTP timestamps come from
+     * the service clock. */
+    uint64_t video_ts_ms;
+    uint64_t audio_ts_ms;
+    uint32_t video_frame_id;
+    uint32_t audio_frame_id;
 } v380_camera_stream;
 
 typedef struct {

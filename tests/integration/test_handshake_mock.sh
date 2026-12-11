@@ -142,7 +142,7 @@ check_no_secrets() {
 }
 
 check_mock_protocol() { # fails when the mock saw a protocol violation
-    if grep -qE '^(bad303|badcmd|badauth|badticket|badquality)' \
+    if grep -qE '^(bad303|badcmd|badauth|badticket|badselector|badquality)' \
         "$base/mock.out"; then
         fail "mock observed a protocol violation: $(grep -E '^bad' "$base/mock.out" | head -n 1)"
     fi

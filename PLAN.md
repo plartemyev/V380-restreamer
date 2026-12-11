@@ -8,14 +8,18 @@ stream start, and an independent per-quality state machine reaching
 STREAMING), M3 (12-byte fragment parser and assembly, 16-byte media
 header skip, strided AES-128-ECB media decryption with one reused EVP
 context per stream, H.264 Annex-B validation, SPS/PPS/keyframe cache, and
-the libFuzzer frame harness), and M4 (RTSP listener, request parsing, SDP,
+the libFuzzer frame harness), M4 (RTSP listener, request parsing, SDP,
 TCP interleaved and unicast UDP transports, RTP FU-A packetization,
 keyframe gating, per-client bounded queues over a shared chunk pool,
 keepalive and sender reports, an in-tree RTSP test client, and the
-libFuzzer RTSP harness) are implemented; M5 (audio) is next. This
-document defines the clean-room implementation plan for a pure
-C23 Linux service that talks to V380 cameras over the LAN and republishes
-their streams over RTSP/ONVIF without any cloud dependency.
+libFuzzer RTSP harness), and M5 (type-`0x1a` PCMA audio, 16-byte media
+header parsing, contiguous AES-128-ECB decryption, 20 ms repacketization,
+two-track RTSP sessions over TCP and UDP with shared publish-clock
+timestamps and a separate bounded audio queue, `audio = on|off`, and the
+libFuzzer audio harness) are implemented; M6 (multi-camera and parallel
+streams) is next. This document defines the clean-room implementation plan
+for a pure C23 Linux service that talks to V380 cameras over the LAN and
+republishes their streams over RTSP/ONVIF without any cloud dependency.
 
 Revision 2026-12-11: the M5 audio design is specified from LAN captures and a
 device test. Audio is type `0x1a` PCMA 8 kHz mono in 60 ms frames, decrypted
@@ -358,18 +362,19 @@ NEW ─> OPTIONS/DESCRIBE ─> SETUP ─> READY ─> PLAY ─> STREAMING ─> TE
                                                              └─(holds until the next keyframe)─>┘
 ```
 
-- One TCP connection carries one session and, in M4, one video track; a
-  second track (audio, M5) will be added to the same session.
+- One TCP connection carries one session with up to two tracks (`trackID=0`
+  video and, when offered, `trackID=1` audio).
 - A client is bound to one camera stream at SETUP; the track must be
-  `trackID=0` and the camera quality must be configured, else 404.
+  `trackID=0` or (when the stream offers audio) `trackID=1` and the camera
+  quality must be configured, else 404.
 - On PLAY, the video track waits for the next keyframe: non-keyframes are not
   sent (and not counted as drops) until one arrives. A keyframe that
-  carries no SPS/PPS is preceded by the cached parameter sets. M5 adds audio
-  to the same session; audio starts at the next audio frame and has no keyframe
-  gate. A client that requests only video must not receive audio.
-- M5 keeps per-track sequence number, SSRC, timestamp base, and sender-report
-  state. Audio and video timestamps share the publish clock so A/V sync is
-  preserved.
+  carries no SPS/PPS is preceded by the cached parameter sets. Audio starts at
+  the next audio frame and has no keyframe gate. A client that requests only
+  video does not receive audio.
+- Each set-up track keeps its own sequence number, SSRC, last timestamp, and
+  sender-report counters. Audio and video timestamps share the publish clock
+  so A/V sync is preserved.
 - A session is identified by a random 16-character id (`Session:
   <id>;timeout=60`); a request that names another session gets 454.
 - Per session: transport, per-track RTP sequence (random start), SSRC (random),
@@ -652,8 +657,8 @@ v1 keeps the explicit path.
 - H.264: payload 96, `H264/90000`, `packetization-mode=1`; include
   `profile-level-id` and `sprop-parameter-sets` when SPS/PPS are cached.
 - PCMA: payload 8, `a=rtpmap:8 PCMA/8000/1`, `a=ptime:20`.
-- `a=control:trackID=0` is the video track; `trackID=1` is the audio track in
-  M5; the session carries `a=control:*`.
+- `a=control:trackID=0` is the video track; `trackID=1` is the audio track;
+  the session carries `a=control:*`.
 - `a=range:npt=0-`.
 - Include the audio track when audio is enabled in config and the cmd 301/401
   handshake succeeded. Do not block DESCRIBE waiting for an audio frame; audio
@@ -839,10 +844,12 @@ v380-restreamer --help
 - Max streams per camera: 2 (sd/hd).
 - Max RTSP clients: 64.
 - Max ONVIF/HTTP connections: 32.
-- Max queued bytes per client: 9 MiB (RTSP media chunks come from a
-  shared pool of 1024 x 64 KiB, 64 MiB in total). The extra MiB over the
-  frame cap holds the RTP/FU-A and interleaved framing of a maximum-size
-  access unit.
+- Max queued bytes per client: 9 MiB for video (RTSP media chunks come from a
+  shared pool of 1024 x 64 KiB, 64 MiB in total) plus a fixed 20-packet
+  (400 ms) audio ring per client. The extra MiB over the frame cap holds the
+  RTP/FU-A and interleaved framing of a maximum-size access unit.
+- Event loop watcher table: 320 slots (32 camera streams + 64 RTSP clients x
+  up to 3 watchers for control + video/audio UDP RTCP + 32 HTTP + 2 listeners).
 - Max frame: 8 MiB; max fragment: 64 KiB; max audio payload: 1 KiB (496 bytes
   observed).
 
@@ -1269,6 +1276,17 @@ clean neighbours are not.
   stays aligned with video; `audio = off` produces a valid video-only stream by
   dropping type-`0x1a` locally; malformed/`0x16` audio drops without affecting
   video; ASan clean.
+- Done. The mock camera serves 60 ms type-`0x1a` G.711 A-law frames (400 Hz
+  tone by default, plus `silence`, `malformed`, `legacy` `0x16`, `stop`, and
+  `none` variants) on a monotonic 10 ms tick alongside the 20 fps H.264 clip,
+  verifies the `0x1000` cmd 301 selector, and sets cmd 401 audio bits to 16.
+  Verified with unit tests (`test_audio`, two-track TCP/UDP/queue/timeline
+  cases in `test_rtsp`, plus `test_frame`, `test_rtp`, `test_sdp`,
+  `test_config`, `test_crypto`), the in-tree `rtsp_probe` across all mock
+  audio variants and `audio = off`, `ffprobe`/`ffmpeg` (recognition, strict
+  decode, and 3 s Matroska A/V alignment over TCP and UDP), VLC 3.0 remuxing
+  both tracks into Matroska over TCP and UDP, `fuzz_audio` under Clang
+  libFuzzer+ASan, valgrind, cppcheck, clang-tidy, and the coding-rules gate.
 
 ### M6 - Multi-camera and parallel streams
 

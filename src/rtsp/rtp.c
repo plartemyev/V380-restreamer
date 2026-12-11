@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* RTP packetization and RTCP (PLAN.md section 11.4). The wire conventions
- * are documented in include/v380/rtp.h; this file is pure buffer code. */
+/* RTP packetization and RTCP (PLAN.md section 11.4): H.264 and PCMA. The
+ * wire conventions are documented in include/v380/rtp.h; this file is pure
+ * buffer code. */
 
 #include "v380/rtp.h"
 
@@ -37,6 +38,13 @@ static void put_u32(uint8_t *p, uint32_t v)
 uint32_t v380_rtp_ts_from_us(uint64_t us)
 {
     return (uint32_t)((us * (uint64_t)V380_RTP_CLOCK_HZ) / 1000000u);
+}
+
+uint32_t v380_rtp_audio_ts_from_us(uint64_t us, uint32_t packet)
+{
+    uint64_t samples = (us * (uint64_t)V380_RTP_AUDIO_CLOCK_HZ) / 1000000u;
+    return (uint32_t)(samples +
+                      ((uint64_t)packet * (uint64_t)V380_AUDIO_PACKET_BYTES));
 }
 
 /* Length of the Annex-B start code at the buffer start (two or more
@@ -193,13 +201,14 @@ static bool put_frame(v380_rtp_buf *b, uint8_t channel, const uint8_t *head,
     return true;
 }
 
-static void rtp_header(uint8_t *h, const v380_rtp_stream *s, bool marker)
+static void rtp_header(uint8_t *h, const v380_rtp_stream *s, bool marker,
+                       uint8_t pt)
 {
     if (!V380_ASSERT((h != NULL) && (s != NULL))) {
         return;
     }
     h[0] = (uint8_t)(2u << 6u); /* V=2, P=0, X=0, CC=0 */
-    h[1] = (uint8_t)((marker ? V380_RTP_MARKER : 0u) | V380_RTP_PT_H264);
+    h[1] = (uint8_t)((marker ? V380_RTP_MARKER : 0u) | pt);
     put_u16(h + 2u, v380_rtp_seq16(s->seq));
     put_u32(h + 4u, s->timestamp);
     put_u32(h + 8u, s->ssrc);
@@ -214,8 +223,24 @@ bool v380_rtp_put_single(v380_rtp_buf *out, v380_rtp_stream *s,
         return false;
     }
     uint8_t h[V380_RTP_HEADER_LEN];
-    rtp_header(h, s, marker);
+    rtp_header(h, s, marker, V380_RTP_PT_H264);
     if (!put_frame(out, s->channel, h, sizeof(h), nal, nal_len)) {
+        return false;
+    }
+    s->seq++;
+    return true;
+}
+
+bool v380_rtp_put_pcma(v380_rtp_buf *out, v380_rtp_stream *s,
+                       const uint8_t *pcm, size_t len)
+{
+    if (!V380_ASSERT((out != NULL) && (s != NULL) && (pcm != NULL)) ||
+        !V380_ASSERT(len == (size_t)V380_AUDIO_PACKET_BYTES)) {
+        return false;
+    }
+    uint8_t h[V380_RTP_HEADER_LEN];
+    rtp_header(h, s, false, V380_RTP_PT_PCMA);
+    if (!put_frame(out, s->channel, h, sizeof(h), pcm, len)) {
         return false;
     }
     s->seq++;
@@ -279,7 +304,7 @@ static v380_rtp_step enc_fragment(v380_rtp_enc *enc, v380_rtp_buf *out,
     bool first = (enc->nal_off == 0u);
     bool last = ((enc->nal_off + n) == payload);
     uint8_t h[V380_RTP_HEADER_LEN + 2u];
-    rtp_header(h, s, enc->nal_last && last);
+    rtp_header(h, s, enc->nal_last && last, V380_RTP_PT_H264);
     h[V380_RTP_HEADER_LEN] = (uint8_t)((enc->nal[0] & 0xe0u) | V380_RTP_FU_A);
     h[V380_RTP_HEADER_LEN + 1u] =
         (uint8_t)((enc->nal[0] & 0x1fu) | (first ? V380_RTP_FU_START : 0u) |

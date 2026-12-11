@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
 /* Video frame layer (PLAN.md sections 8 and 10, docs/PROTOCOL.md section 7):
- * incremental fragment assembly, media-header skip, strided decryption,
- * H.264 Annex-B validation, and the SPS/PPS/keyframe cache. All state is
- * caller-owned and fixed; no allocation, no I/O. */
+ * incremental fragment assembly, the media header, media-header skip,
+ * strided decryption, H.264 Annex-B validation, and the SPS/PPS/keyframe
+ * cache. All state is caller-owned and fixed; no allocation, no I/O. */
 
 #include "v380/frame.h"
 
@@ -11,6 +11,46 @@
 #include "v380/endian.h"
 
 #include <string.h>
+
+v380_frame_kind v380_frame_kind_of(uint8_t type)
+{
+    switch (type) {
+    case V380_FRAME_TYPE_I:
+    case V380_FRAME_TYPE_P:
+        return V380_FRAME_KIND_VIDEO;
+    case V380_FRAME_TYPE_AUDIO:
+        return V380_FRAME_KIND_AUDIO;
+    case V380_FRAME_TYPE_AUDIO_LEGACY:
+        return V380_FRAME_KIND_AUDIO_LEGACY;
+    case 0x18u:
+    case 0x28u:
+    case 0x29u:
+    case 0x5cu:
+        /* H.265 or another video codec on some firmware. */
+        return V380_FRAME_KIND_VIDEO_OTHER;
+    default:
+        /* 0x5b and unknown types are control traffic: consumed, discarded. */
+        return V380_FRAME_KIND_CONTROL;
+    }
+}
+
+v380_frame_err v380_frame_media_header(const uint8_t *buf, size_t len,
+                                       v380_media_header *out)
+{
+    if (!V380_ASSERT((buf != NULL) || (len == 0u)) ||
+        !V380_ASSERT(out != NULL)) {
+        return V380_FRAME_E_PARAM;
+    }
+    (void)memset(out, 0, sizeof(*out));
+    if (len < (size_t)V380_FRAME_MEDIA_HEADER_SIZE) {
+        return V380_FRAME_E_MALFORMED;
+    }
+    out->frame_id = v380_rd_le32(buf);
+    out->media_type = v380_rd_le16(buf + 4u);
+    out->rate_hint = v380_rd_le16(buf + 6u);
+    out->timestamp_ms = v380_rd_le64(buf + 8u);
+    return V380_FRAME_OK;
+}
 
 /* True when the fragment header fields describe a reachable fragment. */
 static bool fields_valid(uint16_t total, uint16_t current)

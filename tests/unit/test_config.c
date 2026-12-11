@@ -734,6 +734,49 @@ static int camera_port(void)
     return 0;
 }
 
+static int camera_audio(void)
+{
+    CHECK(write_pw("pw-audio", 0600) == 0);
+    v380_config cfg;
+    char err[V380_CONFIG_ERROR_MAX];
+
+    /* Default is audio = on. */
+    CHECK(load_cam(full_body, &cfg, err, sizeof(err)) == V380_CONFIG_OK);
+    CHECK(cfg.cameras[0].audio);
+    v380_config_zero(&cfg);
+
+    /* Explicit on and off are accepted. */
+    char body[512];
+    (void)snprintf(body, sizeof(body), "%saudio = off\n", full_body);
+    CHECK(load_cam(body, &cfg, err, sizeof(err)) == V380_CONFIG_OK);
+    CHECK(!cfg.cameras[0].audio);
+    v380_config_zero(&cfg);
+
+    (void)snprintf(body, sizeof(body), "%saudio = on\n", full_body);
+    CHECK(load_cam(body, &cfg, err, sizeof(err)) == V380_CONFIG_OK);
+    CHECK(cfg.cameras[0].audio);
+    v380_config_zero(&cfg);
+
+    /* Invalid values and duplicates are rejected. */
+    static const char *const bad[] = {
+        "audio = yes\n", "audio = true\n", "audio = 1\n", "audio = ON\n",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        (void)snprintf(body, sizeof(body), "%s%s", full_body, bad[i]);
+        CHECK(load_cam(body, &cfg, err, sizeof(err)) == V380_CONFIG_E_VALUE);
+        CHECK(strstr(err, "audio must be on|off") != NULL);
+        v380_config_zero(&cfg);
+    }
+    (void)snprintf(body, sizeof(body), "%saudio = \n", full_body);
+    CHECK(load_cam(body, &cfg, err, sizeof(err)) == V380_CONFIG_E_VALUE);
+    v380_config_zero(&cfg);
+
+    (void)snprintf(body, sizeof(body), "%saudio = on\naudio = off\n", full_body);
+    CHECK(load_cam(body, &cfg, err, sizeof(err)) == V380_CONFIG_E_DUPLICATE);
+    v380_config_zero(&cfg);
+    return 0;
+}
+
 int main(void)
 {
     RUN(ok_full);
@@ -757,6 +800,7 @@ int main(void)
     RUN(camera_name_bounds);
     RUN(err_equal_ports);
     RUN(camera_port);
+    RUN(camera_audio);
     RUN(error_names);
     (void)unlink(CFG_PATH);
     (void)unlink(PW_PATH);

@@ -58,6 +58,9 @@ typedef struct {
     char password[V380_CONFIG_PASSWORD_MAX + 1]; /* secret; zeroize after use */
     size_t password_len;
     bool has_stream[V380_STREAM_COUNT];
+    /* audio = on (default): the PCMA track is published (M5). The camera
+     * streams audio regardless, so off drops type-0x1a frames locally. */
+    bool audio;
 } v380_camera_config;
 
 typedef struct {

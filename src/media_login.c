@@ -13,7 +13,7 @@
 #include <string.h>
 
 v380_media_err v380_media_build_request(uint32_t device_id, uint32_t ticket,
-                                        bool audio, v380_stream_kind quality,
+                                        v380_stream_kind quality,
                                         uint8_t out[V380_MEDIA_REQ_SIZE])
 {
     if (!V380_ASSERT(out != NULL) ||
@@ -27,7 +27,9 @@ v380_media_err v380_media_build_request(uint32_t device_id, uint32_t ticket,
     /* +8: reserved zero. */
     v380_wr_le16(out + 12, V380_MEDIA_FPS_REQUESTED);
     v380_wr_le32(out + 14, ticket);
-    v380_wr_le32(out + 22, audio ? V380_MEDIA_AUDIO_ON : V380_MEDIA_AUDIO_OFF);
+    /* +18: reserved zero. The selector does not gate audio: it is sent for
+     * app parity only (docs/PROTOCOL.md section 5). */
+    v380_wr_le32(out + 22, V380_MEDIA_AUDIO_SELECTOR);
     v380_wr_le32(out + 26, (uint32_t)quality);
     /* Flag triple from the tested capture (docs/PROTOCOL.md section 5). */
     out[30] = 0x01u;

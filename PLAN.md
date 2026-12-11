@@ -12,14 +12,20 @@ the libFuzzer frame harness), M4 (RTSP listener, request parsing, SDP,
 TCP interleaved and unicast UDP transports, RTP FU-A packetization,
 keyframe gating, per-client bounded queues over a shared chunk pool,
 keepalive and sender reports, an in-tree RTSP test client, and the
-libFuzzer RTSP harness), and M5 (type-`0x1a` PCMA audio, 16-byte media
+libFuzzer RTSP harness), M5 (type-`0x1a` PCMA audio, 16-byte media
 header parsing, contiguous AES-128-ECB decryption, 20 ms repacketization,
 two-track RTSP sessions over TCP and UDP with shared publish-clock
 timestamps and a separate bounded audio queue, `audio = on|off`, and the
-libFuzzer audio harness) are implemented; M6 (multi-camera and parallel
-streams) is next. This document defines the clean-room implementation plan
-for a pure C23 Linux service that talks to V380 cameras over the LAN and
-republishes their streams over RTSP/ONVIF without any cloud dependency.
+libFuzzer audio harness), and M6 (multi-camera and parallel SD+HD streams,
+`stream_mode = on_demand|always` with a 5 s idle linger, cumulative
+per-stream and RTSP server stats logged every 30 s and at shutdown, TCP
+interleaved partial-write framing preservation under backpressure and
+camera reconnects, multi-camera/backpressure/reconnect integration tests,
+and the 4-camera x SD+HD x 8-client mock soak harness; the unattended 24 h
+soak run remains pending) are implemented; M7 (HTTP/ONVIF/PTZ) is next.
+This document defines the clean-room implementation plan for a pure C23
+Linux service that talks to V380 cameras over the LAN and republishes
+their streams over RTSP/ONVIF without any cloud dependency.
 
 Revision 2026-12-11: the M5 audio design is specified from LAN captures and a
 device test. Audio is type `0x1a` PCMA 8 kHz mono in 60 ms frames, decrypted
@@ -358,10 +364,10 @@ Rules:
   being retried in a tight loop.
 - The cmd 1168 session value is stored and zeroized but not read in v1; it is
   reserved for later PTZ/ONVIF uplink stages.
-- A stream with no subscribers may be stopped in `on_demand` mode; `always`
-  keeps it running for NVRs. Until M6 the `stream_mode` key is reserved:
-  both values leave every configured stream connected at startup, and the
-  parser logs `stream_mode_reserved` when the key is set.
+- A stream with no subscribers stops and returns to `IDLE` in `on_demand`
+  mode (default) after a 5 s linger grace period covering the
+  `DESCRIBE -> SETUP` transition and quick player reconnects; `always`
+  connects every configured stream at startup and keeps it running for NVRs.
 - PTZ requires an active stream; if none, ONVIF returns a clear 503/SOAP fault.
 
 ### 6.2 RTSP client
@@ -837,9 +843,9 @@ audio = off
   subset of `sd,hd`; `audio` is `on` or `off` (default `on`, M5). With
   `audio = off`, still send selector `0x1000` (the camera ignores it), discard
   type-`0x1a` frames locally, and omit the PCMA track from SDP and ONVIF.
-  `stream_mode` is reserved until M6: it is parsed and logged as
-  `stream_mode_reserved`, but both values currently keep every configured
-  stream connected at startup.
+  `stream_mode` selects `on_demand` (default: connect when an RTSP client
+  requests the stream, linger 5 s after the last client leaves, then return
+  to `IDLE`) or `always` (connect every configured stream at startup).
 - Password file: first line, trimmed CR/LF, 1..48 bytes, no NUL; must be a
   regular file with no permission bits for group or other (for example mode
   0600 or 0400).
@@ -1320,6 +1326,23 @@ clean neighbours are not.
   stats, reconnect.
 - Exit: 2 cameras x SD+HD against mock; slow client does not affect others;
   24 h mock soak passes.
+- Implemented (full 24 h unattended soak pending). `stream_mode = on_demand`
+  leaves configured streams `IDLE` until an RTSP `DESCRIBE`/`SETUP` arrives
+  and returns them to `IDLE` after a 5 s linger grace period once demand
+  drops to zero; `stream_mode = always` connects every configured stream at
+  startup. Cumulative per-stream and RTSP server counters survive reconnects
+  and idle cycles and are logged every 30 s and at clean shutdown. TCP
+  interleaved flushing tracks frame boundaries (`q_frame_end`) so partial
+  writes and `v380_rtsp_stream_down` never splice control responses or audio
+  into an in-flight video `$` frame. The mock camera serves concurrent
+  connections (`stream:0` continuous and `heavy:0` ~1.3 MiB/s filler modes);
+  verified with new unit tests (`test_camera`, `test_rtsp`, `test_config`),
+  `multicam-mock` (2 cameras x SD+HD parallel streaming, `on_demand`
+  lifecycle, slow-client backpressure isolation under heavy load, and
+  mid-stream camera restart/reconnect isolation), and a smoke run of the
+  4-camera x SD+HD x 8-client `tests/integration/soak_mock.sh` harness
+  (flat RSS ~12 MiB, stable FD count, zero errors); the unattended 24 h
+  run of `soak_mock.sh` remains for full M6 soak sign-off.
 
 ### M7 - HTTP/ONVIF/PTZ
 

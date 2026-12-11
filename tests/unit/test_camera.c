@@ -53,7 +53,7 @@ static int timer_enters_backoff(v380_cam_state state)
     v380_camera_config cfg;
     fill_camera_config(&cfg);
     v380_camera cam;
-    CHECK(v380_camera_init(&cam, &cfg, 0u) == 0);
+    CHECK(v380_camera_init(&cam, &cfg, 0u, false) == 0);
     cam.streams[0].state = state;
     cam.streams[0].timer = -1; /* the fired handle is spent */
     v380_camera_on_timer(&cam, 0u, l);
@@ -105,7 +105,7 @@ static int unconfigured_stream_stays_idle(void)
     v380_camera_config cfg;
     fill_camera_config(&cfg); /* only SD is configured */
     v380_camera cam;
-    CHECK(v380_camera_init(&cam, &cfg, 3u) == 0);
+    CHECK(v380_camera_init(&cam, &cfg, 3u, false) == 0);
     CHECK(cam.streams[0].configured);
     CHECK(!cam.streams[1].configured);
     v380_camera_start(&cam, l);
@@ -133,11 +133,73 @@ static int timer_exhaustion_aborts(void)
     v380_camera_config cfg;
     fill_camera_config(&cfg);
     v380_camera cam;
-    CHECK(v380_camera_init(&cam, &cfg, 0u) == 0);
+    CHECK(v380_camera_init(&cam, &cfg, 0u, false) == 0);
     v380_camera_start(&cam, l); /* aborts the loop on timer exhaustion */
 
     CHECK(v380_loop_run(l) == -ENOSPC);
     CHECK(cam.streams[0].state == V380_CAM_BACKOFF);
+    v380_camera_shutdown(&cam, l);
+    v380_loop_free(l);
+    return 0;
+}
+
+/* M6: on_demand streams stay IDLE at start, wake when demand > 0 or touched,
+ * linger when demand returns to 0, and return to IDLE once linger expires. */
+static int on_demand_lifecycle(void)
+{
+    v380_loop *l = v380_loop_new();
+    CHECK(l != NULL);
+    v380_camera_config cfg;
+    fill_camera_config(&cfg);
+    cfg.has_stream[V380_STREAM_HD] = true;
+    v380_camera cam;
+    CHECK(v380_camera_init(&cam, &cfg, 0u, true) == 0);
+    v380_camera_start(&cam, l);
+    /* Neither quality connects at startup in on_demand mode. */
+    CHECK(cam.streams[0].state == V380_CAM_IDLE);
+    CHECK(cam.streams[1].state == V380_CAM_IDLE);
+    CHECK(cam.streams[0].stats.connects == 0u);
+    CHECK(strcmp(v380_camera_state_name(V380_CAM_IDLE), "idle") == 0);
+    CHECK(strcmp(v380_camera_state_name(V380_CAM_STREAMING), "streaming") == 0);
+
+    /* Demand on SD wakes only SD; HD remains IDLE. */
+    v380_camera_set_demand(&cam, V380_STREAM_SD, l, 1u);
+    CHECK(cam.streams[0].state == V380_CAM_CONNECTING);
+    CHECK(cam.streams[0].stats.connects == 1u);
+    CHECK(cam.streams[1].state == V380_CAM_IDLE);
+
+    /* Simulate reaching STREAMING, then dropping demand -> linger armed. */
+    cam.streams[0].state = V380_CAM_STREAMING;
+    v380_camera_set_demand(&cam, V380_STREAM_SD, l, 0u);
+    CHECK(cam.streams[0].linger_deadline_ms > 0u);
+    CHECK(cam.streams[0].timer >= 0);
+
+    /* Renewed demand before linger expiry cancels linger and keeps STREAMING. */
+    v380_camera_set_demand(&cam, V380_STREAM_SD, l, 1u);
+    CHECK(cam.streams[0].linger_deadline_ms == 0u);
+    CHECK(cam.streams[0].state == V380_CAM_STREAMING);
+
+    /* Demand drops again and linger expires -> returns to IDLE (not BACKOFF). */
+    v380_camera_set_demand(&cam, V380_STREAM_SD, l, 0u);
+    CHECK(cam.streams[0].linger_deadline_ms > 0u);
+    cam.streams[0].linger_deadline_ms = 1u; /* already in the past */
+    v380_camera_on_timer(&cam, V380_STREAM_SD, l);
+    CHECK(cam.streams[0].state == V380_CAM_IDLE);
+    CHECK(cam.streams[0].timer < 0);
+
+    /* Touch on IDLE wakes HD with a linger deadline armed. */
+    v380_camera_touch(&cam, V380_STREAM_HD, l);
+    CHECK(cam.streams[1].state == V380_CAM_CONNECTING);
+    CHECK(cam.streams[1].linger_deadline_ms > 0u);
+    CHECK(cam.streams[1].stats.connects == 1u);
+
+    /* Expiring linger during BACKOFF also returns cleanly to IDLE. */
+    cam.streams[1].state = V380_CAM_BACKOFF;
+    cam.streams[1].backoff_until_ms = UINT64_MAX;
+    cam.streams[1].linger_deadline_ms = 1u;
+    v380_camera_on_timer(&cam, V380_STREAM_HD, l);
+    CHECK(cam.streams[1].state == V380_CAM_IDLE);
+
     v380_camera_shutdown(&cam, l);
     v380_loop_free(l);
     return 0;
@@ -154,5 +216,6 @@ int main(void)
     RUN(stream_idle_timeout_path);
     RUN(unconfigured_stream_stays_idle);
     RUN(timer_exhaustion_aborts);
+    RUN(on_demand_lifecycle);
     return test_report();
 }

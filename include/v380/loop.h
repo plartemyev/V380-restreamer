@@ -28,7 +28,8 @@ typedef enum {
     V380_LK_RTSP_LISTENER,  /* RTSP listener readiness; id = 0 */
     V380_LK_RTSP_CLIENT,    /* RTSP control socket; id = client slot */
     V380_LK_RTSP_RTCP,      /* RTSP UDP RTCP socket (any track); id = client slot */
-    V380_LK_RTSP_TIMER      /* RTSP client timer expiry; id = client slot */
+    V380_LK_RTSP_TIMER,     /* RTSP client timer expiry; id = client slot */
+    V380_LK_STATS_TIMER     /* periodic service stats summary; id = 0 */
 } v380_loop_kind;
 
 /* Readiness interest flags passed to v380_loop_watch()/watch_set() and

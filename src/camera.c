@@ -63,12 +63,57 @@ static void handle_auth_response(v380_camera *cam, v380_camera_stream *st,
 static void enter_streaming(v380_camera *cam, v380_camera_stream *st,
                             v380_loop *loop);
 
-static const char *state_name(v380_cam_state state)
+/* Monotonic milliseconds for frame timeouts, on_demand linger, and backoff. */
+static uint64_t monotonic_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0; /* monotonic clock cannot realistically fail once booted */
+    }
+    if (!V380_ASSERT(ts.tv_sec >= 0)) {
+        return 0;
+    }
+    return ((uint64_t)ts.tv_sec * 1000u) + ((uint64_t)ts.tv_nsec / 1000000u);
+}
+
+const char *v380_camera_state_name(v380_cam_state state)
 {
     if (!V380_ASSERT((state >= V380_CAM_IDLE) && (state <= V380_CAM_BACKOFF))) {
         return "invalid";
     }
     return v380_cam_state_names[(size_t)state];
+}
+
+static const char *state_name(v380_cam_state state)
+{
+    return v380_camera_state_name(state);
+}
+
+/* True when an on_demand stream has zero subscribers and its linger grace
+ * period has elapsed (or was never armed). */
+static bool linger_expired(const v380_camera_stream *st, uint64_t now)
+{
+    if (!V380_ASSERT(st != NULL)) {
+        return false;
+    }
+    return st->on_demand && (st->demand == 0u) &&
+           ((st->linger_deadline_ms == 0u) || (now >= st->linger_deadline_ms));
+}
+
+/* Next timer delay while STREAMING: the 10 s idle watchdog, shortened to any
+ * pending on_demand linger deadline when no subscribers remain. */
+static uint32_t stream_timeout_ms(const v380_camera_stream *st, uint64_t now)
+{
+    if (!V380_ASSERT(st != NULL)) {
+        return V380_CAM_STREAM_IDLE_MS;
+    }
+    if (!st->on_demand || (st->demand > 0u) || (st->linger_deadline_ms == 0u)) {
+        return V380_CAM_STREAM_IDLE_MS;
+    }
+    uint64_t rem =
+        (st->linger_deadline_ms > now) ? (st->linger_deadline_ms - now) : 0u;
+    return (rem < (uint64_t)V380_CAM_STREAM_IDLE_MS) ? (uint32_t)rem
+                                                     : V380_CAM_STREAM_IDLE_MS;
 }
 
 static const char *quality_name(const v380_camera_stream *st)
@@ -189,7 +234,7 @@ static void free_frame_pipeline(v380_camera_stream *st)
 }
 
 int v380_camera_init(v380_camera *cam, const v380_camera_config *cfg,
-                     uint32_t index)
+                     uint32_t index, bool on_demand)
 {
     if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(cfg != NULL) ||
         !V380_ASSERT(cfg->name[0] != '\0')) {
@@ -202,6 +247,7 @@ int v380_camera_init(v380_camera *cam, const v380_camera_config *cfg,
         v380_camera_stream *st = &cam->streams[qi];
         st->quality = (uint8_t)qi;
         st->configured = cfg->has_stream[qi];
+        st->on_demand = on_demand;
         st->fd = -1;
         st->watch_slot = -1;
         st->timer = -1;
@@ -290,13 +336,14 @@ static void close_socket(v380_camera *cam, v380_camera_stream *st,
     }
 }
 
-/* Arms the backoff timer for the next attempt and logs the failure. A timer
- * table exhaustion is fatal for this camera: abort the loop with a non-zero
- * status rather than leaving the service alive with a stream that will
- * never be retried. */
+/* Arms the backoff timer for the next attempt and logs the failure.
+ * timer_ms may be shorter than delay_ms when an on_demand linger expires
+ * earlier; the logged delay_ms still reports the true backoff duration. A
+ * timer table exhaustion is fatal for this camera: abort the loop with a
+ * non-zero status rather than leaving a stream stalled forever. */
 static void arm_backoff(v380_camera *cam, v380_camera_stream *st,
-                        v380_loop *loop, uint32_t delay_ms, const char *event,
-                        const char *fields)
+                        v380_loop *loop, uint32_t delay_ms, uint32_t timer_ms,
+                        const char *event, const char *fields)
 {
     if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(st != NULL) ||
         !V380_ASSERT(loop != NULL) || !V380_ASSERT(event != NULL)) {
@@ -307,7 +354,7 @@ static void arm_backoff(v380_camera *cam, v380_camera_stream *st,
         v380_loop_abort(loop, -EINVAL);
         return;
     }
-    int handle = v380_loop_timer(loop, delay_ms, V380_LK_TIMER, slot, 0);
+    int handle = v380_loop_timer(loop, timer_ms, V380_LK_TIMER, slot, 0);
     if (handle < 0) {
         st->timer = -1;
         v380_log(V380_LOG_ERROR, V380_CAM_COMPONENT, "timer_failed",
@@ -322,6 +369,73 @@ static void arm_backoff(v380_camera *cam, v380_camera_stream *st,
              quality_name(st), delay_ms, (fields != NULL) ? fields : "");
 }
 
+/* Logs stream_down with cumulative counters and notifies the RTSP server. */
+static void notify_stream_down(const v380_camera *cam,
+                               const v380_camera_stream *st,
+                               const char *reason)
+{
+    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(st != NULL) ||
+        !V380_ASSERT(reason != NULL)) {
+        return;
+    }
+    v380_log(V380_LOG_INFO, V380_CAM_COMPONENT, "stream_down",
+             "camera=%s stream=%s reason=%s frames=%llu video_dropped=%llu "
+             "audio=%llu audio_dropped=%llu other=%llu malformed=%llu "
+             "oversize=%llu timed_out=%llu",
+             cam->cfg->name, quality_name(st), reason,
+             (unsigned long long)st->stats.video_frames,
+             (unsigned long long)st->stats.video_dropped,
+             (unsigned long long)st->stats.audio_frames,
+             (unsigned long long)st->stats.audio_dropped,
+             (unsigned long long)st->stats.other_frames,
+             (unsigned long long)st->parser.malformed,
+             (unsigned long long)st->parser.oversize,
+             (unsigned long long)st->parser.timed_out);
+    /* Subscribers keep their RTSP sessions but must restart at the next
+     * keyframe; queued media belongs to the session that just ended. */
+    v380_service_stream_down(cam->index, (v380_stream_kind)st->quality);
+}
+
+/* Stops an on_demand stream cleanly and returns it to IDLE once no
+ * subscribers remain and the linger period has elapsed. */
+static void enter_idle(v380_camera *cam, v380_camera_stream *st,
+                       v380_loop *loop, const char *reason)
+{
+    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(st != NULL) ||
+        !V380_ASSERT(loop != NULL) || !V380_ASSERT(reason != NULL)) {
+        return;
+    }
+    if (st->state == V380_CAM_STREAMING) {
+        notify_stream_down(cam, st, reason);
+    }
+    close_socket(cam, st, loop);
+    wipe_session_secrets(st);
+    st->state = V380_CAM_IDLE;
+    st->failures = 0u;
+    st->linger_deadline_ms = 0u;
+    st->backoff_until_ms = 0u;
+    v380_log(V380_LOG_INFO, V380_CAM_COMPONENT, "stream_idle",
+             "camera=%s stream=%s reason=%s", cam->cfg->name, quality_name(st),
+             reason);
+}
+
+/* Shortens a backoff timer to the on_demand linger deadline when no
+ * subscribers remain and the linger expires before the backoff. */
+static uint32_t backoff_timer_ms(const v380_camera_stream *st, uint64_t now,
+                                 uint32_t delay_ms)
+{
+    if (!V380_ASSERT(st != NULL)) {
+        return delay_ms;
+    }
+    if (!st->on_demand || (st->demand > 0u) || (st->linger_deadline_ms == 0u) ||
+        (st->linger_deadline_ms >= st->backoff_until_ms)) {
+        return delay_ms;
+    }
+    return (st->linger_deadline_ms > now)
+               ? (uint32_t)(st->linger_deadline_ms - now)
+               : 0u;
+}
+
 /* Network-class failure: exponential backoff with jitter. */
 static void enter_backoff(v380_camera *cam, v380_camera_stream *st,
                           v380_loop *loop, const char *reason)
@@ -330,31 +444,25 @@ static void enter_backoff(v380_camera *cam, v380_camera_stream *st,
         !V380_ASSERT(loop != NULL) || !V380_ASSERT(reason != NULL)) {
         return;
     }
+    uint64_t now = monotonic_ms();
+    if (linger_expired(st, now)) {
+        enter_idle(cam, st, loop, "no_subscribers");
+        return;
+    }
     if (st->state == V380_CAM_STREAMING) {
-        v380_log(V380_LOG_INFO, V380_CAM_COMPONENT, "stream_down",
-                 "camera=%s stream=%s frames=%llu audio=%llu "
-                 "audio_dropped=%llu other=%llu malformed=%llu "
-                 "oversize=%llu timed_out=%llu",
-                 cam->cfg->name, quality_name(st),
-                 (unsigned long long)st->frames,
-                 (unsigned long long)st->audio_frames,
-                 (unsigned long long)st->audio_dropped,
-                 (unsigned long long)st->other_frames,
-                 (unsigned long long)st->parser.malformed,
-                 (unsigned long long)st->parser.oversize,
-                 (unsigned long long)st->parser.timed_out);
-        /* Subscribers keep their RTSP sessions but must restart at the next
-         * keyframe; queued media belongs to the session that just ended. */
-        v380_service_stream_down(cam->index, (v380_stream_kind)st->quality);
+        notify_stream_down(cam, st, reason);
     }
     st->failures++;
+    st->stats.reconnects++;
     uint32_t delay = jitter_delay(v380_camera_backoff_base_ms(st->failures));
     close_socket(cam, st, loop);
     wipe_session_secrets(st);
     st->state = V380_CAM_BACKOFF;
+    st->backoff_until_ms = now + (uint64_t)delay;
+    uint32_t timer_ms = backoff_timer_ms(st, now, delay);
     char fields[64];
     (void)snprintf(fields, sizeof(fields), " reason=%s", reason);
-    arm_backoff(cam, st, loop, delay, "reconnect", fields);
+    arm_backoff(cam, st, loop, delay, timer_ms, "reconnect", fields);
 }
 
 /* Auth-level rejection (1011/1012/1018): configuration problem with an
@@ -371,20 +479,27 @@ static void enter_auth_reject(v380_camera *cam, v380_camera_stream *st,
     const char *hint = "check camera configuration";
     if (cls == V380_AUTH_CLASS_REJECT_USER) {
         hint = "check username/id";
+        st->stats.auth_fail_user++;
     } else if (cls == V380_AUTH_CLASS_REJECT_PASSWORD) {
         hint = "check password_file";
+        st->stats.auth_fail_pass++;
     } else if (cls == V380_AUTH_CLASS_REJECT_DEVICE) {
         hint = "check camera id";
+        st->stats.auth_fail_device++;
     }
+    uint64_t now = monotonic_ms();
     uint32_t delay = jitter_delay(V380_CAM_AUTH_REJECT_BACKOFF_MS);
     close_socket(cam, st, loop);
     wipe_session_secrets(st);
     st->failures = 0;
+    st->stats.reconnects++;
     st->state = V380_CAM_BACKOFF;
+    st->backoff_until_ms = now + (uint64_t)delay;
+    uint32_t timer_ms = backoff_timer_ms(st, now, delay);
     char fields[128];
     (void)snprintf(fields, sizeof(fields), " result=%s hint=\"%s\"", name,
                    hint);
-    arm_backoff(cam, st, loop, delay, "auth_rejected", fields);
+    arm_backoff(cam, st, loop, delay, timer_ms, "auth_rejected", fields);
 }
 
 /* Maps a read failure in the current stage to its reason string
@@ -415,6 +530,9 @@ static void connect_next(v380_camera *cam, v380_camera_stream *st,
     if (!stream_slot(cam, st, &slot)) {
         v380_loop_abort(loop, -EINVAL);
         return;
+    }
+    if (next == V380_CAM_CONNECTING) {
+        st->stats.connects++;
     }
     int fd = -1;
     if (v380_net_connect_start(cam->cfg->ip_net, cam->cfg->port, &fd) !=
@@ -454,7 +572,7 @@ void v380_camera_start(v380_camera *cam, v380_loop *loop)
     }
     for (size_t qi = 0; qi < V380_STREAM_COUNT; qi++) {
         v380_camera_stream *st = &cam->streams[qi];
-        if (st->configured && (st->state == V380_CAM_IDLE)) {
+        if (st->configured && !st->on_demand && (st->state == V380_CAM_IDLE)) {
             connect_next(cam, st, loop, V380_CAM_CONNECTING);
         }
     }
@@ -481,6 +599,93 @@ static void rearm_timer(v380_camera *cam, v380_camera_stream *st,
     if (st->timer < 0) {
         st->timer = -1;
         enter_backoff(cam, st, loop, "timer_failed");
+    }
+}
+
+/* Cancels any pending backoff timer and starts a fresh auth connection. */
+static void start_from_idle_or_backoff(v380_camera *cam, v380_camera_stream *st,
+                                       v380_loop *loop, uint32_t demand)
+{
+    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(st != NULL) ||
+        !V380_ASSERT(loop != NULL)) {
+        return;
+    }
+    if (st->timer >= 0) {
+        v380_loop_timer_cancel(loop, st->timer);
+        st->timer = -1;
+    }
+    st->backoff_until_ms = 0u;
+    v380_log(V380_LOG_INFO, V380_CAM_COMPONENT, "stream_demand",
+             "camera=%s stream=%s subscribers=%u", cam->cfg->name,
+             quality_name(st), demand);
+    connect_next(cam, st, loop, V380_CAM_CONNECTING);
+}
+
+void v380_camera_set_demand(v380_camera *cam, size_t qi, v380_loop *loop,
+                            uint32_t demand)
+{
+    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(loop != NULL) ||
+        !V380_ASSERT(cam->cfg != NULL) ||
+        !V380_ASSERT(qi < V380_STREAM_COUNT)) {
+        return;
+    }
+    v380_camera_stream *st = &cam->streams[qi];
+    st->demand = demand;
+    if (!st->configured || !st->on_demand) {
+        return;
+    }
+    uint64_t now = monotonic_ms();
+    if (demand > 0u) {
+        st->linger_deadline_ms = 0u;
+        if (st->state == V380_CAM_IDLE) {
+            start_from_idle_or_backoff(cam, st, loop, demand);
+        } else if (st->state == V380_CAM_STREAMING) {
+            rearm_timer(cam, st, loop, V380_CAM_STREAM_IDLE_MS);
+        } else if (st->state == V380_CAM_BACKOFF) {
+            if (now >= st->backoff_until_ms) {
+                start_from_idle_or_backoff(cam, st, loop, demand);
+            } else {
+                rearm_timer(cam, st, loop,
+                            (uint32_t)(st->backoff_until_ms - now));
+            }
+        }
+        return;
+    }
+    if (st->state == V380_CAM_IDLE) {
+        st->linger_deadline_ms = 0u;
+        return;
+    }
+    if (st->linger_deadline_ms == 0u) {
+        st->linger_deadline_ms = now + (uint64_t)V380_CAM_ONDEMAND_LINGER_MS;
+    }
+    if (st->state == V380_CAM_STREAMING) {
+        rearm_timer(cam, st, loop, stream_timeout_ms(st, now));
+    } else if ((st->state == V380_CAM_BACKOFF) &&
+               (st->backoff_until_ms > st->linger_deadline_ms)) {
+        uint32_t rem = (st->linger_deadline_ms > now)
+                           ? (uint32_t)(st->linger_deadline_ms - now)
+                           : 0u;
+        rearm_timer(cam, st, loop, rem);
+    }
+}
+
+void v380_camera_touch(v380_camera *cam, size_t qi, v380_loop *loop)
+{
+    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(loop != NULL) ||
+        !V380_ASSERT(cam->cfg != NULL) ||
+        !V380_ASSERT(qi < V380_STREAM_COUNT)) {
+        return;
+    }
+    v380_camera_stream *st = &cam->streams[qi];
+    if (!st->configured || !st->on_demand || (st->demand > 0u)) {
+        return;
+    }
+    uint64_t now = monotonic_ms();
+    st->linger_deadline_ms = now + (uint64_t)V380_CAM_ONDEMAND_LINGER_MS;
+    if (st->state == V380_CAM_IDLE) {
+        start_from_idle_or_backoff(cam, st, loop, 0u);
+    } else if (st->state == V380_CAM_STREAMING) {
+        rearm_timer(cam, st, loop, stream_timeout_ms(st, now));
     }
 }
 
@@ -711,7 +916,14 @@ static void handle_media_ok(v380_camera *cam, v380_camera_stream *st,
 static void enter_streaming(v380_camera *cam, v380_camera_stream *st,
                             v380_loop *loop)
 {
+    uint64_t now = monotonic_ms();
+    if (linger_expired(st, now)) {
+        enter_idle(cam, st, loop, "no_subscribers");
+        return;
+    }
     st->failures = 0;
+    st->backoff_until_ms = 0u;
+    st->stats.stream_ups++;
     st->state = V380_CAM_STREAMING;
     v380_frame_parser_reset(&st->parser);
     st->frame_error_logged = false;
@@ -723,7 +935,7 @@ static void enter_streaming(v380_camera *cam, v380_camera_stream *st,
         enter_backoff(cam, st, loop, "watch_failed");
         return;
     }
-    rearm_timer(cam, st, loop, V380_CAM_STREAM_IDLE_MS);
+    rearm_timer(cam, st, loop, stream_timeout_ms(st, now));
     v380_log(V380_LOG_INFO, V380_CAM_COMPONENT, "stream_up",
              "camera=%s stream=%s width=%u height=%u fps=%u max_packet=%u "
              "audio=%u/%u/%u",
@@ -748,9 +960,11 @@ static void handle_auth_response(v380_camera *cam, v380_camera_stream *st,
     v380_auth_class cls = parsed ? v380_auth_classify(resp.result)
                                  : V380_AUTH_CLASS_OTHER;
     if (!parsed) {
+        st->stats.auth_fail_other++;
         enter_backoff(cam, st, loop, "auth_bad_response");
     } else if (cls == V380_AUTH_CLASS_OTHER) {
         /* Camera-specific failure: bounded retry like network errors. */
+        st->stats.auth_fail_other++;
         v380_log(V380_LOG_WARN, V380_CAM_COMPONENT, "auth_error",
                  "camera=%s stream=%s result=%u", cam->cfg->name,
                  quality_name(st), resp.result);
@@ -896,27 +1110,21 @@ static void drain_media(v380_camera *cam, v380_camera_stream *st,
     }
 }
 
-/* Monotonic milliseconds for the 2 s incomplete-frame timeout. */
-static uint64_t monotonic_ms(void)
-{
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
-        return 0; /* monotonic clock cannot realistically fail once booted */
-    }
-    if (!V380_ASSERT(ts.tv_sec >= 0)) {
-        return 0;
-    }
-    return ((uint64_t)ts.tv_sec * 1000u) + ((uint64_t)ts.tv_nsec / 1000000u);
-}
-
 /* Logs the first frame drop of a streaming session; further drops are
  * counted only, to keep a broken camera from flooding the log (PLAN.md
- * section 15). */
+ * section 15). count_video distinguishes video-pipeline drops from fragment
+ * parser drops (already counted on st->parser). */
 static void frame_dropped(v380_camera *cam, v380_camera_stream *st,
-                          const char *reason)
+                          const char *reason, bool count_video)
 {
     if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(st != NULL) ||
-        !V380_ASSERT(reason != NULL) || st->frame_error_logged) {
+        !V380_ASSERT(reason != NULL)) {
+        return;
+    }
+    if (count_video) {
+        st->stats.video_dropped++;
+    }
+    if (st->frame_error_logged) {
         return;
     }
     st->frame_error_logged = true;
@@ -942,7 +1150,7 @@ static void publish_video(v380_camera *cam, v380_camera_stream *st,
     size_t au_len = fr->len - V380_FRAME_MEDIA_HEADER_SIZE;
     bool was_valid = st->h264.valid;
     v380_h264_cache_update(&st->h264, info, fr->len, now_ms);
-    st->frames++;
+    st->stats.video_frames++;
     if (!was_valid && st->h264.valid) {
         v380_log(V380_LOG_INFO, V380_CAM_COMPONENT, "h264_ready",
                  "camera=%s stream=%s profile_level_id=0x%06x sps_len=%zu "
@@ -951,7 +1159,7 @@ static void publish_video(v380_camera *cam, v380_camera_stream *st,
                  (unsigned)st->h264.profile_level_id, st->h264.sps_len,
                  st->h264.pps_len);
     }
-    if (st->frames == 1u) {
+    if (st->stats.video_frames == 1u) {
         v380_log(V380_LOG_DEBUG, V380_CAM_COMPONENT, "frame_first",
                  "camera=%s stream=%s type=%u bytes=%zu nals=%u "
                  "media_ts_ms=%llu",
@@ -975,7 +1183,7 @@ static void handle_video_frame(v380_camera *cam, v380_camera_stream *st,
         return;
     }
     if (fr->len <= (size_t)V380_FRAME_MEDIA_HEADER_SIZE) {
-        frame_dropped(cam, st, "media_short");
+        frame_dropped(cam, st, "media_short", true);
         return;
     }
     if (media_encrypted(st)) {
@@ -984,7 +1192,8 @@ static void handle_video_frame(v380_camera *cam, v380_camera_stream *st,
         if (drc != V380_FRAME_OK) {
             frame_dropped(cam, st,
                           (drc == V380_FRAME_E_CRYPTO) ? "decrypt"
-                                                       : "media_short");
+                                                       : "media_short",
+                          true);
             return;
         }
     }
@@ -997,10 +1206,12 @@ static void handle_video_frame(v380_camera *cam, v380_camera_stream *st,
      * Once the codec is identified, the rest of the session is dropped
      * without rescanning every frame. */
     if (st->h265_detected) {
+        st->stats.codec_unsupported++;
         return;
     }
     if (v380_frame_looks_h265(au, au_len)) {
         st->h265_detected = true;
+        st->stats.codec_unsupported++;
         v380_log(V380_LOG_ERROR, V380_CAM_COMPONENT, "codec_unsupported",
                  "camera=%s stream=%s codec=h265", cam->cfg->name,
                  quality_name(st));
@@ -1009,13 +1220,13 @@ static void handle_video_frame(v380_camera *cam, v380_camera_stream *st,
     v380_h264_info info;
     v380_frame_err rc = v380_frame_h264_parse(au, au_len, &info);
     if (rc != V380_FRAME_OK) {
-        frame_dropped(cam, st, "h264");
+        frame_dropped(cam, st, "h264", true);
         return;
     }
     v380_media_header header;
     rc = v380_frame_media_header(fr->data, fr->len, &header);
     if (rc != V380_FRAME_OK) {
-        frame_dropped(cam, st, "media_header");
+        frame_dropped(cam, st, "media_header", true);
         return;
     }
     st->video_ts_ms = header.timestamp_ms;
@@ -1032,7 +1243,7 @@ static void audio_dropped(v380_camera *cam, v380_camera_stream *st,
         !V380_ASSERT(reason != NULL)) {
         return;
     }
-    st->audio_dropped++;
+    st->stats.audio_dropped++;
     if (st->audio_error_logged) {
         return;
     }
@@ -1064,10 +1275,10 @@ static void handle_audio_frame(v380_camera *cam, v380_camera_stream *st,
         audio_dropped(cam, st, reason);
         return;
     }
-    st->audio_frames++;
+    st->stats.audio_frames++;
     st->audio_ts_ms = audio.header.timestamp_ms;
     st->audio_frame_id = audio.header.frame_id;
-    if (st->audio_frames == 1u) {
+    if (st->stats.audio_frames == 1u) {
         v380_log(V380_LOG_INFO, V380_CAM_COMPONENT, "audio_ready",
                  "camera=%s stream=%s bytes=%zu packets=%zu media_ts_ms=%llu",
                  cam->cfg->name, quality_name(st),
@@ -1092,6 +1303,11 @@ static void unsupported_frame(v380_camera *cam, v380_camera_stream *st,
         return; /* control traffic is not an error */
     }
     bool legacy = (kind == V380_FRAME_KIND_AUDIO_LEGACY);
+    if (legacy) {
+        st->stats.audio_unsupported++;
+    } else {
+        st->stats.codec_unsupported++;
+    }
     bool logged =
         legacy ? st->legacy_audio_logged : st->other_video_logged;
     if (logged) {
@@ -1128,16 +1344,16 @@ static void handle_stream_frame(v380_camera *cam, v380_camera_stream *st,
         } else {
             /* audio = off: the camera cannot be asked to stop, so the
              * frame is dropped here (docs/PROTOCOL.md section 5). */
-            st->other_frames++;
+            st->stats.other_frames++;
         }
         return;
     }
     if (kind == V380_FRAME_KIND_CONTROL) {
-        st->other_frames++; /* 0x5b and unknown types: consume and discard */
+        st->stats.other_frames++; /* 0x5b and unknown types: discard */
         return;
     }
     if (kind != V380_FRAME_KIND_VIDEO) {
-        st->other_frames++; /* undecodable audio/video variants */
+        st->stats.other_frames++; /* undecodable audio/video variants */
         unsupported_frame(cam, st, fr->type, kind);
         return;
     }
@@ -1153,7 +1369,9 @@ static void parse_stream_rx(v380_camera *cam, v380_camera_stream *st,
     uint64_t drops_before = st->parser.malformed + st->parser.oversize +
                             st->parser.timed_out;
     size_t off = 0;
-    for (size_t step = 0; (off < st->rx_len) && (step < (size_t)V380_CAM_RX_SIZE);
+    for (size_t step = 0; (off < st->rx_len) &&
+                          (step < (size_t)V380_CAM_RX_SIZE) &&
+                          (st->state == V380_CAM_STREAMING);
          step++) {
         v380_frame fr;
         size_t used = 0;
@@ -1171,17 +1389,20 @@ static void parse_stream_rx(v380_camera *cam, v380_camera_stream *st,
     }
     if ((st->parser.malformed + st->parser.oversize + st->parser.timed_out) !=
         drops_before) {
-        frame_dropped(cam, st, "fragment");
+        frame_dropped(cam, st, "fragment", false);
     }
 }
 
 /* STREAMING: drain the socket in bounded batches, assemble and decrypt
- * frames, and refresh the idle watchdog on progress. */
+ * frames, and refresh the idle watchdog (or stop an expired on_demand
+ * stream). */
 static void drain_stream(v380_camera *cam, v380_camera_stream *st,
                          v380_loop *loop)
 {
     bool progressed = false;
-    for (int i = 0; i < V380_CAM_MAX_READS_PER_WAKE; i++) {
+    for (int i = 0;
+         (i < V380_CAM_MAX_READS_PER_WAKE) && (st->state == V380_CAM_STREAMING);
+         i++) {
         st->rx_len = 0;
         v380_net_err rc =
             v380_net_read(st->fd, st->rx, sizeof(st->rx), &st->rx_len);
@@ -1195,8 +1416,16 @@ static void drain_stream(v380_camera *cam, v380_camera_stream *st,
         progressed = true;
         parse_stream_rx(cam, st, monotonic_ms());
     }
+    if (st->state != V380_CAM_STREAMING) {
+        return;
+    }
+    uint64_t now = monotonic_ms();
+    if (linger_expired(st, now)) {
+        enter_idle(cam, st, loop, "no_subscribers");
+        return;
+    }
     if (progressed) {
-        rearm_timer(cam, st, loop, V380_CAM_STREAM_IDLE_MS);
+        rearm_timer(cam, st, loop, stream_timeout_ms(st, now));
     }
 }
 
@@ -1231,12 +1460,23 @@ void v380_camera_on_timer(v380_camera *cam, size_t qi, v380_loop *loop)
     }
     v380_camera_stream *st = &cam->streams[qi];
     st->timer = -1; /* the fired handle is spent */
-    if (st->state == V380_CAM_BACKOFF) {
-        connect_next(cam, st, loop, V380_CAM_CONNECTING);
-        return;
-    }
     if (st->state == V380_CAM_IDLE) {
         return; /* nothing outstanding */
+    }
+    uint64_t now = monotonic_ms();
+    if (linger_expired(st, now)) {
+        enter_idle(cam, st, loop, "no_subscribers");
+        return;
+    }
+    if (st->state == V380_CAM_BACKOFF) {
+        if (now < st->backoff_until_ms) {
+            uint32_t rem = (uint32_t)(st->backoff_until_ms - now);
+            rearm_timer(cam, st, loop, backoff_timer_ms(st, now, rem));
+            return;
+        }
+        st->backoff_until_ms = 0u;
+        connect_next(cam, st, loop, V380_CAM_CONNECTING);
+        return;
     }
     enter_backoff(cam, st, loop, timeout_reason(st->state));
 }

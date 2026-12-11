@@ -61,7 +61,7 @@ done
 grep -q '^ready ' "$base/mock.out" || fail "mock did not become ready"
 mock_port=$(sed -n 's/^ready \([0-9][0-9]*\)$/\1/p' "$base/mock.out")
 rtsp_port=$("$probe" --free-port)
-printf '[server]\nbind = 127.0.0.1\nrtsp_port = %s\n[camera front]\nid = 12345\nip = 127.0.0.1\nport = %s\nstreams = sd\npassword_file = %s\n' \
+printf '[server]\nbind = 127.0.0.1\nrtsp_port = %s\nstream_mode = always\n[camera front]\nid = 12345\nip = 127.0.0.1\nport = %s\nstreams = sd\npassword_file = %s\n' \
     "$rtsp_port" "$mock_port" "$pw" > "$base/v380.conf"
 
 "$svc" --config "$base/v380.conf" > "$base/svc.log" 2>&1 &

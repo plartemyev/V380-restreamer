@@ -60,7 +60,7 @@ start_mock() { # $1=result  $2=mode (optional)
 }
 
 server_section() { # listener on loopback, on a port nothing else holds
-    printf '[server]\nbind = 127.0.0.1\nrtsp_port = %s\n' \
+    printf '[server]\nbind = 127.0.0.1\nrtsp_port = %s\nstream_mode = always\n' \
         "$("$probe" --free-port)"
 }
 

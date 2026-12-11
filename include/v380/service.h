@@ -15,13 +15,17 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Starts every configured camera auth session and the RTSP listener.
- * Returns 0 on success, -ENOMEM when a per-stream frame buffer, an AES
- * context, or the RTSP queue pool cannot be allocated, a negative errno
- * when the RTSP listener cannot be bound, or -EINVAL when the service was
- * already initialized or called with invalid parameters. Camera
- * connect/auth failures are handled by the per-camera state machines
- * (bounded backoff) and never fail initialization. */
+/* Periodic per-stream and server stats summary interval (PLAN.md 15). */
+#define V380_SERVICE_STATS_INTERVAL_MS 30000u
+
+/* Starts every configured camera session (or leaves them IDLE in on_demand
+ * mode until RTSP clients attach) and the RTSP listener. Returns 0 on success,
+ * -ENOMEM when a per-stream frame buffer, an AES context, or the RTSP queue
+ * pool cannot be allocated, a negative errno when the RTSP listener cannot be
+ * bound or the stats timer cannot be armed, or -EINVAL when the service was
+ * already initialized or called with invalid parameters. Camera connect/auth
+ * failures are handled by the per-camera state machines (bounded backoff) and
+ * never fail initialization. */
 [[nodiscard]] int v380_service_init(v380_loop *loop, const v380_config *cfg);
 
 /* Closes all RTSP clients and camera sessions; safe to call once before
@@ -54,5 +58,19 @@ void v380_service_publish_audio(uint32_t camera_index,
  * the service is not running. */
 void v380_service_stream_down(uint32_t camera_index,
                               v380_stream_kind quality);
+
+/* Updates the active RTSP demand count for a camera stream (clients waiting
+ * on DESCRIBE or bound to it via SETUP). In on_demand mode, demand > 0 wakes
+ * an IDLE stream and demand == 0 starts the idle linger grace period before
+ * disconnecting from the camera. No-op while the service is not running. */
+void v380_service_stream_demand(uint32_t camera_index,
+                                v380_stream_kind quality, uint32_t demand);
+
+/* Notes transient interest in a camera stream (an immediately answered
+ * DESCRIBE whose client is expected to follow with SETUP). In on_demand mode,
+ * wakes an IDLE stream or refreshes its linger deadline. No-op while the
+ * service is not running. */
+void v380_service_stream_touch(uint32_t camera_index,
+                               v380_stream_kind quality);
 
 #endif /* V380_SERVICE_H */

@@ -9,7 +9,7 @@
  * TEARDOWN.
  *
  * usage: rtsp_probe <rtsp-url> [tcp|udp] [seconds] [expect-describe=<code>]
- *                   [video-only] [expect-audio=yes|no|0]
+ *                   [video-only] [expect-audio=yes|no|0] [slow=<seconds>]
  *        rtsp_probe --free-port        print a free TCP port and exit
  *
  * Prints one summary line and exits 0 when every check passed. Harness
@@ -785,7 +785,7 @@ static void parse_url(const char *url)
     strcpy(g_url, url);
 }
 
-static void connect_control(void)
+static void connect_control(int small_rcvbuf)
 {
     struct sockaddr_in sa;
     struct in_addr addr;
@@ -796,6 +796,13 @@ static void connect_control(void)
     if (g_fd < 0) {
         die("socket");
     }
+    if (small_rcvbuf) {
+        int rcvbuf = 4096;
+        if (setsockopt(g_fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf)) !=
+            0) {
+            die("setsockopt(SO_RCVBUF)");
+        }
+    }
     memset(&sa, 0, sizeof(sa));
     sa.sin_family = AF_INET;
     sa.sin_port = htons((uint16_t)g_port);
@@ -804,6 +811,36 @@ static void connect_control(void)
         die("connect to %s:%u", g_host, g_port);
     }
     set_timeout(g_fd);
+}
+
+/* Stalls without reading for slow_seconds, then drains expecting the server
+ * to have closed the connection under backpressure. */
+static void run_slow_client(unsigned slow_seconds)
+{
+    struct timespec ts = { .tv_sec = (time_t)slow_seconds, .tv_nsec = 0 };
+    uint64_t drain_deadline;
+    uint8_t sink[8192];
+    (void)nanosleep(&ts, NULL);
+    drain_deadline = now_ms() + 1500u;
+    while (now_ms() < drain_deadline) {
+        ssize_t n = recv(g_fd, sink, sizeof(sink), 0);
+        if (n == 0) {
+            printf("rtsp_probe: slow disconnected\n");
+            return;
+        }
+        if (n < 0) {
+            if ((errno == ECONNRESET) || (errno == EPIPE)) {
+                printf("rtsp_probe: slow disconnected\n");
+                return;
+            }
+            if ((errno == EINTR) || (errno == EAGAIN) ||
+                (errno == EWOULDBLOCK)) {
+                continue;
+            }
+            die("recv while draining slow client (errno=%d)", errno);
+        }
+    }
+    die("server did not disconnect slow client after %u s", slow_seconds);
 }
 
 static void describe(int expect_describe, int wanted)
@@ -946,6 +983,7 @@ int main(int argc, char **argv)
      * 0 = require SDP has no audio, 1 = require SDP + packets,
      * 2 = require SDP has audio, expect 0 audio packets. */
     int expect_audio = -1;
+    unsigned slow_seconds = 0u;
     unsigned seconds = 3u;
     char headers[96];
     const char *info;
@@ -954,11 +992,12 @@ int main(int argc, char **argv)
         print_free_port();
         return 0;
     }
-    if ((argc < 2) || (argc > 7)) {
+    if ((argc < 2) || (argc > 8)) {
         fprintf(stderr,
                 "usage: %s <rtsp-url> [tcp|udp] [seconds] "
                 "[expect-describe=<code>] [video-only] "
-                "[expect-audio=yes|no|0]\n       %s --free-port\n",
+                "[expect-audio=yes|no|0] [slow=<seconds>]\n"
+                "       %s --free-port\n",
                 argv[0], argv[0]);
         return 2;
     }
@@ -977,15 +1016,20 @@ int main(int argc, char **argv)
             expect_audio = 2;
         } else if (strncmp(argv[i], "expect-describe=", 16) == 0) {
             wanted = atoi(argv[i] + 16);
+        } else if (strncmp(argv[i], "slow=", 5) == 0) {
+            slow_seconds = (unsigned)strtoul(argv[i] + 5, NULL, 10);
+            if ((slow_seconds == 0u) || (slow_seconds > 120u)) {
+                die("slow seconds must be in 1..120");
+            }
         } else {
             seconds = (unsigned)strtoul(argv[i], NULL, 10);
         }
     }
-    if ((seconds == 0u) || (seconds > 600u)) {
-        die("seconds must be in 1..600");
+    if ((seconds == 0u) || (seconds > 86400u)) {
+        die("seconds must be in 1..86400");
     }
     parse_url(argv[1]);
-    connect_control();
+    connect_control(slow_seconds > 0u);
     expect(request("OPTIONS", ""), 200, "OPTIONS");
     describe(wanted >= 0, wanted);
     if ((expect_audio == 0) && g_sdp_has_audio) {
@@ -1000,6 +1044,11 @@ int main(int argc, char **argv)
     }
     snprintf(headers, sizeof(headers), "Session: %s\r\n", g_session);
     expect(request("PLAY", headers), 200, "PLAY");
+    if (slow_seconds > 0u) {
+        run_slow_client(slow_seconds);
+        close(g_fd);
+        return 0;
+    }
     info = strstr(g_resp, "trackID=0;seq=");
     if (info == NULL) {
         die("PLAY answer lacks video RTP-Info: %.200s", g_resp);
@@ -1018,6 +1067,15 @@ int main(int argc, char **argv)
     }
     au_reset();
     stream_for(seconds);
+    /* A timer or final keepalive response can return mid-FU-A burst (especially
+     * over UDP with large frames); finish draining the active fragment before
+     * checking g_fu_active so only a truly truncated fragment fails. */
+    if (g_fu_active) {
+        uint64_t fu_deadline = now_ms() + 500u;
+        while (g_fu_active && !g_eof && (now_ms() < fu_deadline)) {
+            pump(0, now_ms() + 20u);
+        }
+    }
     /* The packets were checked as they arrived; media must have flowed. */
     if (g_packets == 0u) {
         die("no RTP received");

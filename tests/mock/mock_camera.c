@@ -20,18 +20,21 @@
  *
  * Modes: normal | ack | close | truncate | early | noprelogin |
  * badprelogin | badmedia | badframe | h265 | earlymedia | v30 | delay:<ms> |
- * mediadelay:<ms> | stream[:<frames>]. Optional 4th argument selects
- * stream-mode audio:
+ * mediadelay:<ms> | stream[:<frames>] | heavy[:<frames>]. Optional 4th
+ * argument selects stream-mode audio:
  * tone (default) | silence | malformed | legacy | stop | none.
  * The default modes send three video frames at 100 ms and close; "stream"
  * plays the clip looped at 20 fps for 400 frames (or the given count,
- * 1..2000) with real-time 60 ms audio so RTSP clients can attach, then
- * closes and the service reconnects. "h265" sends one synthetic H.265
+ * 0 = continuous until closed/SIGTERM, 1..100000) with real-time 60 ms audio
+ * so RTSP clients can attach, then closes and the service reconnects.
+ * "heavy" appends a valid H.264 Filler Data NAL to bring each frame to 64 KiB
+ * (~1.3 MiB/s) for backpressure testing. "h265" sends one synthetic H.265
  * parameter-set access unit instead, for the unsupported-codec path. Prints
  * "ready <port>" once bound (port 0 picks an ephemeral port), "media_done
  * quality=<n>" after each validated cmd 303, "frames_done quality=<n>"
  * after the synthetic frames, and "bad<what>" lines on protocol
- * violations. Serves connections sequentially until SIGTERM.
+ * violations. Serves concurrent connections (parallel SD+HD / multi-camera)
+ * until SIGTERM.
  *
  * Harness code: follows the Power-of-Ten rules where practical and uses
  * plain assert(). No real device data; synthetic fields only. */
@@ -45,6 +48,7 @@
 #include <errno.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -66,19 +70,21 @@
 #define MEDIA_RESP_SIZE 32
 #define MEDIA_START_TOKEN 0x00003001u
 #define MEDIA_AUDIO_SELECTOR 0x1000u
-#define MAX_CONNECTIONS 256
+#define MAX_WORKERS 64
 #define RECV_TIMEOUT_SEC 5
 #define FRAMES_SENT 3
 #define STREAM_FRAMES 400 /* 20 s of clip at 20 fps */
-#define STREAM_MAX_FRAMES 2000
+#define STREAM_MAX_FRAMES 100000
+#define HEAVY_AU_BYTES 65536u
 #define MEDIA_HEADER_SIZE 16
 #define AUDIO_LEGACY_HEADER_SIZE 20
 #define AUDIO_PAYLOAD_BYTES 480 /* 60 ms of 8 kHz G.711 A-law */
 #define AUDIO_STOP_FRAMES 15    /* ~0.9 s before the "stop" variant goes silent */
 #define FRAGMENT_HEADER_SIZE 12
-#define FRAGMENT_PAYLOAD 100
-/* The media header plus the largest access unit of the clip. */
-#define FRAME_SCRATCH (MEDIA_HEADER_SIZE + 2048)
+#define FRAGMENT_PAYLOAD_SMALL 100u
+#define FRAGMENT_PAYLOAD_LARGE 1024u
+/* The media header plus the largest access unit (heavy filler or clip). */
+#define FRAME_SCRATCH (MEDIA_HEADER_SIZE + HEAVY_AU_BYTES + 2048u)
 /* The ticket every 1168 response carries; 377/301 must echo it. */
 #define MOCK_TICKET 0x5a5a5a5au
 /* Synthetic Unix epoch ms base for media headers (docs/PROTOCOL.md 7/8). */
@@ -90,6 +96,13 @@ static const char mock_envelope_key[AUTH_KEY_LEN + 1] = "macrovideo+*#!^@";
  * integration scripts export the synthetic password they placed in the
  * password file; without it only the layout is checked. */
 static const char *mock_password = NULL;
+static volatile sig_atomic_t g_stop = 0;
+
+static void on_signal(int signo)
+{
+    (void)signo;
+    g_stop = 1;
+}
 
 typedef enum {
     MODE_NORMAL = 0,
@@ -105,6 +118,7 @@ typedef enum {
     MODE_EARLY_MEDIA,   /* send 0x5b control + frame 0 before cmd 303 */
     MODE_V30,           /* legacy device_version=30 plaintext video + audio */
     MODE_STREAM,        /* play the clip looped at 20 fps, then close */
+    MODE_HEAVY,         /* stream with 64 KiB filler NALs for backpressure */
 } mock_mode;
 
 typedef enum {
@@ -240,6 +254,9 @@ static int read_exact(int fd, uint8_t *buf, size_t len)
 {
     size_t got = 0;
     while (got < len) {
+        if (g_stop != 0) {
+            return -1;
+        }
         ssize_t r = read(fd, buf + got, len - got);
         if (r < 0) {
             if (errno == EINTR) {
@@ -259,6 +276,9 @@ static int write_all(int fd, const uint8_t *buf, size_t len)
 {
     size_t sent = 0;
     while (sent < len) {
+        if (g_stop != 0) {
+            return -1;
+        }
         ssize_t w = write(fd, buf + sent, len - sent);
         if (w < 0) {
             if (errno == EINTR) {
@@ -390,6 +410,21 @@ static size_t load_frame(uint8_t *frame, uint32_t index, uint32_t frame_id,
     write_media_header(frame, frame_id, (uint16_t)(*key ? 0x00u : 0x01u),
                        MOCK_CLIP_FPS, ts_ms);
     memcpy(frame + MEDIA_HEADER_SIZE, mock_clip + begin, len);
+    if ((mode == MODE_HEAVY) && (len + 8u < HEAVY_AU_BYTES)) {
+        /* Standard H.264 Filler Data NAL (type 12): ignored by decoders,
+         * validated as Annex-B, and raises bitrate to ~1.3 MiB/s so slow
+         * TCP clients hit backpressure reliably on loopback. */
+        uint8_t *p = frame + MEDIA_HEADER_SIZE + len;
+        size_t pad = HEAVY_AU_BYTES - len;
+        p[0] = 0x00u;
+        p[1] = 0x00u;
+        p[2] = 0x00u;
+        p[3] = 0x01u;
+        p[4] = 0x0cu;
+        memset(p + 5, 0xff, pad - 6u);
+        p[pad - 1u] = 0x80u;
+        len = HEAVY_AU_BYTES;
+    }
     return len;
 }
 
@@ -491,15 +526,17 @@ static int encrypt_frame_payload(uint8_t *payload, size_t len,
 static int send_fragmented(int fd, uint8_t type, const uint8_t *frame,
                            size_t len)
 {
-    size_t total = (len + FRAGMENT_PAYLOAD - 1u) / FRAGMENT_PAYLOAD;
+    size_t frag =
+        (len > 4096u) ? FRAGMENT_PAYLOAD_LARGE : FRAGMENT_PAYLOAD_SMALL;
+    size_t total = (len + frag - 1u) / frag;
     if ((total == 0u) || (total > 4096u)) {
         return -1;
     }
     for (size_t i = 0; i < total; i++) {
-        size_t off = i * FRAGMENT_PAYLOAD;
+        size_t off = i * frag;
         size_t n = len - off;
-        if (n > FRAGMENT_PAYLOAD) {
-            n = FRAGMENT_PAYLOAD;
+        if (n > frag) {
+            n = frag;
         }
         uint8_t hdr[FRAGMENT_HEADER_SIZE];
         hdr[0] = 0x7fu;
@@ -531,7 +568,7 @@ static const uint8_t h265_au[] = {
  * same way as the H.264 frames. */
 static int send_h265_frame(int fd, const uint8_t key[V380_CRYPTO_MEDIA_KEY_LEN])
 {
-    uint8_t frame[FRAME_SCRATCH];
+    uint8_t frame[MEDIA_HEADER_SIZE + sizeof(h265_au)];
     for (size_t k = 0; k < MEDIA_HEADER_SIZE; k++) {
         frame[k] = (uint8_t)(0x11u + k);
     }
@@ -550,7 +587,6 @@ static void serve_stream(int fd, uint32_t quality)
 {
     uint8_t req[LOGIN_REQ_SIZE];
     uint8_t key[V380_CRYPTO_MEDIA_KEY_LEN];
-    uint8_t frame[FRAME_SCRATCH];
     if (read_exact(fd, req, sizeof(req)) != 0) {
         return;
     }
@@ -586,40 +622,48 @@ static void serve_stream(int fd, uint32_t quality)
         sleep_ms(500);
         return;
     }
+    uint8_t *frame = malloc(FRAME_SCRATCH);
+    assert(frame != NULL);
     uint32_t frame_id = (mode == MODE_EARLY_MEDIA) ? 2u : 1u;
-    if (mode == MODE_STREAM) {
+    if ((mode == MODE_STREAM) || (mode == MODE_HEAVY)) {
         /* Real-time 10 ms tick loop: video every 5th tick (50 ms = 20 fps),
-         * audio every 6th tick (60 ms = 480 A-law samples at 8 kHz). */
+         * audio every 6th tick (60 ms = 480 A-law samples at 8 kHz).
+         * stream_frames == 0 streams indefinitely until peer close or SIGTERM. */
         uint64_t start_ms = monotonic_ms();
         uint32_t video_sent = 0u;
         uint32_t audio_sent = 0u;
-        int total_ticks = stream_frames * 5;
-        for (int tick = 0; tick < total_ticks; tick++) {
-            uint64_t tick_ms = (uint64_t)tick * 10u;
-            if ((tick % 5) == 0) {
+        bool infinite = (stream_frames == 0);
+        uint64_t total_ticks = (uint64_t)stream_frames * 5u;
+        for (uint64_t tick = 0u;
+             (g_stop == 0) && (infinite || (tick < total_ticks)); tick++) {
+            uint64_t tick_ms = tick * 10u;
+            if ((tick % 5u) == 0u) {
                 bool is_key = false;
                 size_t au = load_frame(frame, video_sent, frame_id++,
                                        MOCK_EPOCH_MS + tick_ms, &is_key);
                 if (encrypt_frame_payload(frame + MEDIA_HEADER_SIZE, au, key) !=
                     0) {
+                    free(frame);
                     return;
                 }
                 uint8_t type = is_key ? (uint8_t)0x00u : (uint8_t)0x01u;
                 if (send_fragmented(fd, type, frame, MEDIA_HEADER_SIZE + au) !=
                     0) {
+                    free(frame);
                     return;
                 }
                 video_sent++;
             }
-            if ((tick % 6) == 0) {
+            if ((tick % 6u) == 0u) {
                 if (send_audio_frame(fd, key, frame_id++,
                                      MOCK_EPOCH_MS + tick_ms + 25u,
                                      audio_sent) != 0) {
+                    free(frame);
                     return;
                 }
                 audio_sent++;
             }
-            uint64_t target = start_ms + ((uint64_t)(tick + 1) * 10u);
+            uint64_t target = start_ms + ((tick + 1u) * 10u);
             uint64_t now = monotonic_ms();
             if (target > now) {
                 sleep_ms((int)(target - now));
@@ -627,7 +671,7 @@ static void serve_stream(int fd, uint32_t quality)
         }
     } else {
         int start_idx = (mode == MODE_EARLY_MEDIA) ? 1 : 0;
-        for (int i = start_idx; i < FRAMES_SENT; i++) {
+        for (int i = start_idx; (g_stop == 0) && (i < FRAMES_SENT); i++) {
             bool is_key = false;
             size_t au = load_frame(frame, (uint32_t)i, frame_id++,
                                    MOCK_EPOCH_MS + ((uint64_t)i * 100u),
@@ -635,21 +679,28 @@ static void serve_stream(int fd, uint32_t quality)
             if ((mode != MODE_V30) &&
                 (encrypt_frame_payload(frame + MEDIA_HEADER_SIZE, au, key) !=
                  0)) {
+                free(frame);
                 return;
             }
             uint8_t type = is_key ? (uint8_t)0x00u : (uint8_t)0x01u;
             if (send_fragmented(fd, type, frame, MEDIA_HEADER_SIZE + au) != 0) {
+                free(frame);
                 return;
             }
             if (mode == MODE_V30) {
                 if (send_audio_frame(fd, key, frame_id++,
                                      MOCK_EPOCH_MS + ((uint64_t)i * 100u) + 25u,
                                      (uint32_t)i) != 0) {
+                    free(frame);
                     return;
                 }
             }
             sleep_ms(100);
         }
+    }
+    free(frame);
+    if (g_stop != 0) {
+        return;
     }
     printf("frames_done quality=%u\n", (unsigned)quality);
     fflush(stdout);
@@ -716,33 +767,128 @@ static void handle_media(int fd, const uint8_t *cmd)
         static const uint8_t ctrl[8] = { 0x10, 0x20, 0x30, 0x40,
                                          0x50, 0x60, 0x70, 0x80 };
         uint8_t key[V380_CRYPTO_MEDIA_KEY_LEN];
-        uint8_t frame[FRAME_SCRATCH];
+        uint8_t *frame = malloc(FRAME_SCRATCH);
+        assert(frame != NULL);
         bool is_key = false;
         assert(v380_crypto_media_key(MOCK_TICKET, key) == V380_CRYPTO_OK);
         if (send_single_fragment(fd, 0x5bu, 0u, ctrl, sizeof(ctrl)) != 0) {
+            free(frame);
             return;
         }
         size_t au = load_frame(frame, 0u, 1u, MOCK_EPOCH_MS, &is_key);
         if (encrypt_frame_payload(frame + MEDIA_HEADER_SIZE, au, key) != 0) {
+            free(frame);
             return;
         }
-        if (send_fragmented(fd, is_key ? (uint8_t)0x00u : (uint8_t)0x01u,
-                            frame, MEDIA_HEADER_SIZE + au) != 0) {
+        int sret = send_fragmented(fd, is_key ? (uint8_t)0x00u : (uint8_t)0x01u,
+                                   frame, MEDIA_HEADER_SIZE + au);
+        free(frame);
+        if (sret != 0) {
             return;
         }
     }
     serve_stream(fd, quality);
 }
 
+typedef struct {
+    pthread_t thread;
+    int fd;
+    uint32_t auth_result;
+    bool spawned;
+    bool done;
+} mock_worker;
+
+static pthread_mutex_t g_workers_mu = PTHREAD_MUTEX_INITIALIZER;
+static mock_worker g_workers[MAX_WORKERS];
+
+static void *worker_main(void *arg)
+{
+    mock_worker *w = (mock_worker *)arg;
+    int fd = w->fd;
+    uint32_t result = w->auth_result;
+    struct timeval tv = { .tv_sec = RECV_TIMEOUT_SEC, .tv_usec = 0 };
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    uint8_t cmd[4];
+    if (read_exact(fd, cmd, sizeof(cmd)) == 0) {
+        switch (rd_le32(cmd)) {
+        case 1167u:
+            handle_auth(fd, result, cmd);
+            break;
+        case 377u:
+            handle_prelogin(fd, cmd);
+            break;
+        case 301u:
+            handle_media(fd, cmd);
+            break;
+        default:
+            printf("badcmd %u\n", (unsigned)rd_le32(cmd));
+            fflush(stdout);
+            break;
+        }
+    }
+    pthread_mutex_lock(&g_workers_mu);
+    w->fd = -1;
+    w->done = true;
+    pthread_mutex_unlock(&g_workers_mu);
+    close(fd);
+    return NULL;
+}
+
+static void reap_workers(void)
+{
+    for (int i = 0; i < MAX_WORKERS; i++) {
+        bool ready = false;
+        pthread_mutex_lock(&g_workers_mu);
+        if (g_workers[i].spawned && g_workers[i].done) {
+            ready = true;
+        }
+        pthread_mutex_unlock(&g_workers_mu);
+        if (ready) {
+            (void)pthread_join(g_workers[i].thread, NULL);
+            pthread_mutex_lock(&g_workers_mu);
+            g_workers[i].spawned = false;
+            g_workers[i].done = false;
+            g_workers[i].fd = -1;
+            pthread_mutex_unlock(&g_workers_mu);
+        }
+    }
+}
+
+static void stop_all_workers(void)
+{
+    pthread_mutex_lock(&g_workers_mu);
+    for (int i = 0; i < MAX_WORKERS; i++) {
+        if (g_workers[i].spawned && (g_workers[i].fd >= 0)) {
+            (void)shutdown(g_workers[i].fd, SHUT_RDWR);
+        }
+    }
+    pthread_mutex_unlock(&g_workers_mu);
+    for (int i = 0; i < MAX_WORKERS; i++) {
+        if (g_workers[i].spawned) {
+            (void)pthread_join(g_workers[i].thread, NULL);
+            g_workers[i].spawned = false;
+            g_workers[i].done = false;
+            g_workers[i].fd = -1;
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     signal(SIGPIPE, SIG_IGN);
+    struct sigaction sa_stop;
+    memset(&sa_stop, 0, sizeof(sa_stop));
+    sa_stop.sa_handler = on_signal;
+    sigemptyset(&sa_stop.sa_mask);
+    (void)sigaction(SIGTERM, &sa_stop, NULL);
+    (void)sigaction(SIGINT, &sa_stop, NULL);
+
     if ((argc < 3) || (argc > 5)) {
         fprintf(stderr,
                 "usage: mock_camera <port> <auth-result> [normal|ack|close|"
                 "truncate|early|noprelogin|badprelogin|badmedia|badframe|"
                 "h265|earlymedia|v30|delay:<ms>|mediadelay:<ms>|"
-                "stream[:<frames>]] "
+                "stream[:<frames>]|heavy[:<frames>]] "
                 "[tone|silence|malformed|legacy|stop|none]\n");
         return 2;
     }
@@ -779,7 +925,13 @@ int main(int argc, char **argv)
         } else if (strncmp(m, "stream:", 7) == 0) {
             mode = MODE_STREAM;
             stream_frames = atoi(m + 7);
-            assert(stream_frames >= 1 && stream_frames <= STREAM_MAX_FRAMES);
+            assert(stream_frames >= 0 && stream_frames <= STREAM_MAX_FRAMES);
+        } else if (strcmp(m, "heavy") == 0) {
+            mode = MODE_HEAVY;
+        } else if (strncmp(m, "heavy:", 6) == 0) {
+            mode = MODE_HEAVY;
+            stream_frames = atoi(m + 6);
+            assert(stream_frames >= 0 && stream_frames <= STREAM_MAX_FRAMES);
         } else if (strncmp(m, "delay:", 6) == 0) {
             extra_delay_ms = atoi(m + 6);
             assert(extra_delay_ms >= 0 && extra_delay_ms <= 30000);
@@ -811,6 +963,10 @@ int main(int argc, char **argv)
         }
     }
 
+    for (int i = 0; i < MAX_WORKERS; i++) {
+        g_workers[i].fd = -1;
+    }
+
     int ls = socket(AF_INET, SOCK_STREAM, 0);
     assert(ls >= 0);
     int one = 1;
@@ -821,15 +977,14 @@ int main(int argc, char **argv)
     sa.sin_port = htons((uint16_t)port);
     sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     assert(bind(ls, (struct sockaddr *)&sa, sizeof(sa)) == 0);
-    assert(listen(ls, 8) == 0);
+    assert(listen(ls, 32) == 0);
     struct sockaddr_in bound;
     socklen_t blen = sizeof(bound);
     assert(getsockname(ls, (struct sockaddr *)&bound, &blen) == 0);
     printf("ready %u\n", (unsigned)ntohs(bound.sin_port));
     fflush(stdout);
 
-    uint8_t cmd[4];
-    for (int conn = 0; conn < MAX_CONNECTIONS; conn++) {
+    while (g_stop == 0) {
         int fd = accept(ls, NULL, NULL);
         if (fd < 0) {
             if (errno == EINTR) {
@@ -837,31 +992,34 @@ int main(int argc, char **argv)
             }
             break;
         }
+        reap_workers();
         if (mode == MODE_EARLY_CLOSE) {
             close(fd);
             continue;
         }
-        struct timeval tv = { .tv_sec = RECV_TIMEOUT_SEC, .tv_usec = 0 };
-        assert(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0);
-        if (read_exact(fd, cmd, sizeof(cmd)) == 0) {
-            switch (rd_le32(cmd)) {
-            case 1167u:
-                handle_auth(fd, result, cmd);
-                break;
-            case 377u:
-                handle_prelogin(fd, cmd);
-                break;
-            case 301u:
-                handle_media(fd, cmd);
-                break;
-            default:
-                printf("badcmd %u\n", (unsigned)rd_le32(cmd));
-                fflush(stdout);
+        int slot = -1;
+        for (int i = 0; i < MAX_WORKERS; i++) {
+            if (!g_workers[i].spawned) {
+                slot = i;
                 break;
             }
         }
-        close(fd);
+        if (slot < 0) {
+            close(fd);
+            continue;
+        }
+        g_workers[slot].fd = fd;
+        g_workers[slot].auth_result = result;
+        g_workers[slot].done = false;
+        g_workers[slot].spawned = true;
+        if (pthread_create(&g_workers[slot].thread, NULL, worker_main,
+                           &g_workers[slot]) != 0) {
+            g_workers[slot].spawned = false;
+            g_workers[slot].fd = -1;
+            close(fd);
+        }
     }
     close(ls);
+    stop_all_workers();
     return 0;
 }

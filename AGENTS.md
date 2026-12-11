@@ -29,13 +29,16 @@ first.
 
 ## Helper processes
 
-- The mock camera (`tests/mock/mock_camera`) serves one service at a time
-  and blocks while streaming. In `stream` mode it paces 20 fps H.264 (every
-  5th 10 ms tick) and 60 ms type-`0x1a` A-law audio (every 6th tick); an
-  optional 4th argument selects `tone` (default), `silence`, `malformed`,
-  `legacy` (`0x16`), `stop`, or `none`. Record the PIDs of the mock, the
-  service and any player; `wait` only on a PID that was told to exit. A bare
-  `wait` after starting the mock hangs the call until its timeout.
+- The mock camera (`tests/mock/mock_camera`) serves concurrent connections
+  (parallel SD+HD and multi-camera). In `stream[:<frames>]` mode it paces
+  20 fps H.264 (every 5th 10 ms tick) and 60 ms type-`0x1a` A-law audio
+  (every 6th tick), with `stream:0` streaming continuously until closed or
+  `SIGTERM`; `heavy[:<frames>]` appends valid H.264 Filler Data NALs (~64 KiB
+  per frame, ~1.3 MiB/s) for backpressure testing. An optional 4th argument
+  selects `tone` (default), `silence`, `malformed`, `legacy` (`0x16`), `stop`,
+  or `none`. Record the PIDs of the mock, the service and any player; `wait`
+  only on a PID that was told to exit. A bare `wait` after starting the mock
+  hangs the call until its timeout.
 - Stop leftovers with `kill <pid>` or `pkill -x <exact-name>`: they never
   exit on their own while streaming.
 - VLC's MPEG-TS muxer (`mux=ts`) drops G.711 A-law (`pcm_alaw`); remux to

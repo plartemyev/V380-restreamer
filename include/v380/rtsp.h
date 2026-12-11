@@ -155,9 +155,10 @@ typedef struct {
     size_t quality;            /* v380_stream_kind of the subscribed stream */
     size_t rx_len;             /* bytes buffered in rx */
     size_t ctrl_len;           /* bytes queued in ctrl */
-    size_t q_first; /* bytes of the oldest media chunk already sent */
-    size_t q_used;  /* bytes held in the newest media chunk */
-    size_t q_bytes; /* total video bytes queued */
+    size_t q_first;     /* bytes of the oldest media chunk already sent */
+    size_t q_frame_end; /* end offset of the in-flight TCP frame (== q_first at boundary) */
+    size_t q_used;      /* bytes held in the newest media chunk */
+    size_t q_bytes;     /* total video bytes queued */
     /* Per-track state; the video track also owns the chunk queue above. */
     v380_rtsp_track track[V380_RTSP_TRACKS];
     /* Descriptors and 32-bit state. */
@@ -202,6 +203,25 @@ typedef struct {
     v380_rtsp_audio_slot audio_q[V380_RTSP_AUDIO_Q_PACKETS];
 } v380_rtsp_client;
 
+/* Cumulative per-stream RTSP delivery counters (PLAN.md section 15, M6/M7). */
+typedef struct {
+    uint64_t video_packets; /* RTP video packets queued for subscribers */
+    uint64_t video_dropped; /* video frames dropped under backpressure */
+    uint64_t audio_packets; /* RTP audio packets queued for subscribers */
+    uint64_t audio_dropped; /* audio frames dropped under backpressure */
+} v380_rtsp_stream_stats;
+
+/* Cumulative RTSP server counters (PLAN.md section 15, M6/M7). */
+typedef struct {
+    uint64_t connections;   /* TCP connections accepted */
+    uint64_t rejected_full; /* connections refused: client table full */
+    uint64_t rejected_ip;   /* connections refused: per-IP cap */
+    uint64_t requests;      /* RTSP requests handled */
+    uint64_t bad_requests;  /* 400 Bad Request rejections */
+    uint64_t slow_clients;  /* disconnects for client_slow or queue_full */
+    uint64_t rate_limited;  /* disconnects for exceeding the request rate */
+} v380_rtsp_stats;
+
 typedef struct {
     const v380_camera *cams; /* camera table of the service */
     size_t cam_count;
@@ -220,6 +240,9 @@ typedef struct {
      * it, so audio bursts cannot overlap on the timeline. */
     uint32_t stream_audio_ts[V380_CONFIG_MAX_CAMERAS][V380_STREAM_COUNT];
     bool stream_audio_valid[V380_CONFIG_MAX_CAMERAS][V380_STREAM_COUNT];
+    v380_rtsp_stats stats;
+    v380_rtsp_stream_stats stream_stats[V380_CONFIG_MAX_CAMERAS]
+                                       [V380_STREAM_COUNT];
     v380_rtsp_client clients[V380_RTSP_MAX_CLIENTS];
 } v380_rtsp_server;
 
@@ -350,9 +373,17 @@ void v380_rtsp_publish_audio(v380_rtsp_server *rs, v380_loop *loop,
 /* A camera stream ended. Every subscriber bound to it keeps its RTSP
  * session, but its video track is unkeyed again (the next keyframe of the
  * reconnected stream restarts it) and its queued video and audio are
- * dropped: they belong to the session that ended. Called by the service
- * when the camera module observes a streaming session go down. */
+ * dropped (preserving any half-written TCP interleaved frame so framing stays
+ * intact). Called by the service when the camera module observes a streaming
+ * session go down. */
 void v380_rtsp_stream_down(v380_rtsp_server *rs, v380_loop *loop,
                            uint32_t camera, v380_stream_kind quality);
+
+/* Returns the number of currently active RTSP client sessions. */
+uint32_t v380_rtsp_client_count(const v380_rtsp_server *rs);
+
+/* Returns the number of currently bound RTSP clients on a camera stream. */
+uint32_t v380_rtsp_stream_clients(const v380_rtsp_server *rs, uint32_t camera,
+                                  v380_stream_kind quality);
 
 #endif /* V380_RTSP_H */

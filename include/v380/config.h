@@ -69,8 +69,9 @@ typedef struct {
     uint16_t rtsp_port;
     uint16_t http_port;
     v380_log_level log_level;
-    /* stream_mode is reserved until M6: parsed and reported, but every
-     * configured stream currently connects at startup for both values. */
+    /* stream_mode: on_demand (false, default) connects a camera stream only
+     * while RTSP clients want it; always (true) connects every configured
+     * stream at startup and keeps it running. */
     bool always_on; /* on_demand (false) | always (true) */
 } v380_server_config;
 

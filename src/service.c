@@ -19,6 +19,7 @@ typedef struct {
     v380_loop *loop;
     const v380_config *cfg;
     bool started;
+    int stats_timer;
     v380_camera cameras[V380_CONFIG_MAX_CAMERAS];
     v380_rtsp_server rtsp;
 } v380_service;
@@ -26,6 +27,72 @@ typedef struct {
 /* The single service instance owned by main (rule 6 exception, PLAN.md
  * section 16.1). */
 static v380_service v380_svc;
+
+/* Logs one server summary line and one per-stream line for every configured
+ * quality (PLAN.md section 15, M6). Uses camera names, never device IDs. */
+static void log_stats(void)
+{
+    if (!V380_ASSERT(v380_svc.cfg != NULL) ||
+        !V380_ASSERT(v380_svc.cfg->camera_count <= V380_CONFIG_MAX_CAMERAS)) {
+        return;
+    }
+    const v380_rtsp_server *rs = &v380_svc.rtsp;
+    v380_log(V380_LOG_INFO, "stats", "server_stats",
+             "clients=%u pool_free=%zu pool_total=%u connections=%llu "
+             "requests=%llu bad_requests=%llu slow_clients=%llu "
+             "rate_limited=%llu",
+             v380_rtsp_client_count(rs), rs->free_count,
+             (unsigned)V380_RTSP_POOL_CHUNKS,
+             (unsigned long long)rs->stats.connections,
+             (unsigned long long)rs->stats.requests,
+             (unsigned long long)rs->stats.bad_requests,
+             (unsigned long long)rs->stats.slow_clients,
+             (unsigned long long)rs->stats.rate_limited);
+    for (size_t i = 0; i < v380_svc.cfg->camera_count; i++) {
+        const v380_camera *cam = &v380_svc.cameras[i];
+        for (size_t qi = 0; qi < V380_STREAM_COUNT; qi++) {
+            const v380_camera_stream *st = &cam->streams[qi];
+            if (!st->configured) {
+                continue;
+            }
+            const v380_rtsp_stream_stats *rss = &rs->stream_stats[i][qi];
+            uint32_t subs = v380_rtsp_stream_clients(rs, (uint32_t)i,
+                                                     (v380_stream_kind)qi);
+            v380_log(V380_LOG_INFO, "stats", "stream_stats",
+                     "camera=%s stream=%s state=%s subscribers=%u "
+                     "connects=%llu stream_ups=%llu reconnects=%llu "
+                     "video=%llu video_dropped=%llu audio=%llu "
+                     "audio_dropped=%llu malformed=%llu "
+                     "rtsp_video_packets=%llu rtsp_video_dropped=%llu "
+                     "rtsp_audio_packets=%llu rtsp_audio_dropped=%llu",
+                     cam->cfg->name, v380_stream_name((v380_stream_kind)qi),
+                     v380_camera_state_name(st->state), subs,
+                     (unsigned long long)st->stats.connects,
+                     (unsigned long long)st->stats.stream_ups,
+                     (unsigned long long)st->stats.reconnects,
+                     (unsigned long long)st->stats.video_frames,
+                     (unsigned long long)st->stats.video_dropped,
+                     (unsigned long long)st->stats.audio_frames,
+                     (unsigned long long)st->stats.audio_dropped,
+                     (unsigned long long)st->parser.malformed,
+                     (unsigned long long)rss->video_packets,
+                     (unsigned long long)rss->video_dropped,
+                     (unsigned long long)rss->audio_packets,
+                     (unsigned long long)rss->audio_dropped);
+        }
+    }
+}
+
+static void shutdown_cameras(size_t count, v380_loop *loop)
+{
+    if (!V380_ASSERT(loop != NULL) ||
+        !V380_ASSERT(count <= V380_CONFIG_MAX_CAMERAS)) {
+        return;
+    }
+    for (size_t i = 0; i < count; i++) {
+        v380_camera_shutdown(&v380_svc.cameras[i], loop);
+    }
+}
 
 int v380_service_init(v380_loop *loop, const v380_config *cfg)
 {
@@ -39,14 +106,15 @@ int v380_service_init(v380_loop *loop, const v380_config *cfg)
     (void)memset(&v380_svc, 0, sizeof(v380_svc));
     v380_svc.loop = loop;
     v380_svc.cfg = cfg;
+    v380_svc.stats_timer = -1;
     v380_svc.started = true;
+    bool on_demand = !cfg->server.always_on;
     for (size_t i = 0; i < cfg->camera_count; i++) {
         v380_camera *cam = &v380_svc.cameras[i];
-        int rc = v380_camera_init(cam, &cfg->cameras[i], (uint32_t)i);
+        int rc = v380_camera_init(cam, &cfg->cameras[i], (uint32_t)i,
+                                  on_demand);
         if (rc != 0) {
-            for (size_t k = 0; k < i; k++) {
-                v380_camera_shutdown(&v380_svc.cameras[k], loop);
-            }
+            shutdown_cameras(i, loop);
             (void)memset(&v380_svc, 0, sizeof(v380_svc));
             v380_log(V380_LOG_ERROR, "service", "camera_init_failed",
                      "index=%zu rc=%d", i, rc);
@@ -56,17 +124,24 @@ int v380_service_init(v380_loop *loop, const v380_config *cfg)
     }
     int rc = v380_rtsp_init(&v380_svc.rtsp, loop, &cfg->server,
                             v380_svc.cameras, cfg->camera_count);
-    if (rc != 0) {
-        for (size_t i = 0; i < cfg->camera_count; i++) {
-            v380_camera_shutdown(&v380_svc.cameras[i], loop);
+    if (rc == 0) {
+        v380_svc.stats_timer = v380_loop_timer(
+            loop, V380_SERVICE_STATS_INTERVAL_MS, V380_LK_STATS_TIMER, 0u,
+            V380_SERVICE_STATS_INTERVAL_MS);
+        if (v380_svc.stats_timer < 0) {
+            rc = v380_svc.stats_timer;
+            v380_svc.started = false;
+            v380_rtsp_shutdown(&v380_svc.rtsp, loop);
         }
+    }
+    if (rc != 0) {
+        shutdown_cameras(cfg->camera_count, loop);
         (void)memset(&v380_svc, 0, sizeof(v380_svc));
-        v380_log(V380_LOG_ERROR, "service", "rtsp_init_failed", "rc=%d",
-                 rc);
+        v380_log(V380_LOG_ERROR, "service", "rtsp_init_failed", "rc=%d", rc);
         return rc;
     }
-    v380_log(V380_LOG_INFO, "service", "started", "cameras=%zu",
-             cfg->camera_count);
+    v380_log(V380_LOG_INFO, "service", "started", "cameras=%zu mode=%s",
+             cfg->camera_count, on_demand ? "on_demand" : "always");
     return 0;
 }
 
@@ -80,11 +155,17 @@ void v380_service_shutdown(void)
         v380_svc.started = false;
         return;
     }
+    if (v380_svc.stats_timer >= 0) {
+        v380_loop_timer_cancel(v380_svc.loop, v380_svc.stats_timer);
+        v380_svc.stats_timer = -1;
+    }
+    log_stats();
+    /* Prevent client_close() from pushing demand updates to cameras that are
+     * about to shut down. */
+    v380_svc.started = false;
     /* Clients first: nothing is published to them once the cameras stop. */
     v380_rtsp_shutdown(&v380_svc.rtsp, v380_svc.loop);
-    for (size_t i = 0; i < v380_svc.cfg->camera_count; i++) {
-        v380_camera_shutdown(&v380_svc.cameras[i], v380_svc.loop);
-    }
+    shutdown_cameras(v380_svc.cfg->camera_count, v380_svc.loop);
     (void)memset(&v380_svc, 0, sizeof(v380_svc));
 }
 
@@ -131,6 +212,9 @@ void v380_service_dispatch(v380_loop_kind kind, uint32_t id, uint32_t events)
     case V380_LK_CAMERA:
     case V380_LK_TIMER:
         dispatch_camera(kind, id, events);
+        break;
+    case V380_LK_STATS_TIMER:
+        log_stats();
         break;
     default:
         /* The enum is closed; this is unreachable (rule 5 documents it). */
@@ -193,4 +277,40 @@ void v380_service_publish_audio(uint32_t camera_index,
     }
     v380_rtsp_publish_audio(&v380_svc.rtsp, v380_svc.loop, camera_index,
                             quality, pcm, packets);
+}
+
+void v380_service_stream_demand(uint32_t camera_index,
+                                v380_stream_kind quality, uint32_t demand)
+{
+    /* Unit tests drive the RTSP server without a started service. */
+    if (!v380_svc.started) {
+        return;
+    }
+    if (!V380_ASSERT(v380_svc.loop != NULL) ||
+        !V380_ASSERT(v380_svc.cfg != NULL) ||
+        !V380_ASSERT(camera_index < (uint32_t)v380_svc.cfg->camera_count) ||
+        !V380_ASSERT((quality == V380_STREAM_SD) ||
+                     (quality == V380_STREAM_HD))) {
+        return;
+    }
+    v380_camera_set_demand(&v380_svc.cameras[camera_index], (size_t)quality,
+                           v380_svc.loop, demand);
+}
+
+void v380_service_stream_touch(uint32_t camera_index,
+                               v380_stream_kind quality)
+{
+    /* Unit tests drive the RTSP server without a started service. */
+    if (!v380_svc.started) {
+        return;
+    }
+    if (!V380_ASSERT(v380_svc.loop != NULL) ||
+        !V380_ASSERT(v380_svc.cfg != NULL) ||
+        !V380_ASSERT(camera_index < (uint32_t)v380_svc.cfg->camera_count) ||
+        !V380_ASSERT((quality == V380_STREAM_SD) ||
+                     (quality == V380_STREAM_HD))) {
+        return;
+    }
+    v380_camera_touch(&v380_svc.cameras[camera_index], (size_t)quality,
+                      v380_svc.loop);
 }

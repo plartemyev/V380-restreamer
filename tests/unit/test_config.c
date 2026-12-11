@@ -135,9 +135,9 @@ static int ok_full(void)
     return 0;
 }
 
-/* stream_mode is reserved until M6: parsing it must warn that both values
- * currently leave every configured stream connected at startup. */
-static int stream_mode_warns(void)
+/* stream_mode accepts on_demand and always without emitting a reserved
+ * warning (implemented in M6). */
+static int stream_mode_quiet(void)
 {
     CHECK(write_pw("pw", 0600) == 0);
     char text[1024];
@@ -152,17 +152,20 @@ static int stream_mode_warns(void)
     v380_config_err rc = load_str(text, &cfg, err, sizeof(err));
     v380_log_set_sink(NULL);
     CHECK(rc == V380_CONFIG_OK);
-    bool found = false;
+    CHECK(cfg.server.always_on);
     rewind(sink);
     char line[512];
     while (fgets(line, sizeof(line), sink) != NULL) {
-        if (strstr(line, "event=stream_mode_reserved") != NULL) {
-            found = true;
-            CHECK(strstr(line, "value=always") != NULL);
-        }
+        CHECK(strstr(line, "stream_mode_reserved") == NULL);
     }
     CHECK(fclose(sink) == 0);
-    CHECK(found);
+    v380_config_zero(&cfg);
+
+    (void)snprintf(text, sizeof(text),
+                   "[server]\nstream_mode = on_demand\n[camera front]\n%s",
+                   full_body);
+    CHECK(load_str(text, &cfg, err, sizeof(err)) == V380_CONFIG_OK);
+    CHECK(!cfg.server.always_on);
     v380_config_zero(&cfg);
     return 0;
 }
@@ -780,7 +783,7 @@ static int camera_audio(void)
 int main(void)
 {
     RUN(ok_full);
-    RUN(stream_mode_warns);
+    RUN(stream_mode_quiet);
     RUN(ok_defaults);
     RUN(ok_comments_and_crlf);
     RUN(ok_pw_variants);

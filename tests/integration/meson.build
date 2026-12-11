@@ -1,6 +1,7 @@
 auth_mock_test = find_program('test_auth_mock.sh')
 handshake_mock_test = find_program('test_handshake_mock.sh')
 rtsp_mock_test = find_program('test_rtsp_mock.sh')
+multicam_mock_test = find_program('test_multicam_mock.sh')
 
 # In-tree RTSP test client (PLAN.md section 17). It checks the RTP a
 # session receives and doubles as the free-port helper that lets every
@@ -25,6 +26,7 @@ foreach t : [
   ['auth-mock', auth_mock_test],
   ['handshake-mock', handshake_mock_test],
   ['rtsp-mock', rtsp_mock_test],
+  ['multicam-mock', multicam_mock_test],
 ]
   test(
     t[0],

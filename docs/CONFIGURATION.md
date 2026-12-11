@@ -37,9 +37,13 @@ audio = on
 | `log_level` | `debug`, `info`, `warn`, `error` | `info` |
 | `stream_mode` | `on_demand`, `always` | `on_demand` |
 
-`stream_mode` is reserved until M6. Both values currently leave every
-configured stream connected at startup; when the key is present the service
-logs `stream_mode_reserved` so the no-op is visible in the journal.
+`stream_mode = on_demand` (default) leaves every configured camera stream
+`IDLE` until an RTSP client requests it (`DESCRIBE` or `SETUP`), keeping
+unwatched cameras untouched; once the last client disconnects, the stream
+lingers for 5 s (covering the `DESCRIBE` to `SETUP` transition and quick
+player reconnects) before closing the camera connection and returning to
+`IDLE`. `stream_mode = always` connects every configured camera stream at
+startup and keeps it running continuously for NVRs.
 
 ### [camera <name>] (at least one required, max 16)
 

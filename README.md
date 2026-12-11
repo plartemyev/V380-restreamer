@@ -7,16 +7,21 @@ without using the vendor cloud.
 
 ## Status
 
-Under development. Milestones **M0** through **M5** are implemented: config,
-logging, the epoll reactor, authentication (cmd 1167/1168), prelogin (cmd
-377/477), media login (cmd 301/401 with the optional 6-byte zero ack), the
-cmd 303 stream start, the frame and audio layers, and the RTSP server. Each
-quality reaches STREAMING against a mock camera; media bytes are assembled
-from 12-byte fragments, parsed for the 16-byte media header, and dispatched
-by outer type. Media encryption is version-gated: firmware whose cmd 1168
-device version is greater than 30 sends AES-128-ECB ciphertext, while older
-firmware streams plaintext. Video frames (`0x00`/`0x01`) are decrypted with
-AES-128-ECB over 64 of every 80 bytes (one reused EVP context per stream),
+Under development. Milestones **M0** through **M6** are implemented (with the
+unattended 24 h mock soak harness ready in `tests/integration/soak_mock.sh`):
+config, logging, the epoll reactor, authentication (cmd 1167/1168), prelogin
+(cmd 377/477), media login (cmd 301/401 with the optional 6-byte zero ack),
+the cmd 303 stream start, the frame and audio layers, the RTSP server, and
+multi-camera/parallel-stream operation. Multiple cameras and parallel SD+HD
+streams run independently under either `stream_mode = always` (every
+configured stream connects at startup) or `stream_mode = on_demand` (default:
+streams stay `IDLE` until an RTSP `DESCRIBE`/`SETUP` arrives and return to
+`IDLE` after a 5 s linger once the last client leaves). Media bytes are
+assembled from 12-byte fragments, parsed for the 16-byte media header, and
+dispatched by outer type. Media encryption is version-gated: firmware whose
+cmd 1168 device version is greater than 30 sends AES-128-ECB ciphertext, while
+older firmware streams plaintext. Video frames (`0x00`/`0x01`) are decrypted
+with AES-128-ECB over 64 of every 80 bytes (one reused EVP context per stream),
 validated as H.264 Annex-B, and reduced to an SPS/PPS/keyframe cache; H.265
 parameter-set headers are detected and logged as an unsupported codec instead
 of being published. Audio frames (`0x1a`) are decrypted with contiguous
@@ -30,12 +35,14 @@ publish-clock timestamps: video starts from the next keyframe with parameter
 sets ahead of it, audio starts on the next frame without waiting for a
 keyframe, sender reports go out per track every five seconds, and a client
 that stops reading is dropped without affecting the camera or the other
-clients. Malformed fragments, audio frames, and requests are dropped and
-resynchronized; clang libFuzzer harnesses in `tests/fuzz` cover the frame,
-audio, and RTSP parsers.
+clients (while preserving TCP interleaved framing boundaries across partial
+writes and camera reconnects). Cumulative per-stream and server counters are
+logged every 30 s and on clean shutdown. Malformed fragments, audio frames,
+and requests are dropped and resynchronized; clang libFuzzer harnesses in
+`tests/fuzz` cover the frame, audio, and RTSP parsers.
 
-Next: M6 (multi-camera and parallel streams: on-demand/always stream mode,
-per-stream stats, and a 24 h mock soak).
+Next: M7 (HTTP health/metrics, ONVIF device/media/PTZ, and PTZ command queue)
+plus the unattended 24 h run of `tests/integration/soak_mock.sh`.
 See `PLAN.md` for the milestone plan and section 16.1 for the coding rules.
 
 ## Streams

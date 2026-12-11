@@ -586,12 +586,6 @@ static v380_config_err apply_server_mode(parser_ctx *p, v380_server_config *srv,
         set_err(p, line, "stream_mode must be on_demand|always");
         return V380_CONFIG_E_VALUE;
     }
-    /* Until M6 the mode is parsed for forward compatibility only: every
-     * configured stream connects at startup. Say so when it is set. */
-    v380_log(V380_LOG_WARN, "config", "stream_mode_reserved",
-             "value=%.*s note=\"reserved until M6; streams connect at "
-             "startup\"",
-             (int)vlen, val);
     return V380_CONFIG_OK;
 }
 

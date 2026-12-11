@@ -13,6 +13,7 @@
 #include "v380/log.h"
 #include "v380/rtsp.h"
 #include "v380/sdp.h"
+#include "v380/service.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -47,8 +48,13 @@ static size_t g_au_len;
 static const uint8_t sps[] = {0x67, 0x42, 0xc0, 0x0c, 0xa6};
 static const uint8_t pps[] = {0x68, 0xc8, 0x42};
 
+static uint32_t g_last_demand;
+static uint32_t g_demand_calls;
+static uint32_t g_touch_calls;
+
 /* The service module is not linked here: route the RTSP events as its
- * dispatch does, and let a V380_LK_TIMER timer end a bounded run. */
+ * dispatch does, record demand/touch notifications, and let a V380_LK_TIMER
+ * timer end a bounded run. */
 void v380_service_dispatch(v380_loop_kind kind, uint32_t id, uint32_t events)
 {
     switch (kind) {
@@ -70,6 +76,23 @@ void v380_service_dispatch(v380_loop_kind kind, uint32_t id, uint32_t events)
     default:
         break;
     }
+}
+
+void v380_service_stream_demand(uint32_t camera_index,
+                                v380_stream_kind quality, uint32_t demand)
+{
+    (void)camera_index;
+    (void)quality;
+    g_last_demand = demand;
+    g_demand_calls++;
+}
+
+void v380_service_stream_touch(uint32_t camera_index,
+                               v380_stream_kind quality)
+{
+    (void)camera_index;
+    (void)quality;
+    g_touch_calls++;
 }
 
 /* --- server and stream fixture -------------------------------------------- */
@@ -2000,13 +2023,17 @@ static int audio_partial_write_framing(void)
     return 0;
 }
 
-/* A camera session that goes down drops queued media and unkeys the video
- * track, while the RTSP session itself survives. */
+/* A camera session that goes down drops queued media behind any single
+ * half-written TCP interleaved frame (so framing is never corrupted) and
+ * unkeys the video track, while the RTSP session itself survives. */
 static int stream_down_drops_media(void)
 {
     tclient *tc = &g_tc[0];
     uint32_t slot;
     int sndbuf = 4096;
+    size_t before_bytes;
+    size_t off = 0u;
+    rtp_pkt p;
     server_start(true, false);
     tc_open_with_rcvbuf(tc, 4096);
     (void)play_tcp(tc, 0u, 1u);
@@ -2015,13 +2042,31 @@ static int stream_down_drops_media(void)
                      sizeof(sndbuf)) == 0);
     build_au(true, true, 200000u); /* cannot drain into the small buffers */
     publish();
-    CHECK(g_rs->clients[slot].q_bytes > 0u);
+    before_bytes = g_rs->clients[slot].q_bytes;
+    CHECK(before_bytes > (size_t)V380_RTP_WIRE_MAX);
     CHECK(g_rs->clients[slot].track[V380_RTSP_TRACK_VIDEO].keyed);
     v380_rtsp_stream_down(g_rs, g_loop, 0u, V380_STREAM_SD);
     CHECK(!g_rs->clients[slot].track[V380_RTSP_TRACK_VIDEO].keyed);
+    /* Everything after the in-flight interleaved frame is dropped. */
+    CHECK(g_rs->clients[slot].q_bytes < (size_t)V380_RTP_WIRE_MAX);
+    CHECK(g_rs->clients[slot].q_count <= 1u);
+    CHECK(g_rs->clients[slot].active); /* the session is kept */
+    /* Draining the TCP socket completes the in-flight frame cleanly without
+     * breaking framing, and a subsequent TEARDOWN still gets 200 OK. */
+    for (int i = 0; (i < 50) && (g_rs->clients[slot].q_bytes > 0u); i++) {
+        pump(PUMP_MS);
+        tc_collect(tc);
+    }
+    tc_collect(tc);
     CHECK((g_rs->clients[slot].q_count == 0u) &&
           (g_rs->clients[slot].q_bytes == 0u));
-    CHECK(g_rs->clients[slot].active); /* the session is kept */
+    CHECK(!g_rs->clients[slot].want_out);
+    while (off < tc->len) {
+        get_frame(tc, &off, &p);
+    }
+    CHECK(off == tc->len);
+    tc->len = 0u;
+    teardown(tc, 4u);
     tc_close(tc);
     table_is_idle();
     server_stop();
@@ -2122,6 +2167,186 @@ static int audio_timeline(void)
     return 0;
 }
 
+/* M6: RTSP drives on_demand demand counts and touch notifications across
+ * deferred DESCRIBE, immediate DESCRIBE, SETUP, multiple clients, and close. */
+static int demand_and_touch(void)
+{
+    tclient *a = &g_tc[0];
+    tclient *b = &g_tc[1];
+    uint32_t slot;
+    static const char desc[] =
+        "DESCRIBE /cam/front/sd RTSP/1.0\r\nCSeq: 1\r\n\r\n";
+    g_last_demand = 0u;
+    g_demand_calls = 0u;
+    g_touch_calls = 0u;
+    server_start(false, false); /* uncached SPS/PPS -> deferred DESCRIBE */
+    tc_open(a);
+    tc_send(a, desc, strlen(desc));
+    slot = wait_active_slot();
+    wait_sdp_flag(slot);
+    CHECK(g_demand_calls >= 1u);
+    CHECK(g_last_demand == 1u);
+    CHECK(g_touch_calls == 0u);
+    /* Parameter sets arrive -> DESCRIBE completes -> demand drops to 0. */
+    g_cam.streams[V380_STREAM_SD].h264.valid = true;
+    build_au(true, true, 40u);
+    publish();
+    CHECK(read_response(a, WAIT_MS) == 200);
+    CHECK(g_last_demand == 0u);
+    /* Immediate DESCRIBE with cached params triggers a touch. */
+    tc_open(b);
+    CHECK(tc_request(b, desc) == 200);
+    CHECK(g_touch_calls == 1u);
+    /* SETUP binds both clients -> demand climbs 1 -> 2, then unwinds 1 -> 0. */
+    setup_video_tcp(a, 0u, 1u);
+    CHECK(g_last_demand == 1u);
+    CHECK(v380_rtsp_stream_clients(g_rs, 0u, V380_STREAM_SD) == 1u);
+    setup_video_tcp(b, 0u, 1u);
+    CHECK(g_last_demand == 2u);
+    CHECK(v380_rtsp_client_count(g_rs) == 2u);
+    CHECK(v380_rtsp_stream_clients(g_rs, 0u, V380_STREAM_SD) == 2u);
+    teardown(a, 10u);
+    CHECK(g_last_demand == 1u);
+    teardown(b, 10u);
+    CHECK(g_last_demand == 0u);
+    CHECK(v380_rtsp_client_count(g_rs) == 0u);
+    table_is_idle();
+    server_stop();
+    return 0;
+}
+
+/* M6: on a backlogged two-track TCP session, interleaved video frames,
+ * interleaved audio frames, and RTSP control responses never splice into each
+ * other: every byte from offset 0 parses cleanly as whole "$" frames or whole
+ * RTSP responses. */
+static int tcp_framing_under_backlog(void)
+{
+    tclient *tc = &g_tc[0];
+    uint32_t slot;
+    int sndbuf = 4096;
+    char req[256];
+    size_t off = 0u;
+    unsigned video_frames = 0u;
+    unsigned audio_frames = 0u;
+    unsigned responses = 0u;
+    server_start(true, true);
+    fill_audio();
+    tc_open_with_rcvbuf(tc, 4096);
+    setup_video_tcp(tc, 0u, 1u);
+    CHECK(setup_audio_tcp(tc, 2u, 3u) == 200);
+    (void)play_session(tc);
+    slot = active_slot();
+    CHECK(setsockopt(g_rs->clients[slot].fd, SOL_SOCKET, SO_SNDBUF, &sndbuf,
+                     sizeof(sndbuf)) == 0);
+    /* Create a partial-write video backlog, then publish audio and queue a
+     * keepalive response while the TCP socket is mid-video-frame. */
+    build_au(true, true, 120000u);
+    publish();
+    CHECK(g_rs->clients[slot].q_bytes > 0u);
+    publish_audio();
+    (void)snprintf(req, sizeof(req),
+                   "GET_PARAMETER * RTSP/1.0\r\nCSeq: 9\r\nSession: %s\r\n\r\n",
+                   tc->session);
+    tc_send(tc, req, strlen(req));
+    for (int i = 0; (i < 200) && ((g_rs->clients[slot].q_bytes > 0u) ||
+                                  (g_rs->clients[slot].audio_count > 0u) ||
+                                  (g_rs->clients[slot].ctrl_len > 0u) ||
+                                  (responses == 0u));
+         i++) {
+        pump(PUMP_MS);
+        tc_collect(tc);
+        while (off < tc->len) {
+            if (tc->buf[off] == V380_RTP_MAGIC) {
+                if ((tc->len - off) < V380_RTP_INTERLEAVED_HEADER) {
+                    break;
+                }
+                uint8_t ch = v380_rtp_frame_channel(tc->buf + off);
+                size_t total = V380_RTP_INTERLEAVED_HEADER +
+                               (size_t)v380_rtp_frame_len(tc->buf + off);
+                if (total > (tc->len - off)) {
+                    break;
+                }
+                CHECK((ch == 0u) || (ch == 2u));
+                if (ch == 0u) {
+                    video_frames++;
+                } else {
+                    audio_frames++;
+                }
+                off += total;
+            } else {
+                const uint8_t *end =
+                    find_bytes(tc->buf + off, tc->len - off, "\r\n\r\n");
+                if (end == NULL) {
+                    break;
+                }
+                size_t rlen = (size_t)(end - (tc->buf + off)) + 4u;
+                CHECK(rlen >= 15u);
+                CHECK(memcmp(tc->buf + off, "RTSP/1.0 200 OK", 15u) == 0);
+                CHECK(find_bytes(tc->buf + off, rlen, "CSeq: 9\r\n") != NULL);
+                responses++;
+                off += rlen;
+            }
+        }
+    }
+    CHECK(off == tc->len);
+    CHECK(video_frames >= 80u);
+    CHECK(audio_frames == AUDIO_PACKETS);
+    CHECK(responses == 1u);
+    tc_close(tc);
+    table_is_idle();
+    server_stop();
+    return 0;
+}
+
+/* M6: cumulative server and per-stream RTSP counters survive client close and
+ * reflect accepted connections, requests, packets, drops, and bad requests. */
+static int server_and_stream_stats(void)
+{
+    tclient *tc = &g_tc[0];
+    uint32_t slot;
+    int sndbuf = 4096;
+    server_start(true, true);
+    fill_audio();
+    tc_open_with_rcvbuf(tc, 4096);
+    setup_video_tcp(tc, 0u, 1u);
+    CHECK(setup_audio_tcp(tc, 2u, 3u) == 200);
+    (void)play_session(tc);
+    slot = active_slot();
+    CHECK(g_rs->stats.connections == 1u);
+    CHECK(g_rs->stats.requests == 4u); /* DESCRIBE + 2x SETUP + PLAY */
+    build_au(true, true, 120u);
+    publish();
+    publish_audio();
+    CHECK(g_rs->stream_stats[0][V380_STREAM_SD].video_packets > 0u);
+    CHECK(g_rs->stream_stats[0][V380_STREAM_SD].audio_packets == AUDIO_PACKETS);
+    /* Force a stale backlog to verify video/audio drop counters and slow
+     * disconnect counter. */
+    CHECK(setsockopt(g_rs->clients[slot].fd, SOL_SOCKET, SO_SNDBUF, &sndbuf,
+                     sizeof(sndbuf)) == 0);
+    build_au(true, true, 200000u);
+    publish();
+    g_rs->clients[slot].queued_since_ms -= 3000u;
+    build_au(false, false, 120u);
+    publish();
+    publish_audio();
+    CHECK(g_rs->stream_stats[0][V380_STREAM_SD].video_dropped == 1u);
+    CHECK(g_rs->stream_stats[0][V380_STREAM_SD].audio_dropped == 1u);
+    g_rs->clients[slot].queued_since_ms -= 9000u;
+    build_au(true, true, 120u);
+    publish();
+    CHECK(g_rs->stats.slow_clients == 1u);
+    tc_close(tc);
+    /* Bad request counter. */
+    tc_open(tc);
+    CHECK(tc_request(tc, "BADLINE\r\n\r\n") == 400);
+    CHECK(g_rs->stats.bad_requests == 1u);
+    CHECK(g_rs->stats.connections == 2u);
+    tc_close(tc);
+    table_is_idle();
+    server_stop();
+    return 0;
+}
+
 /* The server suite never passes invalid arguments on purpose, so an
  * assertion that fires in the service code is a defect in this change:
  * the log is captured and any assertion failure fails the run. */
@@ -2182,6 +2407,9 @@ int main(void)
     RUN(audio_timeline);
     RUN(stream_down_drops_media);
     RUN(stream_down_rekeys);
+    RUN(demand_and_touch);
+    RUN(tcp_framing_under_backlog);
+    RUN(server_and_stream_stats);
     assert_log_check();
     return test_report();
 }

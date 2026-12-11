@@ -47,4 +47,12 @@ void v380_service_publish_audio(uint32_t camera_index,
                                 v380_stream_kind quality,
                                 const uint8_t *pcm, size_t packets);
 
+/* A camera stream went down (the media session ended). The RTSP sessions
+ * bound to it stay open, but their video keyframe gate is re-armed and
+ * queued media from the ended session is dropped; the next keyframe of the
+ * reconnected stream resumes the clients (PLAN.md section 6.2). No-op while
+ * the service is not running. */
+void v380_service_stream_down(uint32_t camera_index,
+                              v380_stream_kind quality);
+
 #endif /* V380_SERVICE_H */

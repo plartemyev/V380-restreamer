@@ -341,8 +341,11 @@ one for each media frame across both tracks (a video frame and the following
 audio frame have consecutive IDs). Audio and video use the **same 64-bit
 millisecond clock**; in the capture the first video frame was at
 `...912835` and the next audio frame at `...912860`, 25 ms later. This shared
-clock is what makes A/V sync possible; use timestamp deltas, not wall-clock
-arrival time, to drive RTP timestamps.
+clock is what makes A/V sync possible: keep each frame's camera timestamp for
+A/V validation and for the M9 timestamp decision. RTP output timestamps must
+share one clock between audio and video (§8.3): either the camera timestamp
+deltas or the service's publish clock, as long as both tracks use the same
+source.
 
 ### 7.3 Media encryption
 

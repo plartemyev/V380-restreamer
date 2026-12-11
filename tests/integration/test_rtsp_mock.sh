@@ -21,6 +21,7 @@ mock=$2
 probe=$3
 base=$(pwd)/rtsp-work
 pwtext='s3cr3t-PW!'
+export MOCK_PASSWORD="$pwtext" # the mock decrypts the cmd 1167 envelope
 svc_pid=0
 mock_pid=0
 rtsp_port=0

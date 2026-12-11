@@ -204,7 +204,12 @@ Dependency policy:
 ```
 
 Source files are added per milestone; the layout is fixed early to prevent
-architectural drift.
+architectural drift. As implemented through M5, the camera stream state
+machine lives in `src/camera.c` (there is no `src/stream.c`), the shared
+helpers are `src/util.c` with `include/v380/endian.h` (no `src/util/`
+directory), and the RTSP code is in `src/rtsp/`; the `src/http/`,
+`packaging/systemd/`, `man/`, and `docs/DEPLOYMENT.md` entries remain M7/M8
+deliverables.
 
 ---
 
@@ -347,7 +352,12 @@ Rules:
   relationship for A/V sync.
 - Auth rejection (`1011`, `1012`, `1018`) backs off for minutes and logs a
   non-retryable classification; network failures use exponential backoff
-  (1 s, 2 s, 4 s ... cap 30 s, +/- 20% jitter).
+  (1 s, 2 s, 4 s ... cap 30 s, +/- 20% jitter). The network failure counter
+  resets only when a stream reaches STREAMING: a camera that authenticates
+  but fails prelogin or media login still backs off exponentially instead of
+  being retried in a tight loop.
+- The cmd 1168 session value is stored and zeroized but not read in v1; it is
+  reserved for later PTZ/ONVIF uplink stages.
 - A stream with no subscribers may be stopped in `on_demand` mode; `always`
   keeps it running for NVRs. Until M6 the `stream_mode` key is reserved:
   both values leave every configured stream connected at startup, and the
@@ -372,6 +382,9 @@ NEW ─> OPTIONS/DESCRIBE ─> SETUP ─> READY ─> PLAY ─> STREAMING ─> TE
   carries no SPS/PPS is preceded by the cached parameter sets. Audio starts at
   the next audio frame and has no keyframe gate. A client that requests only
   video does not receive audio.
+- If the camera stream goes down, the clients bound to it keep their RTSP
+  sessions but their video track is unkeyed again and their queued media is
+  dropped; the next keyframe of the reconnected camera session resumes them.
 - Each set-up track keeps its own sequence number, SSRC, last timestamp, and
   sender-report counters. Audio and video timestamps share the publish clock
   so A/V sync is preserved.
@@ -442,7 +455,8 @@ NEW ─> OPTIONS/DESCRIBE ─> SETUP ─> READY ─> PLAY ─> STREAMING ─> TE
 - Per-connection output ring buffer with high/low watermarks. Never call
   `write` in a loop without checking `EAGAIN`.
 - Camera read buffer 64 KiB; auth 520/256; prelogin 256/16; media 256/32;
-  frame payload capped at 1 MiB per fragment and 8 MiB per assembled frame.
+  frame payload capped at 64 KiB per fragment (the 16-bit length field) and
+  8 MiB per assembled frame.
   Audio payload is 496 bytes on the tested firmware (16-byte header + 480 bytes
   of A-law); size the audio buffer for at least 1 KiB and reject larger frames.
 - All length arithmetic validated through the checked-arithmetic helper in
@@ -514,7 +528,9 @@ mock camera and unit tests are built from the spec, not from copied code.
   reallocating, and decrypts with a strided 64/80-byte API in bounded batches
   instead of calling the 4 KiB-capped helper per block.
 - Zeroize passwords, random keys, and media keys with `memset_explicit` after
-  use. Do not log keys, tickets, or passwords.
+  use. Do not log keys, tickets, or passwords. The camera close path wipes
+  the request copy and password envelope on every transition, including
+  failed auth, prelogin, and media stages, not only after a successful auth.
 - `RAND_bytes` for random key/session/SSRC; rejection sampling for the ASCII
   key to avoid modulo bias.
 - Add NIST AES-128-ECB known-answer tests and a deterministic password-envelope
@@ -605,7 +621,9 @@ mock camera and unit tests are built from the spec, not from copied code.
   whole.
 - M5 keeps audio in a separate bounded queue so a slow audio path cannot crowd
   out keyframes. Audio packets are dropped before keyframes under backpressure,
-  and the audio queue is capped at a few hundred milliseconds.
+  and the audio queue is capped at a few hundred milliseconds. A TCP audio
+  slot records the bytes already written: a short write resumes at the unsent
+  byte and never repeats the interleaved header into the previous packet.
 - While a client's queue has stayed non-empty for more than 2 s,
   non-keyframes are dropped and counted; keyframes are still queued.
 - If a client's queue has stayed non-empty for 10 s, it is closed and
@@ -667,6 +685,12 @@ v1 keeps the explicit path.
 - When SPS/PPS are not cached yet, the DESCRIBE answer is deferred for up
   to 2 s instead of blocking the loop: it is sent as soon as a frame with
   parameter sets is published, or without sprop when the wait runs out.
+  A DESCRIBE that arrives while one is pending is answered after the
+  pending one: the old answer is emitted with the cache as it stands, then
+  the new request is handled normally, so the wait state can never outlive
+  the request that set it. A SETUP or PLAY that arrives before the pending
+  DESCRIBE answer gets 503; clients are expected to wait for the DESCRIBE
+  response before setting up a track.
 
 ### 11.4 RTP/RTCP
 
@@ -699,7 +723,9 @@ v1 keeps the explicit path.
   name the SSRC.
 - RTCP SR every 5 s while playing, per track; RTCP from the client (interleaved
   or UDP) is accepted, counted, and refreshes the session; BYE on teardown.
-  Report audio packet/octet counts under its own SSRC.
+  UDP RTCP is accepted only from the control peer's address; datagrams from
+  any other source are ignored and do not refresh the session. Report audio
+  packet/octet counts under its own SSRC.
 - TCP interleaved: `$<channel><length:u16be><packet>`; client frames on
   the data or RTCP channel are consumed and frames larger than 8 KiB are
   skipped in the stream.
@@ -990,7 +1016,7 @@ where practical and may use standard `assert()` and callbacks.
    can return an error to its caller, giving every failure an explicit
    recovery action. Irrecoverable startup invariants abort with a logged
    message. Service code averages at least two assertions per function
-   (currently 2.1); `NDEBUG` does not disable them, and selective disabling
+   (currently 2.07); `NDEBUG` does not disable them, and selective disabling
    on a measured hot path requires review justification. The facility is
    implemented with zero assertions of its own so it cannot re-enter itself
    (rule 1), and pure character classifiers and parameter-free arithmetic
@@ -1214,7 +1240,7 @@ clean neighbours are not.
 | CPU on Pi 4 | < 20% for 2 cameras SD+HD |
 | RSS | < 128 MiB |
 | Startup to ready | < 2 s |
-| Reconnect after camera return | < 10 s |
+| Reconnect after camera return | < 35 s (30 s backoff cap + jitter) |
 | Frame drops | 0 for keyframes; P-frame drops only under client backpressure |
 | Leaks | 0 under ASan/LSan/valgrind |
 

@@ -20,6 +20,7 @@ mock=$2
 probe=$3
 base=$(pwd)/handshake-work
 pwtext='s3cr3t-PW!'
+export MOCK_PASSWORD="$pwtext" # the mock decrypts the cmd 1167 envelope
 svc_pid=0
 mock_pid=0
 
@@ -271,6 +272,20 @@ write_conf "$mock_port" sd
 start_svc
 wait_log 'event=prelogin_error.*result=1002'
 wait_log 'event=reconnect.*reason=prelogin_error'
+# The failure counter survives a successful auth, so the second full attempt
+# backs off further (2 s base, +/- 20%): a half-working camera is not retried
+# in a tight loop.
+i=0
+while { [ "$(grep -c 'event=prelogin_error' "$base/svc.log")" -lt 2 ] ||
+        [ "$(grep -c 'event=reconnect.*reason=prelogin_error' "$base/svc.log")" -lt 2 ]; } &&
+      [ $i -lt 150 ]; do
+    i=$((i + 1))
+    sleep 0.1
+done
+delay=$(grep 'event=reconnect.*reason=prelogin_error' "$base/svc.log" |
+        tail -n 1 | sed -n 's/.*delay_ms=\([0-9][0-9]*\).*/\1/p')
+[ -n "$delay" ] && [ "$delay" -ge 1500 ] ||
+    fail "post-auth backoff did not grow (delay_ms=${delay:-none})"
 check_mock_protocol
 check_no_secrets
 stop_svc

@@ -67,8 +67,8 @@ typedef struct {
     uint32_t result;
     uint32_t value;
     uint8_t device_version;
-    uint32_t ticket; /* opaque; never logged */
-    uint32_t session;
+    uint32_t ticket;  /* opaque; never logged */
+    uint32_t session; /* opaque; reserved for later stages, unused in v1 */
     uint8_t device_type;
     uint8_t camera_type;
     uint16_t vendor;

@@ -4,8 +4,9 @@
  * documented handshake on loopback, dispatching each connection by its
  * leading command so parallel cameras/streams interleave freely:
  *
- *   - cmd 1167: validates the envelope layout, replies 256 bytes (1168)
- *     with the configured result code and a synthetic ticket.
+ *   - cmd 1167: validates the envelope layout (and decrypts it when the
+ *     test script exports MOCK_PASSWORD), replies 256 bytes (1168) with the
+ *     configured result code and a synthetic ticket.
  *   - cmd 377: validates the ticket, replies 16 bytes (477).
  *   - cmd 301: validates the ticket, selector (0x1000), and quality,
  *     optionally sends the 6-byte zero ack, replies 32 bytes (401) with
@@ -57,6 +58,10 @@
 
 #define AUTH_REQ_SIZE 520
 #define AUTH_RESP_SIZE 256
+#define AUTH_KEY_LEN 16
+#define AUTH_CT_LEN 48
+/* Absolute offset of the random key in cmd 1167 (docs/PROTOCOL.md 3.1). */
+#define AUTH_ENVELOPE_OFFSET 81
 #define LOGIN_REQ_SIZE 256
 #define MEDIA_RESP_SIZE 32
 #define MEDIA_START_TOKEN 0x00003001u
@@ -78,6 +83,13 @@
 #define MOCK_TICKET 0x5a5a5a5au
 /* Synthetic Unix epoch ms base for media headers (docs/PROTOCOL.md 7/8). */
 #define MOCK_EPOCH_MS UINT64_C(1700000000000)
+
+/* Legacy password-envelope key shared with the service (PROTOCOL 3.1). */
+static const char mock_envelope_key[AUTH_KEY_LEN + 1] = "macrovideo+*#!^@";
+/* MOCK_PASSWORD makes the mock decrypt and check the 1167 envelope. The
+ * integration scripts export the synthetic password they placed in the
+ * password file; without it only the layout is checked. */
+static const char *mock_password = NULL;
 
 typedef enum {
     MODE_NORMAL = 0,
@@ -266,6 +278,37 @@ static void sleep_ms(int ms)
     (void)nanosleep(&ts, NULL);
 }
 
+/* Decrypts the 1167 envelope (random key, then the fixed key) when the test
+ * exported MOCK_PASSWORD, and compares the zero-padded plaintext. req holds
+ * the request after its leading 4-byte command. */
+static bool verify_envelope(const uint8_t *req, const char *password)
+{
+    const uint8_t *random_key = req + (AUTH_ENVELOPE_OFFSET - 4);
+    const uint8_t *ciphertext = random_key + AUTH_KEY_LEN;
+    uint8_t fixed_ct[AUTH_CT_LEN];
+    uint8_t block[AUTH_CT_LEN];
+    size_t n = strlen(password);
+    if (n > AUTH_CT_LEN) {
+        return false;
+    }
+    if (v380_crypto_aes128_ecb_decrypt(random_key, ciphertext, AUTH_CT_LEN,
+                                       fixed_ct) != V380_CRYPTO_OK) {
+        return false;
+    }
+    if (v380_crypto_aes128_ecb_decrypt((const uint8_t *)mock_envelope_key,
+                                       fixed_ct, AUTH_CT_LEN, block) !=
+        V380_CRYPTO_OK) {
+        return false;
+    }
+    bool ok = memcmp(block, password, n) == 0;
+    for (size_t i = n; ok && (i < AUTH_CT_LEN); i++) {
+        ok = block[i] == 0u;
+    }
+    memset(fixed_ct, 0, sizeof(fixed_ct));
+    memset(block, 0, sizeof(block));
+    return ok;
+}
+
 /* Auth phase: the 520-byte cmd 1167 arrived; validate and answer 1168. */
 static void handle_auth(int fd, uint32_t result, const uint8_t *cmd)
 {
@@ -281,6 +324,14 @@ static void handle_auth(int fd, uint32_t result, const uint8_t *cmd)
         return;
     }
     uint32_t device_id = rd_le32(req + 9); /* absolute offset 13 */
+    /* Rejection scenarios deliberately use a non-1001 result; only a
+     * successful auth is expected to carry the synthetic password. */
+    if ((result == 1001u) && (mock_password != NULL) &&
+        !verify_envelope(req, mock_password)) {
+        printf("badpassword\n");
+        fflush(stdout);
+        return;
+    }
     if (extra_delay_ms > 0) {
         sleep_ms(extra_delay_ms);
     }
@@ -698,6 +749,7 @@ int main(int argc, char **argv)
     int port = atoi(argv[1]);
     assert(port >= 0 && port <= 65535);
     uint32_t result = (uint32_t)strtoul(argv[2], NULL, 10);
+    mock_password = getenv("MOCK_PASSWORD");
     if (argc >= 4) {
         const char *m = argv[3];
         if (strcmp(m, "ack") == 0) {

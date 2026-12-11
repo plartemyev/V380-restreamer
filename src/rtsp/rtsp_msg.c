@@ -448,8 +448,9 @@ static bool authority_plain(v380_rtsp_span a)
 static bool parse_stream_path(v380_rtsp_span url, size_t pos,
                               v380_rtsp_url *out)
 {
-    if (!V380_ASSERT((out != NULL) && (url.s != NULL)) ||
-        !V380_ASSERT(pos < url.n)) {
+    /* A position past the target ("/cam/") names no stream: input-derived,
+     * so it is a normal rejection, not an assertion. */
+    if (!V380_ASSERT((out != NULL) && (url.s != NULL)) || (pos >= url.n)) {
         return false;
     }
     size_t end = pos;

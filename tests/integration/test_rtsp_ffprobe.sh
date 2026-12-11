@@ -38,6 +38,7 @@ rm -rf "$base"
 mkdir -p "$base"
 pw=$base/front.password
 printf 's3cr3t-PW!\n' > "$pw"
+export MOCK_PASSWORD='s3cr3t-PW!' # the mock decrypts the cmd 1167 envelope
 chmod 600 "$pw"
 
 fail() {

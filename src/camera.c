@@ -15,8 +15,10 @@
  * (1 s..30 s, +/-20% jitter); result codes 1011/1012/1018 are configuration
  * problems and use a minute-scale backoff with actionable log lines; other
  * 1168/477/401 results are camera-specific and retry with the bounded
- * network backoff. Secrets (envelope, request copies, tickets) are zeroized
- * and never logged. */
+ * network backoff. The failure counter resets only when a stream reaches
+ * STREAMING, so a camera that accepts auth but fails prelogin or media login
+ * still backs off exponentially instead of being retried in a tight loop.
+ * Secrets (envelope, request copies, tickets) are zeroized and never logged. */
 
 #include "v380/camera.h"
 
@@ -276,9 +278,12 @@ static void close_socket(v380_camera *cam, v380_camera_stream *st,
         }
         st->fd = -1;
     }
-    /* The response buffer can hold a ticket/session; never leave it
-     * behind. */
+    /* The response, request, and envelope buffers can hold a ticket,
+     * session, random key, or encrypted password; never leave them behind,
+     * including on failure paths that close before a stage completes. */
     (void)memset_explicit(st->rx, 0, sizeof(st->rx));
+    (void)memset_explicit(st->tx, 0, sizeof(st->tx));
+    (void)memset_explicit(st->envelope, 0, sizeof(st->envelope));
     st->rx_len = 0;
     if (st->frame_buf != NULL) {
         v380_frame_parser_reset(&st->parser);
@@ -338,6 +343,9 @@ static void enter_backoff(v380_camera *cam, v380_camera_stream *st,
                  (unsigned long long)st->parser.malformed,
                  (unsigned long long)st->parser.oversize,
                  (unsigned long long)st->parser.timed_out);
+        /* Subscribers keep their RTSP sessions but must restart at the next
+         * keyframe; queued media belongs to the session that just ended. */
+        v380_service_stream_down(cam->index, (v380_stream_kind)st->quality);
     }
     st->failures++;
     uint32_t delay = jitter_delay(v380_camera_backoff_base_ms(st->failures));
@@ -754,10 +762,10 @@ static void handle_auth_response(v380_camera *cam, v380_camera_stream *st,
         st->session = resp.session;
         st->device_version = resp.device_version;
         st->audio_cap = resp.caps.audio;
-        /* close_socket() wipes the response buffer including the ticket. */
+        /* close_socket() wipes the response and secret buffers. The failure
+         * counter survives: a camera that authenticates but fails a later
+         * stage must still back off exponentially (PLAN.md section 6.1). */
         close_socket(cam, st, loop);
-        st->failures = 0;
-        v380_crypto_zero(st->envelope, sizeof(st->envelope));
         v380_log(V380_LOG_INFO, V380_CAM_COMPONENT, "auth_ok",
                  "camera=%s stream=%s version=%u channels=%u audio=%d ptz=%d",
                  cam->cfg->name, quality_name(st),

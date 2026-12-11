@@ -40,6 +40,16 @@ first.
   exit on their own while streaming.
 - VLC's MPEG-TS muxer (`mux=ts`) drops G.711 A-law (`pcm_alaw`); remux to
   Matroska (`mux=mkv`) when testing both H.264 and PCMA with `cvlc`.
+- The integration scripts export `MOCK_PASSWORD`; when set, the mock camera
+  decrypts the cmd 1167 password envelope and prints `badpassword` on a
+  mismatch. Manual mock runs without the variable only check the layout.
+
+## Intentional state
+
+- `v380_camera_stream::session` (the cmd 1168 session) is intentionally
+  stored and zeroized but not read in v1: it is reserved for later
+  PTZ/ONVIF uplink stages. Do not remove it as dead state; see the comment
+  in `include/v380/camera.h` and PLAN.md section 6.1.
 
 ## Documents
 

@@ -13,15 +13,17 @@ logging, the epoll reactor, authentication (cmd 1167/1168), prelogin (cmd
 cmd 303 stream start, the frame and audio layers, and the RTSP server. Each
 quality reaches STREAMING against a mock camera; media bytes are assembled
 from 12-byte fragments, parsed for the 16-byte media header, and dispatched
-by outer type. Video frames (`0x00`/`0x01`) are decrypted with AES-128-ECB
-over 64 of every 80 bytes (one reused EVP context per stream), validated as
-H.264 Annex-B, and reduced to an SPS/PPS/keyframe cache; H.265 parameter-set
-headers are detected and logged as an unsupported codec instead of being
-published. Audio frames (`0x1a`) are decrypted with contiguous AES-128-ECB
-under the same media key and repacketized from 60 ms G.711 A-law (PCMA,
-8 kHz mono) frames into 20 ms (160-byte) RTP packets; malformed or legacy
-`0x16` audio frames are dropped without affecting video, and `audio = off`
-drops `0x1a` locally and omits the audio track from SDP.
+by outer type. Media encryption is version-gated: firmware whose cmd 1168
+device version is greater than 30 sends AES-128-ECB ciphertext, while older
+firmware streams plaintext. Video frames (`0x00`/`0x01`) are decrypted with
+AES-128-ECB over 64 of every 80 bytes (one reused EVP context per stream),
+validated as H.264 Annex-B, and reduced to an SPS/PPS/keyframe cache; H.265
+parameter-set headers are detected and logged as an unsupported codec instead
+of being published. Audio frames (`0x1a`) are decrypted with contiguous
+AES-128-ECB under the same media key and repacketized from 60 ms G.711 A-law
+(PCMA, 8 kHz mono) frames into 20 ms (160-byte) RTP packets; malformed or
+legacy `0x16` audio frames are dropped without affecting video, and
+`audio = off` drops `0x1a` locally and omits the audio track from SDP.
 RTSP clients (TCP interleaved or unicast UDP) receive H.264 video (`trackID=0`)
 and, when offered and set up, PCMA audio (`trackID=1`) over RTP with shared
 publish-clock timestamps: video starts from the next keyframe with parameter

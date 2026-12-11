@@ -79,6 +79,9 @@ typedef struct {
     uint32_t failures; /* consecutive network-class failures */
     /* Auth results; opaque, never logged (docs/PROTOCOL.md section 3.2). */
     uint32_t ticket;
+    /* cmd 1168 session. Intentionally unused in v1: reserved for later
+     * stages (PTZ/ONVIF uplink work) so the stored auth result stays
+     * complete. Not a defect while it is only copied and zeroized. */
     uint32_t session;
     /* cmd 1168 device version byte (offset 12): values > 30 use media
      * encryption; <= 30 are legacy plaintext (docs/PROTOCOL.md section 7.3). */

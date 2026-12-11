@@ -138,6 +138,7 @@ typedef struct {
 typedef struct {
     uint8_t frame[V380_RTSP_AUDIO_FRAME_MAX];
     uint16_t len;
+    uint16_t sent; /* bytes of frame already written (TCP partial write) */
 } v380_rtsp_audio_slot;
 
 /* Fields are grouped by size so the table of 64 clients wastes no memory
@@ -345,5 +346,13 @@ void v380_rtsp_publish(v380_rtsp_server *rs, v380_loop *loop, uint32_t camera,
 void v380_rtsp_publish_audio(v380_rtsp_server *rs, v380_loop *loop,
                              uint32_t camera, v380_stream_kind quality,
                              const uint8_t *pcm, size_t packets);
+
+/* A camera stream ended. Every subscriber bound to it keeps its RTSP
+ * session, but its video track is unkeyed again (the next keyframe of the
+ * reconnected stream restarts it) and its queued video and audio are
+ * dropped: they belong to the session that ended. Called by the service
+ * when the camera module observes a streaming session go down. */
+void v380_rtsp_stream_down(v380_rtsp_server *rs, v380_loop *loop,
+                           uint32_t camera, v380_stream_kind quality);
 
 #endif /* V380_RTSP_H */

@@ -253,6 +253,8 @@ static int url_rejects(void)
 {
     static const char *const bad[] = {
         "*",
+        "/cam/",
+        "rtsp://h/cam/",
         "/cam/front/4k",
         "/cam/front/sd/trackID=",
         "/cam/front/sd/trackID=0/extra",

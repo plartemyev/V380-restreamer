@@ -873,8 +873,10 @@ static int request_flow(void)
           200);
     CHECK(tc_request(tc, "SET_PARAMETER * RTSP/1.0\r\nCSeq: 13\r\n\r\n") ==
           200);
+    /* An empty camera name is not a stream (and must not assert). */
+    CHECK(tc_request(tc, "DESCRIBE /cam/ RTSP/1.0\r\nCSeq: 14\r\n\r\n") == 404);
     /* TEARDOWN without a session still ends the connection. */
-    CHECK(tc_request(tc, "TEARDOWN * RTSP/1.0\r\nCSeq: 14\r\n\r\n") == 200);
+    CHECK(tc_request(tc, "TEARDOWN * RTSP/1.0\r\nCSeq: 15\r\n\r\n") == 200);
     CHECK(tc_at_eof(tc));
     tc_close(tc);
     table_is_idle();
@@ -1187,6 +1189,47 @@ static int describe_waits_for_params(void)
     CHECK(strstr(tc->resp, "CSeq: 8\r\n") != NULL);
     CHECK(strstr(tc->resp, "sprop-parameter-sets") == NULL);
     CHECK(tc_request(tc, "TEARDOWN * RTSP/1.0\r\nCSeq: 9\r\n\r\n") == 200);
+    CHECK(tc_at_eof(tc));
+    tc_close(tc);
+    table_is_idle();
+    server_stop();
+    return 0;
+}
+
+/* A pipelined DESCRIBE while one waits for SPS/PPS is answered in order:
+ * the pending request first, then the new one, and the wait is cleared so
+ * the client's SETUP is not rejected with 503. */
+static int describe_pending_second_request(void)
+{
+    tclient *tc = &g_tc[0];
+    uint32_t slot;
+    static const char describe5[] =
+        "DESCRIBE /cam/front/sd RTSP/1.0\r\nCSeq: 5\r\n\r\n";
+    static const char describe8[] =
+        "DESCRIBE /cam/front/sd RTSP/1.0\r\nCSeq: 8\r\n\r\n";
+    server_start(false, false); /* the stream has not delivered SPS/PPS yet */
+    tc_open(tc);
+    tc_send(tc, describe5, strlen(describe5));
+    slot = wait_active_slot();
+    wait_sdp_flag(slot);
+    CHECK(tc_nothing_pending(tc));
+    /* The cache becomes valid while the first answer is still pending. */
+    g_cam.streams[V380_STREAM_SD].h264.valid = true;
+    tc_send(tc, describe8, strlen(describe8));
+    CHECK(read_response(tc, WAIT_MS) == 200);
+    CHECK(strstr(tc->resp, "CSeq: 5\r\n") != NULL);
+    CHECK(strstr(tc->resp, "sprop-parameter-sets=") != NULL);
+    CHECK(read_response(tc, WAIT_MS) == 200);
+    CHECK(strstr(tc->resp, "CSeq: 8\r\n") != NULL);
+    CHECK(!g_rs->clients[slot].wait_sdp);
+    /* The old deadline must not produce a third answer. */
+    fire_timer(slot);
+    CHECK(tc_nothing_pending(tc));
+    /* With the wait cleared, SETUP for the described stream is served. */
+    CHECK(tc_request(tc, "SETUP /cam/front/sd RTSP/1.0\r\nCSeq: 9\r\n"
+                         "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n") ==
+          200);
+    CHECK(tc_request(tc, "TEARDOWN * RTSP/1.0\r\nCSeq: 10\r\n\r\n") == 200);
     CHECK(tc_at_eof(tc));
     tc_close(tc);
     table_is_idle();
@@ -1821,6 +1864,27 @@ static int two_tracks_udp(void)
                  sizeof(sa)) == (ssize_t)sizeof(rr));
     wait_interleaved(slot);
     CHECK(g_rs->clients[slot].rtcp_rx == 1u);
+    /* A receiver report from any other source address is ignored: it can
+     * neither count nor keep the session alive. */
+    {
+        int other = socket(AF_INET, SOCK_DGRAM, 0);
+        struct sockaddr_in src;
+        uint64_t activity = g_rs->clients[slot].last_activity_ms;
+        CHECK(other >= 0);
+        (void)memset(&src, 0, sizeof(src));
+        src.sin_family = AF_INET;
+        src.sin_addr.s_addr = htonl(0x7f000002u); /* 127.0.0.2 */
+        CHECK(bind(other, (const struct sockaddr *)&src, sizeof(src)) == 0);
+        CHECK(sendto(other, rr, sizeof(rr), 0,
+                     (const struct sockaddr *)&sa, sizeof(sa)) ==
+              (ssize_t)sizeof(rr));
+        for (int i = 0; i < 10; i++) {
+            pump(PUMP_MS);
+        }
+        CHECK((g_rs->clients[slot].rtcp_rx == 1u) &&
+              (g_rs->clients[slot].last_activity_ms == activity));
+        CHECK(close(other) == 0);
+    }
     /* SRs and BYEs arrive on both RTCP sockets with matching SSRCs. */
     g_rs->clients[slot].sr_due_ms -= V380_RTSP_SR_INTERVAL_MS;
     fire_timer(slot);
@@ -1872,6 +1936,133 @@ static int audio_queue_is_bounded(void)
           (c->audio_count <= V380_RTSP_AUDIO_Q_PACKETS));
     CHECK(c->track[V380_RTSP_TRACK_AUDIO].dropped >= 3u);
     CHECK(g_rs->free_count == V380_RTSP_POOL_CHUNKS);
+    tc_close(tc);
+    table_is_idle();
+    server_stop();
+    return 0;
+}
+
+/* A short TCP write of an audio slot must resume at the unsent byte: a
+ * flush that repeated the whole slot would splice an interleaved header
+ * into the previous RTP packet and desynchronize the framing. */
+static int audio_partial_write_framing(void)
+{
+    tclient *tc = &g_tc[0];
+    uint32_t slot;
+    int sndbuf = 9000; /* leaves a sub-packet remainder at the buffer edge */
+    unsigned expected = 0;
+    unsigned counted = 0;
+    size_t off = 0;
+    rtp_pkt p;
+    server_start(true, true);
+    fill_audio();
+    tc_open_with_rcvbuf(tc, 4096);
+    setup_video_tcp(tc, 0u, 1u);
+    CHECK(setup_audio_tcp(tc, 2u, 3u) == 200);
+    (void)play_session(tc);
+    slot = active_slot();
+    expected = tc->audio_seq;
+    CHECK(setsockopt(g_rs->clients[slot].fd, SOL_SOCKET, SO_SNDBUF, &sndbuf,
+                     sizeof(sndbuf)) == 0);
+    for (unsigned i = 0;
+         (i < 500u) &&
+         (g_rs->clients[slot].track[V380_RTSP_TRACK_AUDIO].dropped < 3u);
+         i++) {
+        publish_audio();
+    }
+    CHECK(g_rs->clients[slot].track[V380_RTSP_TRACK_AUDIO].dropped >= 3u);
+    tc->len = 0u; /* nothing before the audio is needed */
+    for (uint32_t i = 0;
+         (i < WAIT_SLICES) && (g_rs->clients[slot].audio_count > 0u); i++) {
+        pump(PUMP_MS);
+        tc_collect(tc);
+    }
+    CHECK(g_rs->clients[slot].audio_count == 0u);
+    for (int i = 0; i < 20; i++) { /* the tail still in the socket buffers */
+        pump(PUMP_MS);
+        tc_collect(tc);
+    }
+    while (off < tc->len) {
+        get_any_frame(tc, &off, &p);
+        if (p.channel != 2u) {
+            CHECK(p.pt == V380_RTCP_PT_SR); /* a sender report is not audio */
+            continue;
+        }
+        CHECK((p.pt == V380_RTP_PT_PCMA) &&
+              (p.len == V380_AUDIO_PACKET_BYTES));
+        CHECK((unsigned)p.seq == ((expected + counted) & 0xffffu));
+        counted++;
+    }
+    CHECK((off == tc->len) && (counted > 0u));
+    tc_close(tc);
+    table_is_idle();
+    server_stop();
+    return 0;
+}
+
+/* A camera session that goes down drops queued media and unkeys the video
+ * track, while the RTSP session itself survives. */
+static int stream_down_drops_media(void)
+{
+    tclient *tc = &g_tc[0];
+    uint32_t slot;
+    int sndbuf = 4096;
+    server_start(true, false);
+    tc_open_with_rcvbuf(tc, 4096);
+    (void)play_tcp(tc, 0u, 1u);
+    slot = active_slot();
+    CHECK(setsockopt(g_rs->clients[slot].fd, SOL_SOCKET, SO_SNDBUF, &sndbuf,
+                     sizeof(sndbuf)) == 0);
+    build_au(true, true, 200000u); /* cannot drain into the small buffers */
+    publish();
+    CHECK(g_rs->clients[slot].q_bytes > 0u);
+    CHECK(g_rs->clients[slot].track[V380_RTSP_TRACK_VIDEO].keyed);
+    v380_rtsp_stream_down(g_rs, g_loop, 0u, V380_STREAM_SD);
+    CHECK(!g_rs->clients[slot].track[V380_RTSP_TRACK_VIDEO].keyed);
+    CHECK((g_rs->clients[slot].q_count == 0u) &&
+          (g_rs->clients[slot].q_bytes == 0u));
+    CHECK(g_rs->clients[slot].active); /* the session is kept */
+    tc_close(tc);
+    table_is_idle();
+    server_stop();
+    return 0;
+}
+
+/* After a camera restart the playing subscriber resumes only from the new
+ * session's keyframe; a P-frame before it is not forwarded. */
+static int stream_down_rekeys(void)
+{
+    tclient *tc = &g_tc[0];
+    uint32_t slot;
+    rtp_pkt p;
+    size_t off = 0;
+    server_start(true, false);
+    tc_open(tc);
+    (void)play_tcp(tc, 0u, 1u);
+    slot = active_slot();
+    build_au(true, true, 40u);
+    publish();
+    tc_collect(tc);
+    while (off < tc->len) {
+        get_frame(tc, &off, &p);
+    }
+    CHECK(off == tc->len);
+    tc->len = 0u;
+    v380_rtsp_stream_down(g_rs, g_loop, 0u, V380_STREAM_SD);
+    CHECK(!g_rs->clients[slot].track[V380_RTSP_TRACK_VIDEO].keyed);
+    build_au(false, false, 40u); /* a P-frame before the new keyframe */
+    publish();
+    tc_collect(tc);
+    CHECK(tc->len == 0u);
+    build_au(true, true, 40u);
+    publish();
+    tc_collect(tc);
+    off = 0u;
+    while (off < tc->len) {
+        get_frame(tc, &off, &p);
+    }
+    CHECK(off == tc->len);
+    teardown(tc, 30u);
     tc_close(tc);
     table_is_idle();
     server_stop();
@@ -1974,6 +2165,7 @@ int main(void)
     RUN(two_clients);
     RUN(udp_transport);
     RUN(describe_waits_for_params);
+    RUN(describe_pending_second_request);
     RUN(backpressure);
     RUN(chunk_rollover);
     RUN(chunk_rollover_udp);
@@ -1986,7 +2178,10 @@ int main(void)
     RUN(video_only_client_gets_no_audio);
     RUN(two_tracks_udp);
     RUN(audio_queue_is_bounded);
+    RUN(audio_partial_write_framing);
     RUN(audio_timeline);
+    RUN(stream_down_drops_media);
+    RUN(stream_down_rekeys);
     assert_log_check();
     return test_report();
 }

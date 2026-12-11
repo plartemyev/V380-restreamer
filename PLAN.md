@@ -1138,10 +1138,11 @@ clean neighbours are not.
 ### M9 - Real-camera acceptance and v1.0
 
 - Short real-camera tests, reconnect, parallel, PTZ if supported.
-- Timestamp decision: measure the camera's RTP interval distribution
-  against `90000 / fps`. If the cadence is regular at the negotiated rate,
-  snap RTP timestamps to the frame grid, which is jitter-free and silent in
-  FFmpeg; if not, keep arrival time. Either way consider a
+- Timestamp decision (2026-12-11): prefer frame-grid timestamps. Measure
+  the camera's RTP interval distribution against `90000 / fps`. Whenever
+  the cadence is regular at the negotiated rate, snap RTP timestamps to
+  the frame grid, which is jitter-free and silent in FFmpeg; arrival time
+  is only the fallback for a camera that is not. Either way consider a
   strictly-increasing guard on published timestamps (never one at or below
   the stream's previous timestamp): it matters only for frames completed
   within one 90 kHz tick of their predecessor, as after a catch-up burst.
@@ -1170,7 +1171,7 @@ Open questions to resolve before M9 (real-camera acceptance):
 
 - Exact password envelope across firmware versions; add more device captures.
 - Frame cadence and jitter against the negotiated frame rate; it decides
-  the RTP timestamping mode (M9).
+  whether frame-grid timestamps are possible (M9 prefers them).
 - Whether all models use the 16-byte media header and 64/80 pattern.
 - Audio frame header variants and whether PCMA is always available.
 - Camera maximum parallel sessions and long-term behavior.

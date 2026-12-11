@@ -1,0 +1,280 @@
+.\" SPDX-License-Identifier: GPL-2.0-only
+.TH V380-RESTREAMER 1 "2026-12-12" "v380-restreamer 0.1.0" "User Commands"
+.SH NAME
+v380-restreamer \- direct LAN RTSP and ONVIF bridge for V380 cameras
+.SH SYNOPSIS
+.B v380-restreamer
+.B \-\-config
+.I path
+.RB [ \-\-log\-level
+.IR level ]
+.RB [ \-\-foreground ]
+.br
+.B v380-restreamer
+.B \-\-config
+.I path
+.B \-\-check
+.br
+.B v380-restreamer
+.B \-\-version
+.br
+.B v380-restreamer
+.B \-\-help
+.SH DESCRIPTION
+.B v380-restreamer
+connects directly to V380-series IP cameras over the local network (TCP 8800
+by default) without using any vendor cloud or relay, decrypts their H.264
+video and G.711 A-law (PCMA, 8 kHz mono) audio streams, and republishes them
+over RTSP/1.0 (TCP interleaved and unicast UDP) alongside HTTP/1.1 health,
+readiness, Prometheus metrics, and ONVIF SOAP 1.2 Device, Media, and PTZ
+endpoints.
+.PP
+All network I/O runs in a single nonblocking
+.BR epoll (7)
+reactor thread with bounded per-client queues, explicit backpressure, and
+exponential reconnect backoff.
+The service always runs in the foreground; supervise it with
+.BR systemd (1)
+or another process supervisor.
+.SH OPTIONS
+.TP
+.BI \-\-config " path"
+Path to the INI configuration file (required unless
+.B \-\-help
+or
+.B \-\-version
+is given).
+Also accepted in the form
+.BI \-\-config= path\fR.
+The file must be a regular file; FIFOs and device nodes are rejected without
+blocking.
+.TP
+.BI \-\-log\-level " level"
+Override the
+.B log_level
+key from the configuration file.
+Valid values are
+.BR debug ,
+.BR info ,
+.BR warn ,
+and
+.BR error .
+Also accepted as
+.BI \-\-log\-level= level\fR.
+.TP
+.B \-\-check
+Parse and validate the configuration file and every referenced
+.B password_file
+without opening any network sockets, print a non-secret summary to standard
+output, and exit 0 on success or 1 on error.
+.TP
+.B \-\-foreground
+Accepted for clarity and compatibility; the service always runs in the
+foreground and never daemonizes.
+.TP
+.B \-\-version
+Print the program version to standard output and exit 0.
+.TP
+.B \-\-help
+Print usage information to standard output and exit 0.
+.PP
+Camera credentials are never accepted on the command line.
+.SH CONFIGURATION
+The configuration file uses a strict INI subset with no includes, no
+environment expansion, and no multiline values.
+Unknown sections or keys, duplicate entries, embedded NUL bytes, lines longer
+than 1024 bytes, and files exceeding 4096 lines are rejected.
+.SS "[server]"
+Optional global section:
+.TP
+.B bind
+IPv4 literal address to bind the RTSP and HTTP listeners (default
+.BR 0.0.0.0 ).
+No DNS resolution is performed.
+.TP
+.B rtsp_port
+RTSP TCP listening port in 1..65535 (default
+.BR 8554 ).
+Must differ from
+.BR http_port .
+.TP
+.B http_port
+HTTP/ONVIF TCP listening port in 1..65535 (default
+.BR 8080 ).
+Must differ from
+.BR rtsp_port .
+.TP
+.B log_level
+One of
+.BR debug ,
+.BR info
+(default),
+.BR warn ,
+or
+.BR error .
+.TP
+.B stream_mode
+Either
+.B on_demand
+(default: streams stay idle until an RTSP client requests them and disconnect
+from the camera 5 seconds after the last client leaves) or
+.B always
+(every configured stream connects at startup and stays connected).
+.SS "[camera <name>]"
+At least one camera section is required (at most 16).
+Camera names are 1..64 characters of
+.B [A-Za-z0-9_-]
+starting with an ASCII letter or digit and must be unique.
+.TP
+.B id
+Decimal device ID in 1..4294967295 (required, unique across cameras).
+.TP
+.B ip
+Unicast IPv4 literal address of the camera (required; no DNS).
+.TP
+.B port
+Camera LAN command TCP port in 1..65535 (default
+.BR 8800 ).
+.TP
+.B username
+1..32 printable ASCII characters without spaces (defaults to decimal
+.BR id ).
+.TP
+.B password_file
+Path (1..1023 bytes) to a regular file with no group or other permission bits
+(for example mode
+.B 0600
+or
+.BR 0400 )
+containing a single line of 1..48 bytes after CR/LF trimming (required).
+.TP
+.B streams
+Comma-separated unique subset of
+.B sd,hd
+with at least one entry (required).
+.TP
+.B audio
+Either
+.B on
+(default) or
+.BR off .
+With
+.BR off ,
+incoming type-0x1a audio frames are discarded locally and the PCMA track is
+omitted from SDP and ONVIF profiles.
+.SH ENDPOINTS
+.SS RTSP
+Each configured quality is published at:
+.PP
+.RS
+.BI rtsp:// host : rtsp_port /cam/ camera-name / sd|hd
+.RE
+.PP
+Supports
+.BR OPTIONS ,
+.BR DESCRIBE ,
+.BR SETUP
+(TCP interleaved or unicast UDP),
+.BR PLAY ,
+.BR TEARDOWN ,
+.BR GET_PARAMETER ,
+and
+.BR SET_PARAMETER .
+Video is H.264 on
+.B trackID=0
+(keyframe-gated on PLAY); when enabled, G.711 A-law (PCMA 8 kHz mono, 20 ms
+packets) is published on
+.BR trackID=1 .
+.SS HTTP and ONVIF
+Served on
+.BI http:// host : http_port \fR:
+.TP
+.B GET /healthz
+Returns HTTP 200 when the service process is alive.
+.TP
+.B GET /readyz
+Returns HTTP 200 when at least one configured camera stream is actively
+streaming, or HTTP 503 otherwise.
+.TP
+.B GET /metrics
+Prometheus exposition text with per-camera/stream, PTZ, RTSP, and HTTP
+counters using camera names only (never device IDs or credentials).
+.TP
+.B POST /onvif/device_service, /onvif/media_service, /onvif/ptz_service
+ONVIF SOAP 1.2 endpoints for Device, Media (including G711 audio
+configurations consistent with SDP and
+.BR GetStreamUri ),
+and PTZ
+.RB ( ContinuousMove ,
+.BR Stop ,
+.BR GetStatus ,
+gated by the camera's cmd 1168 PTZ capability and rate-limited to 5 commands
+per second with a 500 ms default auto-stop).
+.SH SIGNALS
+.TP
+.B SIGTERM, SIGINT, SIGHUP
+Perform a graceful shutdown: stop listeners, send best-effort RTCP BYE to
+playing RTSP clients, close camera sessions, zeroize secret material with
+.BR memset_explicit (3),
+log final per-stream statistics, and exit 0.
+Under
+.BR systemd (1)
+with
+.BR Restart=always ,
+sending
+.B SIGHUP
+triggers a clean restart that reloads configuration.
+.SH EXIT STATUS
+.TP
+.B 0
+Clean exit after
+.BR \-\-help ,
+.BR \-\-version ,
+.B \-\-check
+on a valid configuration, or graceful signal shutdown.
+.TP
+.B 1
+Invalid command-line usage, configuration or password-file validation error,
+listener bind failure, or fatal event-loop error.
+.SH SECURITY
+Version 1 provides no TLS and no RTSP or HTTP/ONVIF authentication.
+Bind to a trusted LAN interface or VPN address and restrict access to
+.B rtsp_port
+and
+.B http_port
+with a firewall.
+Run as an unprivileged user (for example
+.BR v380 )
+with the hardened systemd unit installed to
+.IR /usr/lib/systemd/system/v380-restreamer.service .
+.SH FILES
+.TP
+.I /etc/v380-restreamer/v380.conf
+Default configuration path used by the systemd service unit.
+.TP
+.I /usr/lib/systemd/system/v380-restreamer.service
+Hardened systemd unit file.
+.TP
+.I /usr/share/doc/v380-restreamer/v380-restreamer.conf.example
+Annotated example configuration file.
+.SH EXAMPLES
+Validate a configuration file without touching the network:
+.PP
+.RS
+.EX
+v380-restreamer --config /etc/v380-restreamer/v380.conf --check
+.EE
+.RE
+.PP
+Run in the foreground with debug logging:
+.PP
+.RS
+.EX
+v380-restreamer --config /etc/v380-restreamer/v380.conf --log-level debug
+.EE
+.RE
+.SH SEE ALSO
+.BR systemd.service (5),
+.BR systemd.exec (5)
+.SH LICENSE
+GPL-2.0-only.

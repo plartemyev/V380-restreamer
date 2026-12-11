@@ -1,0 +1,65 @@
+# Security Policy
+
+## Reporting a vulnerability
+
+Do **not** open a public GitHub issue for a security vulnerability involving
+credentials, memory safety, parser DoS, or remote code execution.
+
+Report security issues privately via GitHub Private Vulnerability Reporting
+(Security -> Advisories -> "Report a vulnerability" on the repository) or by
+contacting the maintainer directly (see the commit history for the maintainer's
+address). Include:
+
+- affected version or commit hash;
+- reproduction steps, configuration, or minimal input payload (with no real
+  camera credentials, IPs, or captures);
+- observed impact and any suggested mitigation.
+
+You can expect an acknowledgement and coordination on a fix before public
+disclosure.
+
+## Supported versions
+
+| Version | Security support |
+|---|---|
+| `main` (pre-1.0 development) | Active |
+| `v1.0.x` (planned) | Active once released |
+
+## Threat model and v1 boundaries
+
+V380 Restreamer is designed for a **trusted LAN or VPN** (such as WireGuard)
+between the camera subnet and an NVR (Frigate, Home Assistant, VLC, ffmpeg):
+
+- **No TLS, no RTSP auth, and no HTTP/ONVIF auth in v1.** Never expose
+  `rtsp_port` or `http_port` to the public Internet or an untrusted network.
+  Bind `[server] bind` to a LAN/VPN interface and enforce firewall rules.
+- **Legacy camera transport.** V380 cameras on TCP 8800 use an unauthenticated
+  plaintext/AES-128-ECB protocol dictated by the camera firmware. Keep camera
+  traffic on an isolated VLAN or trusted LAN.
+- **No DNS and no cloud.** Camera addresses and bind addresses are IPv4
+  literals only; the service makes no outbound Internet or vendor-cloud
+  connections.
+- **Credentials.** Passwords are never accepted on the command line or inline
+  in `v380.conf`. Each `password_file` must be a regular file (FIFOs and device
+  nodes are rejected without blocking) with no group or other permission bits
+  (e.g. `0600` or `0400`), 1..48 bytes, single line, no NUL bytes. Password
+  buffers, random keys, tickets, and session values are zeroized with C23
+  `memset_explicit` after use and are never logged.
+- **Bounded parsers and queues.** Every network parser enforces explicit size
+  and iteration bounds (no VLAs, no `alloca`, no recursion, no dynamic memory
+  allocation after startup initialization):
+  - Config: max 4096 lines, 1024 bytes/line, 16 cameras.
+  - Camera frames: max 4096 fragments, 64 KiB/fragment, 8 MiB assembled frame,
+    1 KiB audio frame, 2 s assembly timeout.
+  - RTSP: max 64 clients, 32 per IP, 8 KiB head, 64 headers, 64 KiB body,
+    200 requests/10 s rate limit, 60 s idle timeout, 9 MiB video queue + 20
+    packet audio ring per client over a 64 MiB shared chunk pool.
+  - HTTP/ONVIF: max 32 clients, 4 KiB request line, 8 KiB headers, 64 KiB body,
+    no chunked `Transfer-Encoding`, 10 s timeout; XML tokenizer caps depth at
+    32, element/attribute names at 128 bytes, attributes at 16, text at 4 KiB,
+    and rejects all DTD/ENTITY declarations and unknown entity references.
+  - PTZ: gated on camera cmd 1168 capability byte 67, depth-8 queue, 5 cmd/s
+    sliding-window rate limit, 500 ms default auto-stop.
+- **Privilege separation.** Run as an unprivileged `v380` user with no root
+  privileges and no Linux capabilities, under the hardened systemd unit
+  (`packaging/systemd/v380-restreamer.service`). See `docs/DEPLOYMENT.md`.

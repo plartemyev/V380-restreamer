@@ -780,6 +780,36 @@ static int camera_audio(void)
     return 0;
 }
 
+static int parse_mem_api(void)
+{
+    static const char text[] =
+        "[server]\n"
+        "bind = 127.0.0.1\n"
+        "rtsp_port = 9554\n"
+        "http_port = 9080\n"
+        "[camera front]\n"
+        "id = 42\n"
+        "ip = 192.0.2.10\n"
+        "streams = sd\n"
+        "password_file = /nonexistent/unused-in-mem-mode.password\n";
+    v380_config cfg;
+    char err[V380_CONFIG_ERROR_MAX];
+    CHECK(v380_config_parse_mem(text, strlen(text), "mem-pw\r\n", 8u, &cfg,
+                                err, sizeof(err)) == V380_CONFIG_OK);
+    CHECK(cfg.camera_count == 1u);
+    CHECK(strcmp(cfg.cameras[0].password, "mem-pw") == 0);
+    v380_config_zero(&cfg);
+
+    /* Rejects empty password and NUL byte in config buffer. */
+    CHECK(v380_config_parse_mem(text, strlen(text), "\n", 1u, &cfg, err,
+                                sizeof(err)) == V380_CONFIG_E_PASSWORD);
+    static const char nul_cfg[] = "[server]\n\0bind = 127.0.0.1\n";
+    CHECK(v380_config_parse_mem(nul_cfg, sizeof(nul_cfg) - 1u, "pw\n", 3u,
+                                &cfg, err, sizeof(err)) ==
+          V380_CONFIG_E_SYNTAX);
+    return 0;
+}
+
 int main(void)
 {
     RUN(ok_full);
@@ -804,6 +834,7 @@ int main(void)
     RUN(err_equal_ports);
     RUN(camera_port);
     RUN(camera_audio);
+    RUN(parse_mem_api);
     RUN(error_names);
     (void)unlink(CFG_PATH);
     (void)unlink(PW_PATH);

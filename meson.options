@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-2.0-only
+option(
+  'systemd_unit_dir',
+  type: 'string',
+  value: '',
+  description: 'Directory for installing systemd system unit files (auto-detected if empty)',
+)

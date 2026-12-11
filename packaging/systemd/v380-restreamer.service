@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[Unit]
+Description=V380 LAN restreamer
+Documentation=man:v380-restreamer(1)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=v380
+Group=v380
+ExecStart=/usr/bin/v380-restreamer --config /etc/v380-restreamer/v380.conf
+Restart=always
+RestartSec=5
+TimeoutStopSec=10
+KillSignal=SIGTERM
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallFilter=@system-service
+UMask=0077
+# Optional credential delivery (point password_file at /run/credentials/...):
+# LoadCredential=camera-front:/etc/v380-restreamer/front.password
+
+[Install]
+WantedBy=multi-user.target

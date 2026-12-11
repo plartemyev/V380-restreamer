@@ -26,8 +26,11 @@ soak run remains pending), and M7 (nonblocking HTTP/1.1 server for `/healthz`,
 `/readyz`, Prometheus `/metrics`, bounded iterative XML tokenizer rejecting
 DTD/entities, ONVIF SOAP 1.2 Device/Media/PTZ endpoints consistent with SDP
 audio and cmd 1168 PTZ capabilities, rate-limited depth-8 PTZ queue with
-500 ms auto-stop, and the libFuzzer XML/HTTP harnesses) are implemented; M8
-(hardening and packaging) is next.
+500 ms auto-stop, and the libFuzzer XML/HTTP harnesses), and M8 (the
+in-memory `fuzz_config` harness completing all six fuzzers, `scan-build`,
+hardened systemd unit verified under `systemd-run`, man page, `SECURITY.md`,
+`docs/DEPLOYMENT.md`, and Meson install rules) are implemented; M9
+(real-camera acceptance and `v1.0.0`) is next.
 This document defines the clean-room implementation plan for a pure C23
 Linux service that talks to V380 cameras over the LAN and republishes
 their streams over RTSP/ONVIF without any cloud dependency.
@@ -215,13 +218,13 @@ Dependency policy:
 ```
 
 Source files are added per milestone; the layout is fixed early to prevent
-architectural drift. As implemented through M7, the camera stream state
+architectural drift. As implemented through M8, the camera stream state
 machine lives in `src/camera.c` (with PTZ framing/queueing in `src/ptz.c` and
 no `src/stream.c`), the shared helpers are `src/util.c` with
 `include/v380/endian.h` (no `src/util/` directory), the RTSP code is in
-`src/rtsp/`, and the HTTP/ONVIF/XML code is in `src/http/`; the
-`packaging/systemd/`, `man/`, and `docs/DEPLOYMENT.md` entries remain M8
-deliverables.
+`src/rtsp/`, the HTTP/ONVIF/XML code is in `src/http/`, and packaging/docs
+include `packaging/systemd/v380-restreamer.service`, `man/v380-restreamer.1`,
+`docs/DEPLOYMENT.md`, and `SECURITY.md`.
 
 ---
 
@@ -911,8 +914,7 @@ v380-restreamer --help
   and size; no DTD/entities.
 - Rate-limit connections and PTZ commands; limit clients per IP.
 - No TLS in v1; deploy on a trusted LAN or a WireGuard tunnel.
-- Report vulnerabilities privately per `SECURITY.md` (to be added before the
-  first release).
+- Report vulnerabilities privately per `SECURITY.md`.
 
 ---
 
@@ -1381,6 +1383,18 @@ clean neighbours are not.
 - Fuzzers, clang-tidy/scan-build, systemd unit, config example, man page,
   security docs, install rules.
 - Exit: no sanitizer/fuzz findings in CI; systemd sandbox starts; docs complete.
+- Done. Added the in-memory `v380_config_parse_mem()` entry point and
+  `fuzz_config` harness (`tests/fuzz/fuzz_config.c` + `corpus_config/`),
+  completing all six libFuzzer harnesses (`frame`, `audio`, `rtsp`, `xml`,
+  `http`, `config`) in Meson and CI; added
+  `packaging/systemd/v380-restreamer.service`, `man/v380-restreamer.1`,
+  `meson.options`, and Meson install rules (binary, man page, example config,
+  and systemd unit with staged install check in CI); published `SECURITY.md`
+  and `docs/DEPLOYMENT.md`. Verified `groff -man -ww` (zero warnings), staged
+  `DESTDIR` install, `systemd-analyze verify`, live execution inside a
+  `systemd-run --user` sandbox with the unit's hardening directives,
+  `scan-build`, `gcov` coverage, `cppcheck`, `clang-tidy`, Power-of-Ten
+  `rules`, Valgrind, ASan/UBSan, GCC, and Clang (+ all 6 fuzzers).
 
 ### M9 - Real-camera acceptance and v1.0
 

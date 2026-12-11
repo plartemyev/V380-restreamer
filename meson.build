@@ -51,3 +51,23 @@ endif
 
 subdir('src')
 subdir('tests')
+
+# Packaging and install rules (PLAN.md sections 4, 19 M8, and 21).
+install_man('man/v380-restreamer.1')
+install_data(
+  'packaging/v380-restreamer.conf.example',
+  install_dir: get_option('datadir') / 'doc' / 'v380-restreamer',
+)
+systemd_unit_dir = get_option('systemd_unit_dir')
+if systemd_unit_dir == ''
+  systemd_dep = dependency('systemd', required: false)
+  if systemd_dep.found()
+    systemd_unit_dir = systemd_dep.get_variable(pkgconfig: 'systemdsystemunitdir')
+  else
+    systemd_unit_dir = get_option('prefix') / 'lib' / 'systemd' / 'system'
+  endif
+endif
+install_data(
+  'packaging/systemd/v380-restreamer.service',
+  install_dir: systemd_unit_dir,
+)

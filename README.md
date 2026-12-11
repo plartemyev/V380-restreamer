@@ -7,12 +7,14 @@ without using the vendor cloud.
 
 ## Status
 
-Under development. Milestones **M0** through **M7** are implemented (with the
+Under development. Milestones **M0** through **M8** are implemented (with the
 unattended 24 h mock soak harness ready in `tests/integration/soak_mock.sh`):
 config, logging, the epoll reactor, authentication (cmd 1167/1168), prelogin
 (cmd 377/477), media login (cmd 301/401 with the optional 6-byte zero ack),
 the cmd 303 stream start, the frame and audio layers, the RTSP server,
-multi-camera/parallel-stream operation, and the HTTP/ONVIF/PTZ endpoints.
+multi-camera/parallel-stream operation, the HTTP/ONVIF/PTZ endpoints, and
+hardening/packaging (all six libFuzzer harnesses, systemd sandbox unit, man
+page, `SECURITY.md`, `docs/DEPLOYMENT.md`, and Meson install rules).
 Multiple cameras and parallel SD+HD streams run independently under either
 `stream_mode = always` (every configured stream connects at startup) or
 `stream_mode = on_demand` (default: streams stay `IDLE` until an RTSP
@@ -43,13 +45,12 @@ ONVIF SOAP 1.2 Device/Media/PTZ endpoints (`/onvif/device_service`,
 tokenizer that rejects DTD/entity declarations and a rate-limited (5 cmd/s,
 depth 8, 500 ms auto-stop) PTZ queue gated by cmd 1168 PTZ capability.
 Cumulative per-stream and server counters are logged every 30 s and on clean
-shutdown. Malformed fragments, audio frames, XML, and HTTP/RTSP requests are
-dropped and resynchronized; clang libFuzzer harnesses in `tests/fuzz` cover the
-frame, audio, RTSP, XML, and HTTP parsers.
+shutdown. Malformed fragments, audio frames, XML, config files, and HTTP/RTSP
+requests are dropped and resynchronized; clang libFuzzer harnesses in
+`tests/fuzz` cover the frame, audio, RTSP, XML, HTTP, and config parsers.
 
-Next: M8 (hardening and packaging: systemd unit, man page, security/deployment
-docs, install rules) plus the unattended 24 h run of
-`tests/integration/soak_mock.sh`.
+Next: M9 (real-camera acceptance testing and `v1.0.0` release) plus the
+unattended 24 h run of `tests/integration/soak_mock.sh`.
 See `PLAN.md` for the milestone plan and section 16.1 for the coding rules.
 
 ## Streams
@@ -97,7 +98,10 @@ MJPEG, a web UI, and full ONVIF conformance.
 - [PLAN.md](PLAN.md) - architecture, milestones, testing, risks
 - [docs/PROTOCOL.md](docs/PROTOCOL.md) - clean-room LAN wire specification
 - [docs/CONFIGURATION.md](docs/CONFIGURATION.md) - config format and CLI
+- [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) - installation, systemd sandboxing, firewall, NVR setup
+- [SECURITY.md](SECURITY.md) - threat model and private vulnerability reporting
 - [CONTRIBUTING.md](CONTRIBUTING.md) - clean-room and coding rules
+- [man/v380-restreamer.1](man/v380-restreamer.1) - manual page
 
 ## Building
 
@@ -154,9 +158,10 @@ The fuzzers are built when the compiler is clang (GCC has no libFuzzer
 runtime): `fuzz_frame` for the fragment parser, `fuzz_audio` for the audio
 decoder and PCMA packetizer, `fuzz_rtsp` for the RTSP request, URL, SDP, and
 RTP packetization code, `fuzz_xml` for the bounded XML tokenizer and ONVIF
-SOAP dispatcher, and `fuzz_http` for the HTTP/1.1 request parser. They run as
-the `fuzz` suite for 15 seconds each; `FUZZ_SECONDS` lengthens the run, and CI
-uses a dedicated job that fuzzes each parser for ten minutes.
+SOAP dispatcher, `fuzz_http` for the HTTP/1.1 request parser, and `fuzz_config`
+for the INI configuration and password-file parser. They run as the `fuzz`
+suite for 15 seconds each; `FUZZ_SECONDS` lengthens the run, and CI uses a
+dedicated job that fuzzes each parser for ten minutes.
 
 ```bash
 CC=clang meson setup build-clang

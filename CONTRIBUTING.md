@@ -106,9 +106,8 @@ scans, no packet bursts, and short sessions only.
 ## Security
 
 Do not open a public issue for a vulnerability involving credentials, memory
-safety, or remote code execution. Use the repository's private security
-reporting channel once `SECURITY.md` is published. Until then, contact the
-maintainer directly.
+safety, or remote code execution. Follow the private reporting process in
+`SECURITY.md`.
 
 ## Scope
 

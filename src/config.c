@@ -57,6 +57,9 @@ typedef struct {
     bool cam_set_password_file;
     bool cam_set_streams;
     bool cam_set_audio;
+    bool mem_mode;
+    const char *pw_buf;
+    size_t pw_len;
 } parser_ctx;
 
 typedef enum {
@@ -454,15 +457,21 @@ static v380_config_err apply_password_file(parser_ctx *p, const char *val,
     }
     (void)memcpy(pbuf, val, vlen);
     pbuf[vlen] = '\0';
-    int fd = open_password_file(p, pbuf, line);
-    if (fd < 0) {
-        return V380_CONFIG_E_PASSWORD;
-    }
     size_t plen = 0;
-    v380_config_err rc =
-        read_password(p, fd, line, p->cam->password, sizeof(p->cam->password),
-                      &plen);
-    close_best_effort(fd);
+    v380_config_err rc;
+    if (p->mem_mode) {
+        rc = decode_password(p, (p->pw_buf != NULL) ? p->pw_buf : "", p->pw_len,
+                             line, p->cam->password, sizeof(p->cam->password),
+                             &plen);
+    } else {
+        int fd = open_password_file(p, pbuf, line);
+        if (fd < 0) {
+            return V380_CONFIG_E_PASSWORD;
+        }
+        rc = read_password(p, fd, line, p->cam->password,
+                           sizeof(p->cam->password), &plen);
+        close_best_effort(fd);
+    }
     if (rc != V380_CONFIG_OK) {
         return rc;
     }
@@ -1182,6 +1191,112 @@ v380_config_err v380_config_load(const char *path, v380_config *cfg, char *err,
         v380_config_zero(cfg);
         return V380_CONFIG_E_READ;
     }
+    if (rc == V380_CONFIG_OK) {
+        rc = validate_config(&p);
+    }
+    if (rc != V380_CONFIG_OK) {
+        v380_config_zero(cfg);
+    }
+    return rc;
+}
+
+/* Reads one line from an in-memory buffer with the exact length, NUL, and
+ * CRLF rules used by read_line(). */
+static line_status read_mem_line(const char *src, size_t total, size_t *pos,
+                                 char *buf, size_t cap, size_t *out_len)
+{
+    if (!V380_ASSERT((src != NULL) || (total == 0u)) ||
+        !V380_ASSERT(pos != NULL) || !V380_ASSERT(buf != NULL) ||
+        !V380_ASSERT(out_len != NULL)) {
+        return V380_LSTAT_IO;
+    }
+    if (*pos >= total) {
+        return V380_LSTAT_EOF;
+    }
+    size_t len = 0u;
+    for (; (*pos < total) && (len <= cap); len++) {
+        char c = src[(*pos)++];
+        if (c == '\n') {
+            break;
+        }
+        if (c == '\0') {
+            return V380_LSTAT_NUL;
+        }
+        if (len == cap) {
+            return V380_LSTAT_LONG;
+        }
+        buf[len] = c;
+    }
+    if ((len > 0u) && (buf[len - 1u] == '\r')) {
+        len--;
+    }
+    *out_len = len;
+    return V380_LSTAT_OK;
+}
+
+static v380_config_err parse_mem(parser_ctx *p, const char *buf, size_t len)
+{
+    if (!V380_ASSERT(p != NULL) || !V380_ASSERT((buf != NULL) || (len == 0u))) {
+        return V380_CONFIG_E_READ;
+    }
+    char line[V380_CONFIG_LINE_MAX];
+    size_t pos = 0u;
+    for (unsigned lineno = 1u; lineno <= V380_CONFIG_MAX_LINES + 1u; lineno++) {
+        size_t llen = 0u;
+        line_status st =
+            read_mem_line(buf, len, &pos, line, sizeof(line), &llen);
+        if (st == V380_LSTAT_EOF) {
+            return V380_CONFIG_OK;
+        }
+        if (lineno > V380_CONFIG_MAX_LINES) {
+            set_err(p, 0, "config file has too many lines");
+            return V380_CONFIG_E_LIMIT;
+        }
+        if (st == V380_LSTAT_LONG) {
+            set_err(p, lineno, "line too long");
+            return V380_CONFIG_E_SYNTAX;
+        }
+        if (st == V380_LSTAT_NUL) {
+            set_err(p, lineno, "NUL byte in config file");
+            return V380_CONFIG_E_SYNTAX;
+        }
+        v380_config_err rc = parse_line(p, line, llen, lineno);
+        if (rc != V380_CONFIG_OK) {
+            return rc;
+        }
+    }
+    return V380_CONFIG_E_LIMIT;
+}
+
+v380_config_err v380_config_parse_mem(const char *buf, size_t len,
+                                      const char *pw_buf, size_t pw_len,
+                                      v380_config *cfg, char *err,
+                                      size_t errlen)
+{
+    if (!V380_ASSERT(cfg != NULL)) {
+        return V380_CONFIG_E_READ;
+    }
+    if (!V380_ASSERT((buf != NULL) || (len == 0u)) ||
+        !V380_ASSERT((pw_buf != NULL) || (pw_len == 0u)) ||
+        !V380_ASSERT((err == NULL) || (errlen > 0u))) {
+        v380_config_zero(cfg);
+        return V380_CONFIG_E_READ;
+    }
+    v380_config_zero(cfg);
+    if ((err != NULL) && (errlen > 0u)) {
+        err[0] = '\0';
+    }
+    parser_ctx p;
+    (void)memset(&p, 0, sizeof(p));
+    p.path = "<memory>";
+    p.err = err;
+    p.errlen = errlen;
+    p.cfg = cfg;
+    p.mem_mode = true;
+    p.pw_buf = pw_buf;
+    p.pw_len = pw_len;
+    init_defaults(cfg);
+    v380_config_err rc = parse_mem(&p, buf, len);
     if (rc == V380_CONFIG_OK) {
         rc = validate_config(&p);
     }

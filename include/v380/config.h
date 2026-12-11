@@ -88,6 +88,14 @@ typedef struct {
                                                v380_config *cfg, char *err,
                                                size_t errlen);
 
+/* Parses and validates a configuration directly from a memory buffer without
+ * touching the filesystem: password_file syntax and bounds are validated and
+ * pw_buf[0..pw_len) is decoded through the same password-file rules. Used by
+ * unit tests and fuzz_config so fuzzing never opens arbitrary paths. */
+[[nodiscard]] v380_config_err v380_config_parse_mem(
+    const char *buf, size_t len, const char *pw_buf, size_t pw_len,
+    v380_config *cfg, char *err, size_t errlen);
+
 /* Zeroizes the whole structure, including password material. */
 void v380_config_zero(v380_config *cfg);
 

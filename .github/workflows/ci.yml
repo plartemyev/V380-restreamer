@@ -40,6 +40,8 @@ jobs:
         run: meson compile -C build
       - name: Test
         run: meson test -C build --print-errorlogs
+      - name: Staged install check
+        run: DESTDIR="$PWD/tmp/stage" meson install -C build --no-rebuild
 
   valgrind:
     name: valgrind (unit)
@@ -118,7 +120,7 @@ jobs:
         run: meson test -C build-asan --print-errorlogs
 
   fuzz:
-    name: fuzz (frame, audio, RTSP, XML, and HTTP parsers, clang)
+    name: fuzz (frame, audio, RTSP, XML, HTTP, and config parsers, clang)
     runs-on: ubuntu-24.04
     container: archlinux:latest
     timeout-minutes: 25
@@ -133,8 +135,8 @@ jobs:
       - name: Setup
         run: meson setup build-fuzz -Dwerror=true
       - name: Compile
-        run: meson compile -C build-fuzz fuzz_frame fuzz_audio fuzz_rtsp fuzz_xml fuzz_http
-      # All five harnesses run in parallel, ten minutes each (FUZZ_SECONDS);
+        run: meson compile -C build-fuzz fuzz_frame fuzz_audio fuzz_rtsp fuzz_xml fuzz_http fuzz_config
+      # All six harnesses run in parallel, ten minutes each (FUZZ_SECONDS);
       # the Meson test timeout exceeds that (tests/fuzz/meson.build).
       - name: Fuzz the parsers
         env:

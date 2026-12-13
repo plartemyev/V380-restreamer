@@ -482,14 +482,15 @@ PTZ commands are 16-byte frames sent on the live media TCP stream:
 
 | Command | Bytes |
 |---|---|
-| right | `aa 00 00 00 e8 03 e8 03 e9 03 e8 03 00 00 01 00` |
-| left | `aa 00 00 00 e8 03 e8 03 ea 03 e8 03 00 00 01 00` |
+| right | `aa 00 00 00 e8 03 e8 03 ea 03 e8 03 00 00 01 00` |
+| left | `aa 00 00 00 e8 03 e8 03 e9 03 e8 03 00 00 01 00` |
 | up | `aa 00 00 00 e8 03 e8 03 e8 03 eb 03 00 00 01 00` |
 | down | `aa 00 00 00 e8 03 e8 03 e8 03 ec 03 00 00 01 00` |
 | stop | `aa 00 00 00 e8 03 e8 03 e8 03 e8 03 00 00 01 00` |
 
 Send a direction command, wait for the movement interval, then send stop. Right
-is `0xe9` and left is `0xea`; earlier notes had these two reversed. Do not assume
+is `0xea` and left is `0xe9` (verified visually against the real v31 camera on
+2026-12-13). Do not assume
 all cameras have motors; capability byte 67 and the PTZ type byte decide whether
 ONVIF PTZ is advertised. Zoom is not specified in this document.
 

@@ -55,6 +55,39 @@ first.
   `stream`/`heavy` modes the mock also prints `audio_cmd on|off` for the
   sound/audio-enable command that follows cmd 303.
 
+## Real-camera acceptance runs
+
+- They happen on the THINKCENTRE (`ssh ansible@172.16.0.24`, the production
+  deployment): the service runs from the arch package built from this repo
+  (`tmp/pkg`, `arch-meson` + makepkg; verify a remote binary with its GNU
+  build-id against a fresh build, not the checksum - makepkg's strip/objcopy
+  changes it). It listens on **8556** (`/etc/v380-restreamer/v380.conf`,
+  readable with `sudo -n`, which works); 8554/8555 are docker-proxy in
+  front of the Frigate NVR, which keeps its own clients on the camera.
+  Camera `barn` is 172.16.0.41 on WiFi and drops its link roughly every
+  half hour; each drop tears the RTSP TCP sessions down.
+- Run kit: `tmp/accept/accept-run.sh` + `rtspau.py` (copies in
+  `/home/ansible/accept`), soak kit in `/home/ansible/soak`
+  (`SOAK_SECONDS=86400 sh soak_mock.sh /usr/bin/v380-restreamer
+  ./mock_camera ./rtsp_probe`). Detach remote jobs with redirections on the
+  `setsid` level and nothing after the `&` inside the ssh command - a
+  trailing `echo` or a leading `cd &&` list keeps the channel open and
+  hangs the call.
+- Reduce recordings where they live (`ffprobe` remotely); pull only
+  reductions and the `rtspau` dumps.
+- `rtspau.py` quirks: its `seq` column is broken (`u32(pkt,2)&0xFFFF`
+  reads timestamp bits - never use it; sequence continuity is
+  rtsp_probe's job); arrival is CLOCK_REALTIME **ns** (the docstring says
+  us); one line per RTP packet, so fragments repeat the AU stamp - dedupe
+  adjacent equal stamps for AU-level intervals; audio runs on its own
+  8 kHz clock (delta 160 = 20 ms). Check the 5 ms capture lattice on
+  interval **deltas**, not absolute stamps (the anchor phase is
+  arbitrary). Between reconnects the camera's video stamps run 1.69 ms/s
+  ahead-phase drift against audio's - a stamp-grid quantization bias of
+  the camera, invisible to clients because the sender reports pin both
+  tracks to NTP; the trustworthy A/V sync metrics are the SR mapping
+  spread and the recording's A/V duration match.
+
 ## RTP timeline
 
 - `v380_rtp_timeline` (src/rtsp/rtp.c) places every unit by the

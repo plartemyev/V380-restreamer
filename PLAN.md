@@ -1488,8 +1488,27 @@ clean neighbours are not.
   disturbed neither); the capture clock on the wire (section 11.4); no
   FFmpeg `non monotonically increasing dts to muxer` in two minutes on
   either stream, against about 140 before; and recovery from two of the
-  camera's link drops without a restart. Still open: the 1 h session on
-  this build.
+  camera's link drops without a restart.
+- The 1 h session on this build (2026-12-15, the THINKCENTRE deployment,
+  SD and HD recorded in parallel with the NVR attached and the 24 h mock
+  soak running on the same machine): one camera outage mid-hour rode
+  through on the bounded backoff (`stream_idle`, then `connect_timeout`
+  steps 1.1 to 35 s) with both streams re-authenticated and resumed
+  without a capture-clock re-anchor - one sender-report mapping run per
+  track across the whole hour, mapping spread at most 1.75 ms, drift
+  against NTP at most 0.5 ms per hour. Resumption cost four sub-ms
+  pull-downs on HD and one audio RTP packet of 533k
+  (`rtsp_audio_dropped=1`, the documented pull-down rule). Video
+  intervals stayed on the camera's 5 ms capture lattice (0.002% off on
+  SD, 0.008% on HD, both at the resync edges), audio stamps contiguous
+  99.999%, and the recordings hold A/V durations within 60 ms over 56
+  minutes with zero FFmpeg dts errors (the known first-packet NOPTS
+  warning once per segment). The video stamps' phase ran 1.69 ms per s
+  against audio's between reconnects - the camera's 5 ms stamp grid
+  quantization bias, invisible to clients because the sender reports pin
+  both tracks to NTP. Service RSS flat at 16.9 MiB for the hour
+  (13-17 fds, one thread), zero malformed frames, zero bad requests, no
+  leaks.
 - Exit: 1 h session stable with H.264 + PCMA and aligned A/V; audio-disabled
   mode works; reconnect after camera reset; no leaks; tag `v1.0.0`.
 

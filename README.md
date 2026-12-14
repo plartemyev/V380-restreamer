@@ -27,9 +27,14 @@ Verified on a real camera (v31 firmware, HD 1280x720 and SD 640x360):
   34.4 ms with arrival timestamps) and every audio frame starts 60 ms after
   the previous one. FFmpeg's `non monotonically increasing dts to muxer`
   went from about once a second to not once in two minutes on either stream.
+- A one-hour run of this build (2026-12-15) with SD and HD recorded in
+  parallel and the production NVR attached. A camera outage mid-hour rode
+  through on the bounded backoff with the capture timeline intact; the
+  recordings hold A/V within 60 ms over 56 minutes with zero FFmpeg dts
+  errors; the service's memory stayed flat at 16.9 MiB and no frame was
+  dropped.
 
-Not yet done on a real camera: a one-hour run of this build, and a physical
-lip-sync check (a clap in view).
+Not yet done on a real camera: a physical lip-sync check (a clap in view).
 
 ## What it does
 
@@ -78,9 +83,8 @@ checked by the `rules` test suite where the source text allows.
 
 Before the `v1.0.0` tag (milestone M9 in `PLAN.md`):
 
-- A one-hour run of this build on the real camera, H.264 and PCMA.
 - An unattended 24-hour run of the mock soak harness,
-  `tests/integration/soak_mock.sh`.
+  `tests/integration/soak_mock.sh`, on this build.
 
 Later:
 

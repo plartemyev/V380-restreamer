@@ -80,6 +80,68 @@ uint32_t v380_rtp_ts_from_us(uint64_t us);
  * (wraps mod 2^32). */
 uint32_t v380_rtp_audio_ts_from_us(uint64_t us, uint32_t packet);
 
+/* --- capture-clock timeline (PLAN.md section 11.4) -------------------------
+ *
+ * Every camera frame carries its capture instant in the media header. The
+ * RTP timestamps of a stream are that capture clock carried onto the
+ * service's publish clock: delivery jitter and the stalls of the link stay
+ * out of the stream, and audio and video keep the relation the camera gave
+ * them. The first unit published anchors the two clocks. The capture clock
+ * is corrected when it steps and abandoned for the session when it cannot be
+ * trusted; the publish clock then stamps the units, as it did before M9. */
+
+/* The timeline may lead the publish clock by at most this much: a unit
+ * that arrives sooner after its capture than the anchor unit did pulls it
+ * down. A leading timeline makes a client that schedules by sender reports
+ * hold every unit. */
+#define V380_RTP_TL_LEAD_US 100000u
+/* Trailing the publish clock costs nothing while the units catch up (a
+ * stall); a timeline that trails by more than this for V380_RTP_TL_LAG_UNITS
+ * video units without catching up is re-anchored (a link that got slower). */
+#define V380_RTP_TL_LAG_US 1000000u
+#define V380_RTP_TL_LAG_UNITS 5u
+/* A capture interval that exceeds the publish interval by more than this
+ * between two units of a track is a step of the capture clock. */
+#define V380_RTP_TL_WILD_US 500000u
+/* Consecutive units with an unusable capture interval that abandon it. */
+#define V380_RTP_TL_SUSPECT 8u
+
+typedef struct {
+    int64_t anchor;        /* publish clock us minus capture clock us */
+    int64_t capture_us[2]; /* capture clock us of the last unit, video, audio */
+    uint64_t now_us[2];    /* publish clock us of the same units */
+    int64_t last_lead; /* lead of the last video unit over the publish clock */
+    uint32_t video_last; /* RTP timestamp of the last video unit */
+    uint32_t audio_next; /* RTP timestamp where the next audio frame starts */
+    uint32_t audio_skip; /* 8 kHz ticks a pull-down takes out of the audio */
+    uint8_t suspect;     /* consecutive units with an unusable interval */
+    uint8_t lagging;     /* trailing video units that are not catching up */
+    bool have[2];        /* capture_us and now_us hold a unit of the track */
+    bool anchored;
+    bool broken;      /* the capture clock was abandoned this session */
+    bool reported;    /* its abandonment was logged */
+    bool video_valid; /* video_last names a published unit */
+    bool audio_valid; /* audio_next is placed */
+} v380_rtp_timeline;
+
+/* Forgets the anchor and any verdict on the capture clock: a camera stream
+ * that went down starts a new timeline when it returns. */
+void v380_rtp_timeline_reset(v380_rtp_timeline *tl);
+
+/* RTP timestamp (90 kHz) of a video unit the camera stamped capture_ms
+ * (Unix milliseconds, its media header), published at now_us (publish
+ * clock, monotonic microseconds). */
+uint32_t v380_rtp_timeline_video(v380_rtp_timeline *tl, uint64_t capture_ms,
+                                 uint64_t now_us);
+
+/* Places an audio frame of packets 20 ms packets stamped capture_ms on the
+ * same timeline: *start receives the RTP timestamp (8 kHz) of its first
+ * packet and the result is true. False when the frame belongs before audio
+ * already sent, after the timeline was pulled down: the caller drops it. */
+[[nodiscard]] bool v380_rtp_timeline_audio(v380_rtp_timeline *tl,
+                                           uint64_t capture_ms, uint64_t now_us,
+                                           uint32_t packets, uint32_t *start);
+
 /* Interleaved frame length and channel of a four-byte prefix. */
 static inline uint16_t v380_rtp_frame_len(const uint8_t *prefix)
 {

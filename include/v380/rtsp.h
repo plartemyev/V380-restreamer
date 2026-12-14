@@ -122,7 +122,6 @@ typedef struct {
     struct sockaddr_in rtcp_peer; /* UDP RTCP target */
     uint32_t ssrc;    /* RTP identity; random per session and track */
     uint32_t seq;     /* sequence number of the next packet */
-    uint32_t last_ts; /* RTP timestamp of the last queued media unit */
     int rtp_fd;       /* UDP RTP socket (send only), or -1 */
     int rtcp_fd;      /* UDP RTCP socket, or -1 */
     int rtcp_watch;   /* watcher slot of rtcp_fd, or -1 */
@@ -208,7 +207,9 @@ typedef struct {
     uint64_t video_packets; /* RTP video packets queued for subscribers */
     uint64_t video_dropped; /* video frames dropped under backpressure */
     uint64_t audio_packets; /* RTP audio packets queued for subscribers */
-    uint64_t audio_dropped; /* audio frames dropped under backpressure */
+    /* Audio frames dropped: under backpressure, or once per stream when
+     * the RTP timeline places a frame before audio already sent. */
+    uint64_t audio_dropped;
 } v380_rtsp_stream_stats;
 
 /* Cumulative RTSP server counters (PLAN.md section 15, M6/M7). */
@@ -233,13 +234,9 @@ typedef struct {
     uint8_t *pool; /* V380_RTSP_POOL_CHUNKS x V380_RTSP_CHUNK_SIZE */
     uint16_t free_chunks[V380_RTSP_POOL_CHUNKS];
     size_t free_count;
-    /* RTP timestamp of the latest access unit published per stream. */
-    uint32_t stream_ts[V380_CONFIG_MAX_CAMERAS][V380_STREAM_COUNT];
-    /* Audio: where the latest published frame ended, which is the
-     * timestamp of the next audio packet. A frame never starts before
-     * it, so audio bursts cannot overlap on the timeline. */
-    uint32_t stream_audio_ts[V380_CONFIG_MAX_CAMERAS][V380_STREAM_COUNT];
-    bool stream_audio_valid[V380_CONFIG_MAX_CAMERAS][V380_STREAM_COUNT];
+    /* The RTP timeline of each stream: the camera's capture clock carried
+     * onto the publish clock, shared by both tracks (v380_rtp_timeline). */
+    v380_rtp_timeline timeline[V380_CONFIG_MAX_CAMERAS][V380_STREAM_COUNT];
     v380_rtsp_stats stats;
     v380_rtsp_stream_stats stream_stats[V380_CONFIG_MAX_CAMERAS]
                                        [V380_STREAM_COUNT];
@@ -355,20 +352,26 @@ void v380_rtsp_on_timer(v380_rtsp_server *rs, uint32_t id, v380_loop *loop);
 /* Fans one decrypted, validated video access unit out to the PLAYING
  * subscribers of that camera stream (the frame bus, PLAN.md section
  * 5.1). au is the Annex-B payload without the media header; key_hint is
- * the camera's own I-frame flag. Called from the camera dispatch; never
- * blocks and never allocates. */
+ * the camera's own I-frame flag; capture_ms is the unit's timestamp from
+ * the media header, which places it on the stream's RTP timeline (the
+ * camera's capture clock on the publish clock, v380_rtp_timeline). Called
+ * from the camera dispatch; never blocks and never allocates. */
 void v380_rtsp_publish(v380_rtsp_server *rs, v380_loop *loop, uint32_t camera,
                        v380_stream_kind quality, const uint8_t *au, size_t len,
-                       const v380_h264_info *info, bool key_hint);
+                       const v380_h264_info *info, bool key_hint,
+                       uint64_t capture_ms);
 
 /* Fans one decrypted audio frame (the frame bus for audio) out to the
  * PLAYING subscribers that set up the audio track: pcm holds packets
- * 20 ms G.711 A-law packets, on the same publish clock as the video. Audio
- * has no keyframe gate and goes through the bounded audio queue of each
- * client; a queue that cannot hold the whole frame drops it. */
+ * 20 ms G.711 A-law packets, placed on the same capture-clock timeline as
+ * the video by their media-header timestamp capture_ms. Audio has no
+ * keyframe gate and goes through the bounded audio queue of each client; a
+ * queue that cannot hold the whole frame drops it. A frame that the timeline
+ * places before audio already sent is dropped here for every client. */
 void v380_rtsp_publish_audio(v380_rtsp_server *rs, v380_loop *loop,
                              uint32_t camera, v380_stream_kind quality,
-                             const uint8_t *pcm, size_t packets);
+                             const uint8_t *pcm, size_t packets,
+                             uint64_t capture_ms);
 
 /* A camera stream ended. Every subscriber bound to it keeps its RTSP
  * session, but its video track is unkeyed again (the next keyframe of the

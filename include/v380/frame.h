@@ -125,8 +125,8 @@ typedef struct {
 } v380_media_header;
 
 /* Parses the media header at the start of buf (at least 16 bytes). The
- * camera timestamp is kept for A/V validation and the M9 timestamp
- * decision; RTP timestamps come from the service clock (PLAN.md 11.4). */
+ * camera timestamp is the frame's capture instant: the RTSP timeline
+ * carries it onto the service clock (PLAN.md 11.4). */
 [[nodiscard]] v380_frame_err v380_frame_media_header(const uint8_t *buf,
                                                      size_t len,
                                                      v380_media_header *out);

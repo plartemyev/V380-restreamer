@@ -55,6 +55,19 @@ first.
   `stream`/`heavy` modes the mock also prints `audio_cmd on|off` for the
   sound/audio-enable command that follows cmd 303.
 
+## RTP timeline
+
+- `v380_rtp_timeline` (src/rtsp/rtp.c) places every unit by the
+  media-header stamp it is handed (`capture_ms` on the publish calls). The
+  unit tests stamp units with the wall clock (`capture_ms()` in
+  test_rtsp.c). A burst of video units inside one millisecond repeats a
+  stamp, which the timeline reads as a stuck capture clock: after eight in
+  a row it stamps the stream on the publish clock for that server
+  instance. Publish bursts with distinct stamps when a test must stay on
+  the capture clock.
+- A sender report's RTP timestamp is the track's clock when it was built,
+  the same instant as its NTP time, not the timestamp of the last packet.
+
 ## Intentional state
 
 - `v380_camera_stream::session` (the cmd 1168 session) is intentionally

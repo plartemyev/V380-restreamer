@@ -371,7 +371,7 @@ fragment 0; continuation fragments are raw payload.
 |---:|---:|---|
 | 0 | 4 | frame ID; one global counter shared by audio and video |
 | 4 | 2 | media type: `0x0000` I-frame, `0x0001` P-frame, `0x001a` audio |
-| 6 | 2 | rate hint: video `16` in captures; audio `13..18`; do not depend on it |
+| 6 | 2 | rate hint: 8..20 on the tested unit, most often 14 or 15 for both tracks; do not depend on it |
 | 8 | 8 | timestamp, little-endian, **Unix epoch milliseconds** |
 
 The inner media type mirrors the outer frame type. The frame ID increments by
@@ -379,11 +379,13 @@ one for each media frame across both tracks (a video frame and the following
 audio frame have consecutive IDs). Audio and video use the **same 64-bit
 millisecond clock**; in the capture the first video frame was at
 `...912835` and the next audio frame at `...912860`, 25 ms later. This shared
-clock is what makes A/V sync possible: keep each frame's camera timestamp for
-A/V validation and for the M9 timestamp decision. RTP output timestamps must
-share one clock between audio and video (§8.3): either the camera timestamp
-deltas or the service's publish clock, as long as both tracks use the same
-source.
+clock is what makes A/V sync possible: carry each frame's camera timestamp
+into its RTP timestamp (§8.3). On the tested unit the clock advances in 5 ms
+steps. Video frames are stamped 65-70 ms apart (15 fps by night; the resp401
+FPS field says 20) and never regress. Audio frames are stamped 60 ms apart in
+74% of cases and in 30/90 and 0/120 pairs otherwise, so an audio stamp may
+tie or sit half a frame from its neighbours although the audio itself is
+contiguous.
 
 ### 7.3 Media encryption
 
@@ -476,10 +478,12 @@ around `0x55` and `0xd5`. Do not treat that as a decode failure.
 - Payload type **8**, clock rate **8000**, channels **1**.
 - Repacketise the 480-byte camera frame into three **160-byte (20 ms)** RTP
   packets. Do not send a single 60 ms packet.
-- RTP timestamp: either map the shared camera timestamp with
-  `timestamp_ms * 8` (modulo 2^32), or use the same publish/monotonic clock as
-  video and increment by 160 per packet. Both preserve A/V sync when video uses
-  the same source; an unrelated random base would not.
+- RTP timestamp: the frame's camera timestamp (§7.2) carried onto the
+  service's clock, 160 per packet. Video does the same with its own stamps, so
+  both tracks share one timeline and A/V sync is the camera's. The stamps are
+  not sample-accurate (the 30/90 and 0/120 pairs): start each frame where the
+  previous one ended unless its stamp is more than half a frame later, which
+  means frames are missing.
 - Marker bit is 0 for audio. Sequence number and SSRC are per client and
   independent of the video track.
 - Audio does not wait for a keyframe. On PLAY, start at the next audio frame;

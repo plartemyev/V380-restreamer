@@ -35,22 +35,24 @@ void v380_service_shutdown(void);
 
 /* Frame bus (PLAN.md section 5.1): hands one decrypted, validated video
  * access unit of a camera stream to its RTSP subscribers. au is the
- * Annex-B payload without the media header and key_hint the camera's own
- * I-frame flag. Called by the camera module from its event dispatch;
- * never blocks or allocates, and does nothing while the service is not
- * running. */
-void v380_service_publish_frame(uint32_t camera_index,
-                                v380_stream_kind quality,
+ * Annex-B payload without the media header, key_hint the camera's own
+ * I-frame flag and capture_ms the unit's media-header timestamp, which
+ * places it on the stream's RTP timeline. Called by the camera module from
+ * its event dispatch; never blocks or allocates, and does nothing while the
+ * service is not running. */
+void v380_service_publish_frame(uint32_t camera_index, v380_stream_kind quality,
                                 const uint8_t *au, size_t len,
-                                const v380_h264_info *info, bool key_hint);
+                                const v380_h264_info *info, bool key_hint,
+                                uint64_t capture_ms);
 
 /* Frame bus for audio (M5): hands one decrypted audio frame of a camera
  * stream to its RTSP subscribers. pcm holds packets 20 ms G.711 A-law
- * packets on behalf of the clients that set up the audio track. Same
- * contract as v380_service_publish_frame(). */
-void v380_service_publish_audio(uint32_t camera_index,
-                                v380_stream_kind quality,
-                                const uint8_t *pcm, size_t packets);
+ * packets on behalf of the clients that set up the audio track; capture_ms
+ * is the frame's media-header timestamp. Same contract as
+ * v380_service_publish_frame(). */
+void v380_service_publish_audio(uint32_t camera_index, v380_stream_kind quality,
+                                const uint8_t *pcm, size_t packets,
+                                uint64_t capture_ms);
 
 /* A camera stream went down (the media session ended). The RTSP sessions
  * bound to it stay open, but their video keyframe gate is re-armed and

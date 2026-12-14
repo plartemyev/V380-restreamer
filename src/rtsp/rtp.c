@@ -47,6 +47,190 @@ uint32_t v380_rtp_audio_ts_from_us(uint64_t us, uint32_t packet)
                       ((uint64_t)packet * (uint64_t)V380_AUDIO_PACKET_BYTES));
 }
 
+/* --- capture-clock timeline ------------------------------------------------
+ */
+
+#define V380_RTP_TL_VIDEO 0u
+#define V380_RTP_TL_AUDIO 1u
+/* A trailing unit whose lead grew by less than this over the previous one
+ * is not catching up. */
+#define V380_RTP_TL_CATCH_US 30000u
+/* Microseconds per tick of the audio clock. */
+#define V380_RTP_TL_AUDIO_TICK_US 125u
+
+void v380_rtp_timeline_reset(v380_rtp_timeline *tl)
+{
+    if (!V380_ASSERT(tl != NULL)) {
+        return;
+    }
+    (void)memset(tl, 0, sizeof(*tl));
+}
+
+/* Moves the anchor by shift, the difference between the publish and the
+ * capture interval of two units, so the timeline stays continuous. The
+ * remembered stamp of the other track follows only while it agreed with the
+ * old anchor: a unit that already carried the new capture clock did not. */
+static void timeline_correct(v380_rtp_timeline *tl, unsigned other,
+                             int64_t shift)
+{
+    if (!V380_ASSERT(tl != NULL) || !V380_ASSERT(other <= V380_RTP_TL_AUDIO)) {
+        return;
+    }
+    int64_t anchor = tl->anchor;
+    tl->anchor += shift;
+    bool old_clock =
+        tl->have[other] &&
+        ((tl->capture_us[other] + anchor - (int64_t)tl->now_us[other]) >=
+         -(int64_t)V380_RTP_TL_WILD_US);
+    if (old_clock) {
+        tl->capture_us[other] -= shift;
+    }
+}
+
+/* Publish-clock position of a unit. A capture interval that went backwards,
+ * stood still (video only: audio stamps may tie) or overshot the publish
+ * interval is a step of the capture clock: the anchor takes the difference.
+ * Eight unusable intervals in a row abandon the capture clock. */
+static int64_t timeline_map(v380_rtp_timeline *tl, unsigned track,
+                            int64_t capture_us, int64_t now)
+{
+    if (!V380_ASSERT((tl != NULL) && (track <= V380_RTP_TL_AUDIO))) {
+        return now;
+    }
+    if (!tl->anchored) {
+        tl->anchor = now - capture_us;
+        tl->anchored = true;
+    }
+    if (tl->have[track]) {
+        int64_t d_capture = capture_us - tl->capture_us[track];
+        int64_t d_now = now - (int64_t)tl->now_us[track];
+        bool unusable = (d_capture - d_now > (int64_t)V380_RTP_TL_WILD_US) ||
+                        ((track == V380_RTP_TL_VIDEO) && (d_capture <= 0));
+        if (unusable) {
+            timeline_correct(tl, 1u - track, d_now - d_capture);
+            if (tl->suspect < UINT8_MAX) {
+                tl->suspect++;
+            }
+        } else if (track == V380_RTP_TL_VIDEO) {
+            tl->suspect = 0u; /* the capture clock advanced as time did */
+        }
+        if (tl->suspect >= (uint8_t)V380_RTP_TL_SUSPECT) {
+            tl->broken = true;
+        }
+    }
+    return tl->broken ? now : capture_us + tl->anchor;
+}
+
+/* Keeps the video timeline within V380_RTP_TL_LEAD_US of the publish clock
+ * and re-anchors one that trails it for good. */
+static void timeline_window(v380_rtp_timeline *tl, int64_t *mapped, int64_t now)
+{
+    if (!V380_ASSERT((tl != NULL) && (mapped != NULL))) {
+        return;
+    }
+    int64_t lead = *mapped - now;
+    if (lead > (int64_t)V380_RTP_TL_LEAD_US) {
+        /* Ahead of the publish clock: the timeline comes down to the limit.
+         * The audio already sent stays where it is, so the audio skips what
+         * no longer fits before it. */
+        int64_t pull = lead - (int64_t)V380_RTP_TL_LEAD_US;
+        uint64_t ticks = (uint64_t)pull / V380_RTP_TL_AUDIO_TICK_US;
+        tl->anchor -= pull;
+        *mapped = now + (int64_t)V380_RTP_TL_LEAD_US;
+        tl->audio_skip = (ticks > (uint64_t)(UINT32_MAX - tl->audio_skip))
+                             ? UINT32_MAX
+                             : tl->audio_skip + (uint32_t)ticks;
+        tl->lagging = 0u;
+        lead = (int64_t)V380_RTP_TL_LEAD_US;
+    } else if (lead < -(int64_t)V380_RTP_TL_LAG_US) {
+        /* Trailing: harmless while the units catch up (a stall); a link that
+         * got slower shows a lead that stays. */
+        if (lead >= (tl->last_lead + (int64_t)V380_RTP_TL_CATCH_US)) {
+            tl->lagging = 0u;
+        } else if (tl->lagging < UINT8_MAX) {
+            tl->lagging++;
+        }
+        if (tl->lagging >= (uint8_t)V380_RTP_TL_LAG_UNITS) {
+            tl->anchor += now - *mapped;
+            *mapped = now;
+            tl->lagging = 0u;
+            lead = 0;
+        }
+    } else {
+        tl->lagging = 0u;
+    }
+    tl->last_lead = lead;
+}
+
+uint32_t v380_rtp_timeline_video(v380_rtp_timeline *tl, uint64_t capture_ms,
+                                 uint64_t now_us)
+{
+    if (!V380_ASSERT(tl != NULL) ||
+        !V380_ASSERT(capture_ms <= (UINT64_MAX / 1000u))) {
+        return v380_rtp_ts_from_us(now_us);
+    }
+    int64_t capture_us = (int64_t)(capture_ms * 1000u);
+    int64_t now = (int64_t)now_us;
+    int64_t mapped = timeline_map(tl, V380_RTP_TL_VIDEO, capture_us, now);
+    if (!tl->broken) {
+        timeline_window(tl, &mapped, now);
+    }
+    tl->capture_us[V380_RTP_TL_VIDEO] = capture_us;
+    tl->now_us[V380_RTP_TL_VIDEO] = now_us;
+    tl->have[V380_RTP_TL_VIDEO] = true;
+    uint32_t ts = v380_rtp_ts_from_us((uint64_t)mapped);
+    /* Never at or below the previous unit: a pulled-down or corrected
+     * timeline can name an instant the last unit already took. */
+    if (tl->video_valid && ((int32_t)(ts - tl->video_last) <= 0)) {
+        ts = tl->video_last + 1u;
+    }
+    tl->video_last = ts;
+    tl->video_valid = true;
+    return ts;
+}
+
+bool v380_rtp_timeline_audio(v380_rtp_timeline *tl, uint64_t capture_ms,
+                             uint64_t now_us, uint32_t packets, uint32_t *start)
+{
+    if (!V380_ASSERT((tl != NULL) && (start != NULL)) ||
+        !V380_ASSERT((packets > 0u) &&
+                     (packets <= (uint32_t)V380_AUDIO_MAX_PACKETS)) ||
+        !V380_ASSERT(capture_ms <= (UINT64_MAX / 1000u))) {
+        return false;
+    }
+    int64_t capture_us = (int64_t)(capture_ms * 1000u);
+    int64_t now = (int64_t)now_us;
+    int64_t mapped = timeline_map(tl, V380_RTP_TL_AUDIO, capture_us, now);
+    tl->capture_us[V380_RTP_TL_AUDIO] = capture_us;
+    tl->now_us[V380_RTP_TL_AUDIO] = now_us;
+    tl->have[V380_RTP_TL_AUDIO] = true;
+    uint32_t frame = packets * (uint32_t)V380_AUDIO_PACKET_BYTES;
+    uint32_t half = frame / 2u;
+    uint32_t natural = v380_rtp_audio_ts_from_us((uint64_t)mapped, 0u);
+    if (!tl->audio_valid) {
+        *start = natural;
+        /* Nothing was sent on the pulled-down timeline yet: no audio has to
+         * make room. */
+        tl->audio_skip = 0u;
+    } else if (tl->audio_skip >= half) {
+        /* The timeline was pulled down: this frame belongs before audio
+         * already sent. */
+        tl->audio_skip =
+            (tl->audio_skip > frame) ? (tl->audio_skip - frame) : 0u;
+        return false;
+    } else {
+        tl->audio_skip = 0u;
+        /* Contiguous unless the camera left a gap of more than half a frame:
+         * the stamps of its audio frames jitter by less than that. */
+        *start = ((int32_t)(natural - tl->audio_next) > (int32_t)half)
+                     ? natural
+                     : tl->audio_next;
+    }
+    tl->audio_next = *start + frame;
+    tl->audio_valid = true;
+    return true;
+}
+
 /* Length of the Annex-B start code at the buffer start (two or more
  * zeros followed by 0x01), or 0 when there is none. */
 static size_t start_code_len(const uint8_t *p, size_t len)

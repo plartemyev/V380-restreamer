@@ -129,9 +129,11 @@ possible, and restrict access with your firewall:
     stream stays warm and `/readyz` stays `200`; use `stream_mode = on_demand`
     for occasional viewing (streams disconnect 5 s after the last client
     leaves).
-  - For Frigate/FFmpeg, prefer TCP transport (`-rtsp_transport tcp`) and copy
-    or VFR flags (`-c:v copy` or `-fps_mode vfr`) to avoid FFmpeg's cosmetic
-    `non monotonically increasing dts to muxer` heuristic message.
+  - For Frigate/FFmpeg, prefer TCP transport (`-rtsp_transport tcp`). The
+    stream is stamped with the camera's capture clock, so the jitter-driven
+    `non monotonically increasing dts to muxer` message of FFmpeg's CLI does
+    not appear on a camera whose clock the service can use; `-c:v copy` or
+    `-fps_mode vfr` avoid it in any case.
 - **ONVIF**: point your NVR at `http://<host>:<http_port>/onvif/device_service`
   (no auth in v1). `GetProfiles` and `GetStreamUri` advertise one profile per
   configured camera quality (`<name>_sd`, `<name>_hd`), matching SDP audio

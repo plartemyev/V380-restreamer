@@ -2,8 +2,9 @@
 
 /* RTP unit tests (PLAN.md sections 11.4 and 17): H.264 packetization
  * (single NAL unit packets, FU-A boundaries, marker bit, sequence and
- * timestamp wrap), the wire-size estimate, and the RTCP sender report and
- * BYE. All inputs are synthetic. */
+ * timestamp wrap), the wire-size estimate, the RTCP sender report and
+ * BYE, and the capture-clock timeline of a stream. All inputs are
+ * synthetic. */
 
 #include "test_util.h"
 #include "v380/rtp.h"
@@ -359,6 +360,278 @@ static int pcma_packets(void)
     return 0;
 }
 
+/* --- capture-clock timeline (PLAN.md section 11.4) -------------------------
+ *
+ * Synthetic publish-clock readings (microseconds since an arbitrary point)
+ * and capture stamps (Unix ms). Video frames come 66 ms apart and audio
+ * frames 60 ms apart, as on the tested camera; TL_T0 is the publish time of
+ * the first unit. */
+
+#define TL_BASE_MS UINT64_C(1700000000000)
+#define TL_T0 UINT64_C(5000000)
+#define TL_VIDEO_TICKS (66u * 90u) /* one video frame at 90 kHz */
+#define TL_AUDIO_TICKS (3u * V380_AUDIO_PACKET_BYTES) /* one audio frame */
+
+/* Video unit i of the regular cadence, published at now. */
+static uint32_t tl_video(v380_rtp_timeline *tl, uint32_t i, uint64_t now)
+{
+    return v380_rtp_timeline_video(tl, TL_BASE_MS + (66u * (uint64_t)i), now);
+}
+
+/* Audio unit i of the regular cadence, published at now. */
+static bool tl_audio(v380_rtp_timeline *tl, uint32_t i, uint64_t now,
+                     uint32_t *start)
+{
+    return v380_rtp_timeline_audio(tl, TL_BASE_MS + (60u * (uint64_t)i), now,
+                                   3u, start);
+}
+
+/* An audio frame captured at TL_BASE_MS + offset ms, published at now. */
+static bool tl_audio_at(v380_rtp_timeline *tl, uint64_t offset, uint64_t now,
+                        uint32_t *start)
+{
+    return v380_rtp_timeline_audio(tl, TL_BASE_MS + offset, now, 3u, start);
+}
+
+/* The timestamps follow the capture clock, not the arrival: frames the link
+ * delivers in pairs keep their 66 ms spacing. */
+static int timeline_follows_capture_clock(void)
+{
+    v380_rtp_timeline tl;
+    v380_rtp_timeline_reset(&tl);
+    static const uint64_t at[6] = {TL_T0,           TL_T0 + 2000u,
+                                   TL_T0 + 132000u, TL_T0 + 134000u,
+                                   TL_T0 + 266000u, TL_T0 + 267000u};
+    uint32_t prev = tl_video(&tl, 0u, at[0]);
+    CHECK(prev == v380_rtp_ts_from_us(TL_T0)); /* the first unit anchors */
+    for (uint32_t i = 1u; i < 6u; i++) {
+        uint32_t ts = tl_video(&tl, i, at[i]);
+        CHECK(ts == prev + TL_VIDEO_TICKS);
+        prev = ts;
+    }
+    CHECK(tl.video_last == prev);
+    CHECK(tl.video_valid && tl.anchored && !tl.broken);
+    return 0;
+}
+
+/* Audio takes the video timeline: a frame captured 25 ms after the video unit
+ * that anchored the clocks starts 25 ms after it, whenever it arrives. */
+static int timeline_shares_the_tracks(void)
+{
+    v380_rtp_timeline tl;
+    v380_rtp_timeline_reset(&tl);
+    uint32_t start = 0u;
+    CHECK(tl_video(&tl, 0u, TL_T0) == v380_rtp_ts_from_us(TL_T0));
+    /* 120 ms after its capture: late, which leaves the timestamp alone. */
+    CHECK(tl_audio_at(&tl, 25u, TL_T0 + 145000u, &start));
+    CHECK(start == v380_rtp_audio_ts_from_us(TL_T0 + 25000u, 0u));
+    /* The next frame arrived in the same burst: still contiguous. */
+    CHECK(tl_audio_at(&tl, 85u, TL_T0 + 145200u, &start));
+    CHECK(start ==
+          v380_rtp_audio_ts_from_us(TL_T0 + 25000u, 0u) + TL_AUDIO_TICKS);
+    CHECK(tl.audio_next == start + TL_AUDIO_TICKS);
+    return 0;
+}
+
+/* The stamps of the camera's audio frames jitter by less than a frame: an
+ * interval of 30 ms or 0, then 90 ms or 120 ms, stays contiguous. A hole in
+ * the audio (frames are missing) is kept. */
+static int timeline_audio_jitter_and_gaps(void)
+{
+    v380_rtp_timeline tl;
+    v380_rtp_timeline_reset(&tl);
+    static const uint64_t stamp[7] = {0u, 30u, 120u, 120u, 240u, 1300u, 1360u};
+    static const uint64_t at[7] = {0u,      60000u,   120000u, 180000u,
+                                   240000u, 1300000u, 1360000u};
+    uint32_t start = 0u;
+    for (uint32_t i = 0u; i < 7u; i++) {
+        CHECK(v380_rtp_timeline_audio(&tl, TL_BASE_MS + stamp[i], TL_T0 + at[i],
+                                      3u, &start));
+        if (i <= 4u) {
+            /* on the capture clock after the 30/90 pair, whatever arrived */
+            CHECK(start ==
+                  v380_rtp_audio_ts_from_us(TL_T0, 0u) + (i * TL_AUDIO_TICKS));
+        } else if (i == 5u) {
+            CHECK(start == v380_rtp_audio_ts_from_us(TL_T0 + 1300000u, 0u));
+        } else {
+            CHECK(start == v380_rtp_audio_ts_from_us(TL_T0 + 1300000u, 0u) +
+                               TL_AUDIO_TICKS);
+        }
+    }
+    return 0;
+}
+
+/* A unit that arrives sooner after its capture than the anchor unit did
+ * pulls the timeline down to the lead limit; the audio already sent stays,
+ * so the audio skips what no longer fits before it. */
+static int timeline_pull_down_and_audio_skip(void)
+{
+    v380_rtp_timeline tl;
+    v380_rtp_timeline_reset(&tl);
+    uint32_t start = 0u;
+    /* Captured at 0 and published at TL_T0: 300 ms after its capture. */
+    CHECK(tl_audio(&tl, 0u, TL_T0, &start));
+    uint32_t first = start;
+    /* Captured 300 ms later, published 1 ms later: 299 ms ahead of the
+     * publish clock, so the timeline comes down by 199 ms. */
+    uint32_t ts =
+        v380_rtp_timeline_video(&tl, TL_BASE_MS + 300u, TL_T0 + 1000u);
+    CHECK(ts == v380_rtp_ts_from_us(TL_T0 + 1000u + V380_RTP_TL_LEAD_US));
+    CHECK(tl.anchor ==
+          ((int64_t)TL_T0 - (int64_t)(TL_BASE_MS * 1000u) - 199000));
+    /* Three audio frames belong before the one already sent. */
+    CHECK(!tl_audio(&tl, 1u, TL_T0 + 1100u, &start));
+    CHECK(!tl_audio(&tl, 2u, TL_T0 + 1200u, &start));
+    CHECK(!tl_audio(&tl, 3u, TL_T0 + 1300u, &start));
+    /* The fourth follows the sent audio directly. */
+    CHECK(tl_audio(&tl, 4u, TL_T0 + 1400u, &start));
+    CHECK(start == first + TL_AUDIO_TICKS);
+    /* From here the timeline leads by less than the limit and stays. */
+    CHECK(v380_rtp_timeline_video(&tl, TL_BASE_MS + 366u, TL_T0 + 68000u) ==
+          ts + TL_VIDEO_TICKS);
+    CHECK(tl_audio(&tl, 5u, TL_T0 + 61000u, &start));
+    CHECK(start == first + (2u * TL_AUDIO_TICKS));
+    return 0;
+}
+
+/* A stall is not a slower link: the frames due during it arrive in a burst
+ * and keep their capture times, the audio stays whole, and nothing moves. */
+static int timeline_stall_and_catch_up(void)
+{
+    v380_rtp_timeline tl;
+    v380_rtp_timeline_reset(&tl);
+    uint32_t start = 0u;
+    for (uint32_t i = 0u; i < 4u; i++) {
+        CHECK(tl_video(&tl, i, TL_T0 + (66000u * (uint64_t)i)) ==
+              v380_rtp_ts_from_us(TL_T0) + (i * TL_VIDEO_TICKS));
+    }
+    /* Units 4..47 were due between 264 ms and 3.1 s; they arrive at 3 s. */
+    for (uint32_t i = 4u; i < 48u; i++) {
+        uint64_t at = TL_T0 + 3004000u + (200u * (uint64_t)(i - 4u));
+        CHECK(tl_video(&tl, i, at) ==
+              v380_rtp_ts_from_us(TL_T0) + (i * TL_VIDEO_TICKS));
+        CHECK(tl_audio(&tl, i, at + 100u, &start));
+        CHECK(start ==
+              v380_rtp_audio_ts_from_us(TL_T0, 0u) + (i * TL_AUDIO_TICKS));
+    }
+    /* Unit 48 is on time again, and so is the timeline. */
+    CHECK(tl_video(&tl, 48u, TL_T0 + 3168000u) ==
+          v380_rtp_ts_from_us(TL_T0) + (48u * TL_VIDEO_TICKS));
+    CHECK(tl_audio(&tl, 48u, TL_T0 + 3168100u, &start));
+    CHECK(start ==
+          v380_rtp_audio_ts_from_us(TL_T0, 0u) + (48u * TL_AUDIO_TICKS));
+    CHECK(!tl.broken && (tl.audio_skip == 0u));
+    return 0;
+}
+
+/* A link that got slower shows a timeline that trails by more than a second
+ * and does not catch up: it is re-anchored on the publish clock. */
+static int timeline_reanchors_on_persistent_lag(void)
+{
+    v380_rtp_timeline tl;
+    v380_rtp_timeline_reset(&tl);
+    CHECK(tl_video(&tl, 0u, TL_T0) == v380_rtp_ts_from_us(TL_T0));
+    for (uint32_t i = 1u; i <= 4u; i++) {
+        CHECK(tl_video(&tl, i, TL_T0 + (66000u * (uint64_t)i) + 3000000u) ==
+              v380_rtp_ts_from_us(TL_T0) + (i * TL_VIDEO_TICKS));
+    }
+    /* The fifth trailing unit that is not catching up re-anchors. */
+    CHECK(tl_video(&tl, 5u, TL_T0 + 330000u + 3000000u) ==
+          v380_rtp_ts_from_us(TL_T0 + 330000u + 3000000u));
+    CHECK(tl_video(&tl, 6u, TL_T0 + 396000u + 3000000u) ==
+          v380_rtp_ts_from_us(TL_T0 + 330000u + 3000000u) + TL_VIDEO_TICKS);
+    return 0;
+}
+
+/* The capture clock steps (a time sync): the timeline goes on as if nothing
+ * happened, whichever track meets the step first and whichever way it goes. */
+static int timeline_camera_clock_steps(void)
+{
+    static const int64_t step[4] = {5000, -5000, 5000, -5000};
+    static const bool audio_first[4] = {false, false, true, true};
+    for (size_t c = 0u; c < 4u; c++) {
+        v380_rtp_timeline tl;
+        v380_rtp_timeline_reset(&tl);
+        uint32_t start = 0u;
+        CHECK(tl_video(&tl, 0u, TL_T0) == v380_rtp_ts_from_us(TL_T0));
+        CHECK(tl_audio(&tl, 0u, TL_T0 + 100u, &start));
+        uint64_t video = TL_BASE_MS + 66u + (uint64_t)step[c];
+        uint64_t audio =
+            60u + (uint64_t)step[c]; /* an offset for tl_audio_at */
+        if (audio_first[c]) {
+            CHECK(tl_audio_at(&tl, audio, TL_T0 + 60100u, &start));
+            CHECK(v380_rtp_timeline_video(&tl, video, TL_T0 + 66000u) ==
+                  v380_rtp_ts_from_us(TL_T0) + TL_VIDEO_TICKS);
+        } else {
+            CHECK(v380_rtp_timeline_video(&tl, video, TL_T0 + 66000u) ==
+                  v380_rtp_ts_from_us(TL_T0) + TL_VIDEO_TICKS);
+            CHECK(tl_audio_at(&tl, audio, TL_T0 + 60100u, &start));
+        }
+        /* The audio frame after the step is contiguous, the video regular. */
+        CHECK(start ==
+              v380_rtp_audio_ts_from_us(TL_T0 + 100u, 0u) + TL_AUDIO_TICKS);
+        CHECK(v380_rtp_timeline_video(&tl, video + 66u, TL_T0 + 132000u) ==
+              v380_rtp_ts_from_us(TL_T0) + (2u * TL_VIDEO_TICKS));
+        CHECK(!tl.broken);
+    }
+    return 0;
+}
+
+/* A capture clock that stands still lands each unit one publish interval
+ * after the previous one; eight of them in a row abandon it, and the publish
+ * clock stamps the stream until v380_rtp_timeline_reset(). */
+static int timeline_abandons_stuck_clock(void)
+{
+    v380_rtp_timeline tl;
+    v380_rtp_timeline_reset(&tl);
+    uint32_t start = 0u;
+    /* The first unit anchors; each of the next eight repeats its stamp. */
+    for (uint32_t i = 0u; i <= (uint32_t)V380_RTP_TL_SUSPECT; i++) {
+        CHECK(v380_rtp_timeline_video(&tl, TL_BASE_MS,
+                                      TL_T0 + (66000u * (uint64_t)i)) ==
+              v380_rtp_ts_from_us(TL_T0) + (i * TL_VIDEO_TICKS));
+    }
+    CHECK(tl.broken);
+    /* Any stamp now maps on the publish clock, and two units inside one
+     * 90 kHz tick still never share a timestamp. */
+    uint32_t a =
+        v380_rtp_timeline_video(&tl, TL_BASE_MS + 123456u, TL_T0 + 600000u);
+    CHECK(a == v380_rtp_ts_from_us(TL_T0 + 600000u));
+    CHECK(v380_rtp_timeline_video(&tl, TL_BASE_MS, TL_T0 + 600005u) == a + 1u);
+    CHECK(tl_audio(&tl, 0u, TL_T0 + 660000u, &start));
+    CHECK(start == v380_rtp_audio_ts_from_us(TL_T0 + 660000u, 0u));
+    CHECK(tl_audio(&tl, 0u, TL_T0 + 660100u, &start));
+    CHECK(start ==
+          v380_rtp_audio_ts_from_us(TL_T0 + 660000u, 0u) + TL_AUDIO_TICKS);
+    /* A new camera session starts a new timeline. */
+    v380_rtp_timeline_reset(&tl);
+    CHECK(!tl.broken && !tl.anchored && !tl.video_valid && !tl.audio_valid);
+    CHECK(tl_video(&tl, 0u, TL_T0 + 1000000u) ==
+          v380_rtp_ts_from_us(TL_T0 + 1000000u));
+    return 0;
+}
+
+/* Bad arguments are refused without touching the timeline. */
+static int timeline_rejects_bad_arguments(void)
+{
+    v380_rtp_timeline tl;
+    uint32_t start = 1u;
+    v380_rtp_timeline_reset(&tl);
+    v380_rtp_timeline_reset(NULL);
+    CHECK(!v380_rtp_timeline_audio(&tl, TL_BASE_MS, TL_T0, 0u, &start));
+    CHECK(!v380_rtp_timeline_audio(&tl, TL_BASE_MS, TL_T0, 3u, NULL));
+    CHECK(!v380_rtp_timeline_audio(NULL, TL_BASE_MS, TL_T0, 3u, &start));
+    CHECK(!v380_rtp_timeline_audio(
+        &tl, TL_BASE_MS, TL_T0, (uint32_t)V380_AUDIO_MAX_PACKETS + 1u, &start));
+    CHECK(!v380_rtp_timeline_audio(&tl, UINT64_MAX, TL_T0, 3u, &start));
+    CHECK(v380_rtp_timeline_video(NULL, TL_BASE_MS, TL_T0) ==
+          v380_rtp_ts_from_us(TL_T0));
+    CHECK(v380_rtp_timeline_video(&tl, UINT64_MAX, TL_T0) ==
+          v380_rtp_ts_from_us(TL_T0));
+    CHECK(!tl.anchored && (start == 1u));
+    return 0;
+}
+
 int main(void)
 {
     RUN(ts_from_monotonic_us);
@@ -370,5 +643,14 @@ int main(void)
     RUN(rtcp_packets);
     RUN(params_wire_bytes);
     RUN(pcma_packets);
+    RUN(timeline_follows_capture_clock);
+    RUN(timeline_shares_the_tracks);
+    RUN(timeline_audio_jitter_and_gaps);
+    RUN(timeline_pull_down_and_audio_skip);
+    RUN(timeline_stall_and_catch_up);
+    RUN(timeline_reanchors_on_persistent_lag);
+    RUN(timeline_camera_clock_steps);
+    RUN(timeline_abandons_stuck_clock);
+    RUN(timeline_rejects_bad_arguments);
     return test_report();
 }

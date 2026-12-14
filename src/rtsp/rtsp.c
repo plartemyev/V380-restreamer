@@ -1052,8 +1052,9 @@ static void send_sr(v380_rtsp_server *rs, uint32_t idx, v380_loop *loop)
     if (!V380_ASSERT(c->state == V380_RTSP_CS_PLAYING)) {
         return; /* reports describe a stream that is being sent */
     }
+    uint64_t now = now_us();
     uint64_t ntp = ntp_ms();
-    c->sr_due_ms = now_ms() + V380_RTSP_SR_INTERVAL_MS;
+    c->sr_due_ms = (now / 1000u) + V380_RTSP_SR_INTERVAL_MS;
     for (size_t track = 0; track < (size_t)V380_RTSP_TRACKS; track++) {
         v380_rtsp_track *t = &c->track[track];
         uint8_t frame[V380_RTP_INTERLEAVED_HEADER + V380_RTCP_SR_BYTES];
@@ -1061,7 +1062,16 @@ static void send_sr(v380_rtsp_server *rs, uint32_t idx, v380_loop *loop)
         if (!t->set_up) {
             continue; /* nothing is sent on this track */
         }
-        if (!v380_rtp_rtcp_sr(&b, t->ssrc, t->rtcp_channel, ntp, t->last_ts,
+        /* The report maps the stream's timeline onto wall time, and its RTP
+         * timestamp names the same instant as its NTP timestamp: the stream
+         * clock's reading now (RFC 3550 section 6.4.1). A client that syncs
+         * or schedules by reports then reads one mapping from every report.
+         * The timestamp of the last packet sent, with the clock of now,
+         * moved that mapping by the age of that packet, up to a frame. */
+        uint32_t rtp = (track == (size_t)V380_RTSP_TRACK_AUDIO)
+                           ? v380_rtp_audio_ts_from_us(now, 0u)
+                           : v380_rtp_ts_from_us(now);
+        if (!v380_rtp_rtcp_sr(&b, t->ssrc, t->rtcp_channel, ntp, rtp,
                               (uint32_t)t->packets, (uint32_t)t->octets) ||
             !track_append(rs, c, track, frame, b.len)) {
             continue; /* advisory traffic: retried at the next interval */
@@ -1201,7 +1211,6 @@ static enq_err enqueue_au(v380_rtsp_server *rs, v380_rtsp_client *c,
         return V380_RTSP_ENQ_BAD;
     }
     t->octets += len + (params ? st->h264.sps_len + st->h264.pps_len : 0u);
-    t->last_ts = ts;
     t->keyed = true;
     return V380_RTSP_ENQ_OK;
 }
@@ -1252,9 +1261,29 @@ static void send_au(v380_rtsp_server *rs, uint32_t idx, v380_loop *loop,
     client_close(rs, idx, loop, "queue_full");
 }
 
+/* Logs once per camera session that its capture clock was abandoned: the
+ * stream then carries publish-clock timestamps until it reconnects. */
+static void report_capture_clock(v380_rtsp_server *rs, uint32_t camera,
+                                 v380_stream_kind quality,
+                                 v380_rtp_timeline *tl)
+{
+    if (!V380_ASSERT((rs != NULL) && (tl != NULL)) ||
+        !V380_ASSERT(camera < rs->cam_count)) {
+        return;
+    }
+    if (!tl->broken || tl->reported) {
+        return;
+    }
+    tl->reported = true;
+    v380_log(V380_LOG_WARN, V380_RTSP_COMPONENT, "capture_clock_unusable",
+             "camera=%s stream=%s timestamps=publish_clock",
+             rs->cams[camera].cfg->name, v380_stream_name(quality));
+}
+
 void v380_rtsp_publish(v380_rtsp_server *rs, v380_loop *loop, uint32_t camera,
                        v380_stream_kind quality, const uint8_t *au, size_t len,
-                       const v380_h264_info *info, bool key_hint)
+                       const v380_h264_info *info, bool key_hint,
+                       uint64_t capture_ms)
 {
     if (!V380_ASSERT(rs != NULL) || !V380_ASSERT(loop != NULL) ||
         !V380_ASSERT(au != NULL) || !V380_ASSERT(info != NULL) ||
@@ -1263,10 +1292,11 @@ void v380_rtsp_publish(v380_rtsp_server *rs, v380_loop *loop, uint32_t camera,
                      (quality == V380_STREAM_HD))) {
         return;
     }
+    v380_rtp_timeline *tl = &rs->timeline[camera][quality];
     uint64_t us = now_us();
-    uint32_t ts = v380_rtp_ts_from_us(us);
+    uint32_t ts = v380_rtp_timeline_video(tl, capture_ms, us);
+    report_capture_clock(rs, camera, quality, tl);
     bool key = info->has_idr || key_hint;
-    rs->stream_ts[camera][quality] = ts;
     for (uint32_t idx = 0; idx < V380_RTSP_MAX_CLIENTS; idx++) {
         v380_rtsp_client *c = &rs->clients[idx];
         if (!c->active) {
@@ -1343,19 +1373,13 @@ static void send_audio(v380_rtsp_server *rs, uint32_t idx, v380_loop *loop,
     rs->stream_stats[c->camera][c->quality].audio_packets += added;
     t->octets += (uint64_t)added * (uint64_t)V380_AUDIO_PACKET_BYTES;
     t->seq = s.seq;
-    t->last_ts = last_ts;
     flush(rs, idx, loop);
-}
-
-/* The later of two RTP timestamps on the wrapping 32-bit timeline. */
-static uint32_t later_ts(uint32_t a, uint32_t b)
-{
-    return ((uint32_t)(b - a) < 0x80000000u) ? b : a;
 }
 
 void v380_rtsp_publish_audio(v380_rtsp_server *rs, v380_loop *loop,
                              uint32_t camera, v380_stream_kind quality,
-                             const uint8_t *pcm, size_t packets)
+                             const uint8_t *pcm, size_t packets,
+                             uint64_t capture_ms)
 {
     if (!V380_ASSERT(rs != NULL) || !V380_ASSERT(loop != NULL) ||
         !V380_ASSERT(pcm != NULL) ||
@@ -1366,18 +1390,16 @@ void v380_rtsp_publish_audio(v380_rtsp_server *rs, v380_loop *loop,
                      (packets <= (size_t)V380_AUDIO_MAX_PACKETS))) {
         return;
     }
+    v380_rtp_timeline *tl = &rs->timeline[camera][quality];
     uint64_t us = now_us();
-    uint32_t ts = v380_rtp_audio_ts_from_us(us, 0u);
-    /* After a catch-up burst the publish clock names a time the previous
-     * frame still occupies: the audio timeline stays contiguous then. Only
-     * clamp once a previous frame exists, so an initial ts >= 2^31 is never
-     * pulled back to 0. */
-    if (rs->stream_audio_valid[camera][quality]) {
-        ts = later_ts(rs->stream_audio_ts[camera][quality], ts);
+    uint32_t ts = 0u;
+    if (!v380_rtp_timeline_audio(tl, capture_ms, us, (uint32_t)packets, &ts)) {
+        /* The timeline was pulled down and the frame belongs before audio
+         * already sent: it is dropped for every subscriber alike. */
+        rs->stream_stats[camera][quality].audio_dropped++;
+        return;
     }
-    rs->stream_audio_ts[camera][quality] =
-        ts + ((uint32_t)packets * (uint32_t)V380_AUDIO_PACKET_BYTES);
-    rs->stream_audio_valid[camera][quality] = true;
+    report_capture_clock(rs, camera, quality, tl);
     for (uint32_t idx = 0; idx < V380_RTSP_MAX_CLIENTS; idx++) {
         v380_rtsp_client *c = &rs->clients[idx];
         if (!c->active || !c->bound || (c->camera != camera) ||
@@ -1423,9 +1445,9 @@ void v380_rtsp_stream_down(v380_rtsp_server *rs, v380_loop *loop,
                      (quality == V380_STREAM_HD))) {
         return;
     }
-    /* Re-anchor the audio timeline when the stream returns so a long downtime
-     * cannot trigger a 32-bit wrap clamp against a stale timestamp. */
-    rs->stream_audio_valid[camera][quality] = false;
+    /* The camera session that owned the timeline ended. The next one may
+     * bring another capture clock (a reboot, a time sync): start afresh. */
+    v380_rtp_timeline_reset(&rs->timeline[camera][quality]);
     for (uint32_t idx = 0; idx < V380_RTSP_MAX_CLIENTS; idx++) {
         v380_rtsp_client *c = &rs->clients[idx];
         if (!c->active || !c->bound || (c->camera != camera) ||
@@ -2123,10 +2145,12 @@ static void respond_play(v380_rtsp_server *rs, uint32_t id, v380_loop *loop,
             continue;
         }
         /* An audio timestamp is where the latest frame ended, which is the
-         * time of the next audio packet. */
+         * time of the next audio packet. Before the first unit of a track
+         * the stream names no time. */
+        const v380_rtp_timeline *tl = &rs->timeline[c->camera][c->quality];
         uint32_t rtptime = (track == (size_t)V380_RTSP_TRACK_AUDIO)
-                               ? rs->stream_audio_ts[c->camera][c->quality]
-                               : rs->stream_ts[c->camera][c->quality];
+                               ? (tl->audio_valid ? tl->audio_next : 0u)
+                               : (tl->video_valid ? tl->video_last : 0u);
         ok = msg_printf(&m, "%surl=%strackID=%u;seq=%u;rtptime=%u",
                         first ? "" : ",", base, (unsigned)track,
                         (unsigned)v380_rtp_seq16(t->seq), rtptime);

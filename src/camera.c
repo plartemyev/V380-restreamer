@@ -1471,13 +1471,15 @@ static void publish_video(v380_camera *cam, v380_camera_stream *st,
                  (unsigned long long)st->video_ts_ms);
     }
     v380_service_publish_frame(cam->index, (v380_stream_kind)st->quality, au,
-                               au_len, info, fr->type == V380_FRAME_TYPE_I);
+                               au_len, info, fr->type == V380_FRAME_TYPE_I,
+                               st->video_ts_ms);
 }
 
 /* Processes one assembled video frame: skip the media header, decrypt with
  * the 64/80-byte stride when device_version > 30, validate H.264 Annex-B, and
- * update the SPS/PPS cache. The camera timestamp of the media header is kept
- * for A/V validation (docs/PROTOCOL.md section 7.2). */
+ * update the SPS/PPS cache. The camera timestamp of the media header places
+ * the unit on the stream's RTP timeline (docs/PROTOCOL.md section 7.2,
+ * PLAN.md section 11.4). */
 static void handle_video_frame(v380_camera *cam, v380_camera_stream *st,
                                const v380_frame *fr, uint64_t now_ms)
 {
@@ -1589,7 +1591,8 @@ static void handle_audio_frame(v380_camera *cam, v380_camera_stream *st,
                  (unsigned long long)st->audio_ts_ms);
     }
     v380_service_publish_audio(cam->index, (v380_stream_kind)st->quality,
-                               audio.data, audio.packets);
+                               audio.data, audio.packets,
+                               audio.header.timestamp_ms);
 }
 
 /* A frame type this service cannot decode: the legacy 0x16 audio variant

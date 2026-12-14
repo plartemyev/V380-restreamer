@@ -14,8 +14,8 @@ keyframe gating, per-client bounded queues over a shared chunk pool,
 keepalive and sender reports, an in-tree RTSP test client, and the
 libFuzzer RTSP harness), M5 (type-`0x1a` PCMA audio, 16-byte media
 header parsing, contiguous AES-128-ECB decryption, 20 ms repacketization,
-two-track RTSP sessions over TCP and UDP with shared publish-clock
-timestamps and a separate bounded audio queue, `audio = on|off`, and the
+two-track RTSP sessions over TCP and UDP with timestamps from the camera's
+capture clock and a separate bounded audio queue, `audio = on|off`, and the
 libFuzzer audio harness), and M6 (multi-camera and parallel SD+HD streams,
 `stream_mode = on_demand|always` with a 5 s idle linger, cumulative
 per-stream and RTSP server stats logged every 30 s and at shutdown, TCP
@@ -405,8 +405,9 @@ NEW ─> OPTIONS/DESCRIBE ─> SETUP ─> READY ─> PLAY ─> STREAMING ─> TE
   sessions but their video track is unkeyed again and their queued media is
   dropped; the next keyframe of the reconnected camera session resumes them.
 - Each set-up track keeps its own sequence number, SSRC, last timestamp, and
-  sender-report counters. Audio and video timestamps share the publish clock
-  so A/V sync is preserved.
+  sender-report counters. Audio and video timestamps share one timeline, the
+  camera's capture clock on the service clock (section 11.4), so A/V sync is
+  the camera's own.
 - A session is identified by a random 16-character id (`Session:
   <id>;timeout=60`); a request that names another session gets 454.
 - Per session: transport, per-track RTP sequence (random start), SSRC (random),
@@ -617,10 +618,10 @@ mock camera and unit tests are built from the spec, not from copied code.
 - Crypto: contiguous AES-128-ECB over the 480-byte payload (30 blocks), rounded
   down to whole blocks. Never use the video 64/80 stride for audio.
 - RTP: payload type 8, clock 8000. Split 480 bytes into three 160-byte (20 ms)
-  packets; the timestamp uses the same publish clock as video (section 11.4)
-  and increments by 160 per packet; marker 0; per-track sequence and SSRC.
-  The camera's shared millisecond timestamp is kept for A/V validation and for
-  the M9 frame-grid decision.
+  packets; the frame starts on the capture-clock timeline it shares with
+  video (section 11.4) and the timestamp increments by 160 per packet; marker
+  0; per-track sequence and SSRC. A frame follows the audio already sent
+  contiguously: the camera's audio stamps jitter by up to a frame.
 - Startup: audio starts at the next frame after PLAY; no keyframe gate. Drop at
   most one pre-PLAY frame.
 - The camera sends audio regardless of cmd 301 offset 22 (tested `0`, `0x1000`,
@@ -719,29 +720,61 @@ v1 keeps the explicit path.
   sets that a keyframe lacks are sent as two single-NAL packets before it.
 - PCMA: payload type 8, 160-byte packets (20 ms), timestamp increments by 160,
   marker 0. A 480-byte camera audio frame becomes three packets. Never send one
-  60 ms packet. Audio timestamps use the same monotonic publish clock as video,
-  so A/V sync is preserved; the camera's shared millisecond timestamp is kept
-  for validation and the M9 frame-grid decision.
-- Timestamp 90 kHz for video and 8 kHz for audio, read from a monotonic
-  microsecond clock when the access unit is published; wraps naturally at
-  32 bits. Audio uses the same publish clock so A/V sync is preserved.
-  Arrival time is kept on purpose: it is right for any camera cadence, never
-  drifts from the wall clock. FFmpeg's CLI may
-  print `non monotonically increasing dts to muxer` on such a stream: it
-  guesses the output frame rate from the first twenty timestamps, on a
-  grid of multiples of 1/12 fps, and two frames closer than the guessed
-  tick round to one output timestamp. The message is cosmetic (the frame
-  is written; `-c:v copy`, `-fps_mode vfr` or `-enc_time_base demux` avoid
-  it), and neither the SPS timing, nor the SDP, nor the clip causes it.
-  Forcing a constant cadence or a nominal frame grid removes the message
-  only while the camera really runs at the negotiated frame rate, and
-  drifts or judders otherwise (measured 2026-12-11 against the mock); see
-  M9 for the decision.
+  60 ms packet. A frame starts where the previous one ended unless the camera
+  left a gap of more than half a frame, which means audio frames are missing:
+  its audio stamps jitter by up to a frame (60/90/30/0 ms on the tested unit).
+- Timestamps (M9 decision): the camera's capture clock. Every media header
+  carries the capture instant in Unix milliseconds, one clock for audio and
+  video. The first unit published for a stream anchors that clock on the
+  service's monotonic clock (`v380_rtp_timeline`, `src/rtsp/rtp.c`); a video
+  unit is then stamped at its capture instant, never at or below its
+  predecessor. This is right for any cadence, adds no latency, and keeps the
+  link's delivery jitter out of the stream and out of recordings. Measured on
+  the tested camera (WiFi link): frame intervals as delivered spread over
+  2-317 ms (sd 24 ms on SD, 34 ms on HD) and every HD keyframe lands about
+  160 ms after its stamp, while the capture stamps are regular to the
+  camera's 5 ms clock tick (sd 5-6 ms). Video is 90 kHz and audio 8 kHz;
+  both wrap naturally at 32 bits.
+- The capture clock is trusted only as far as it agrees with the service
+  clock:
+  - A unit that arrives sooner after its capture than the anchor unit did, by
+    more than 100 ms, pulls the timeline down to that limit: a leading
+    timeline makes a client that schedules by sender reports hold every unit.
+    The audio already sent stays, so the audio skips whole frames until it
+    fits again.
+  - Trailing the service clock costs nothing and is left alone: a stall
+    delivers its frames late and in a burst, and they keep their capture
+    times. A timeline that trails by more than 1 s for five video units
+    without catching up (a link that got slower) is re-anchored.
+  - A capture interval that goes backwards, stands still (video; audio stamps
+    may tie), or exceeds the service-clock interval by more than 500 ms is a
+    step of the capture clock: the anchor takes it and the timeline goes on.
+    Eight unusable intervals in a row abandon the capture clock for the
+    session (`capture_clock_unusable`, warning): the service clock then
+    stamps the units, as it did before M9. A stream that went down starts a
+    new timeline.
+- Why not the alternatives (measured against the mock on 2026-12-11 and on
+  the real camera on 2026-12-14): the service clock alone carries the link's
+  jitter into playback and recordings, and makes FFmpeg's CLI print `non
+  monotonically increasing dts to muxer` about once a second on this camera
+  (a client heuristic that guesses the output frame rate from the first
+  twenty timestamps; no frame is lost by it). A frame grid needs the true
+  rate, and the camera negotiates 20 fps but captures at 15: a grid then
+  judders or runs ahead of the wall clock. With the capture clock the same
+  four-minute recording of both streams shows no guard activity and none of
+  those messages.
 - Sequence numbers per client and per track, random initial value; SSRC random
   and independent per track. Both are drawn at SETUP so that the answer can
   name the SSRC.
-- RTCP SR every 5 s while playing, per track; RTCP from the client (interleaved
-  or UDP) is accepted, counted, and refreshes the session; BYE on teardown.
+- RTCP SR every 5 s while playing, per track. A report names one instant
+  twice (RFC 3550 section 6.4.1): its NTP timestamp is the service's wall
+  clock and its RTP timestamp the track's clock at that moment, so every
+  report gives a client the same mapping of the stream's timeline onto wall
+  time. Before M9 the RTP timestamp was that of the last packet sent, with
+  the clock of now: FFmpeg re-based its timestamps by the age of that packet
+  at every report, up to a frame, in audio and video alike. RTCP from the
+  client (interleaved or UDP) is accepted, counted, and refreshes the
+  session; BYE on teardown.
   UDP RTCP is accepted only from the control peer's address; datagrams from
   any other source are ignored and do not refresh the session. Report audio
   packet/octet counts under its own SSRC.
@@ -956,6 +989,8 @@ ts=... level=info component=rtsp client=... event=play path=/cam/front/hd
 - `/metrics` exposes Prometheus text; labels are camera names, never IDs.
 - Rate-limit repetitive errors (e.g., one line per state change, summary every
   30 s).
+- A camera whose capture clock cannot be used (section 11.4) logs
+  `capture_clock_unusable` once per camera session.
 
 ---
 
@@ -1202,8 +1237,17 @@ clean neighbours are not.
 - Audio parsing: type `0x1a`, 496-byte payload, 16-byte header, 480-byte
   payload, A-law silence (`0x55`/`0xd5`) vector, contiguous AES-128-ECB,
   malformed/short/non-block lengths, `0x16` unsupported path.
-- Audio RTP: 480 bytes -> 3x160, timestamp +160 per packet on the shared
-  publish clock, payload type 8, marker 0, sequence wrap, independent SSRC.
+- Audio RTP: 480 bytes -> 3x160, timestamp +160 per packet on the timeline
+  shared with video, payload type 8, marker 0, sequence wrap, independent
+  SSRC.
+- Capture-clock timeline (`v380_rtp_timeline`): capture intervals survive
+  arrival jitter and a stall with a catch-up burst; both tracks share it;
+  a leading unit pulls it down and the audio skips; a lag that stays
+  re-anchors it; a capture clock that steps is corrected on either track;
+  a stuck one is abandoned; a reset starts over. At the server: a unit
+  reaches subscribers with its capture time, and a stream that went down
+  starts a new timeline. A sender report's RTP timestamp is its track's
+  clock and its NTP time the wall clock of the same instant.
 - H.264 validation: start codes, NAL types, SPS/PPS, keyframe detection.
 - RTSP parser: methods, headers, CSeq, Session, Transport, interleaved frames,
   malformed/oversized requests.
@@ -1421,14 +1465,28 @@ clean neighbours are not.
 
 - Short real-camera tests, reconnect, parallel, audio on/off, PTZ and
   light/IR controls if supported.
-- Timestamp decision (2026-12-11): prefer frame-grid timestamps. Measure
-  the camera's RTP interval distribution against `90000 / fps`. Whenever
-  the cadence is regular at the negotiated rate, snap RTP timestamps to
-  the frame grid, which is jitter-free and silent in FFmpeg; arrival time
-  is only the fallback for a camera that is not. Either way consider a
-  strictly-increasing guard on published timestamps (never one at or below
-  the stream's previous timestamp): it matters only for frames completed
-  within one 90 kHz tick of their predecessor, as after a catch-up burst.
+- Timestamp decision (2026-12-14, measured on the real camera): RTP
+  timestamps are the camera's capture clock, anchored on the service clock
+  and guarded (section 11.4). The frame grid that M9 preferred on 2026-12-11
+  is dropped: the camera negotiates 20 fps and captures at 15, its audio
+  stamps jitter by up to a frame, and a grid needs the true rate. Over four
+  minutes on SD and HD, captured passively at the service's NIC: 15.0 fps
+  by the camera's own stamps, 16.7 audio frames per second, zero TCP
+  retransmissions, capture intervals sd 5-6 ms against 24-34 ms as
+  delivered; replayed through the policy, zero guard activity and audio
+  99.97% contiguous. Deployed, the interval sd on the wire went from 23.8
+  to 5.2 ms (SD) and from 34.4 to 4.1 ms (HD). The same measurement showed
+  the sender reports moving FFmpeg's timestamps at every report (section
+  11.4); a report names one instant now.
+- Verified on the real camera on 2026-12-14/15: `audio = off` on SD and on
+  HD (SDP and ONVIF profile video-only, a one-minute video-only recording
+  each, the camera still sending audio that the service discards, 1179
+  frames in a minute on SD; a third session next to the two production ones
+  disturbed neither); the capture clock on the wire (section 11.4); no
+  FFmpeg `non monotonically increasing dts to muxer` in two minutes on
+  either stream, against about 140 before; and recovery from two of the
+  camera's link drops without a restart. Still open: the 1 h session on
+  this build.
 - Exit: 1 h session stable with H.264 + PCMA and aligned A/V; audio-disabled
   mode works; reconnect after camera reset; no leaks; tag `v1.0.0`.
 
@@ -1443,7 +1501,9 @@ clean neighbours are not.
 | Camera limits concurrent sessions | Parallel SD+HD fails | Per-stream reconnect/backoff, config to disable one quality, document limits |
 | Media header/fragment variants | Garbled video | Strict parser, start-code validation, byte-wise resync, capture-driven tests |
 | Audio frame variants (`0x1a` vs `0x16`, A-law vs ADPCM) | No/garbled audio | Detect by type, log unsupported, keep video; config hook for later codec |
-| Audio/video clock disagreement | A/V drift | Shared publish clock for RTP; camera media timestamp kept for validation |
+| Audio/video clock disagreement | A/V drift | Both tracks take their timestamps from the camera's one capture clock (section 11.4) |
+| Capture clock unusable (steps, stands still, wrong rate) | Judder, wrong A/V, held frames | Anchor corrected on steps, pulled down or re-anchored against the service clock, abandoned after eight bad intervals |
+| Jittery link (WiFi) | Judder in live view and recordings | Capture-clock timestamps: delivery jitter stays out of the stream (sd 24-34 ms as delivered, 5-6 ms on the wire out) |
 | cmd 301 selector assumed to gate audio | Cannot get video-only from the camera | Tested `0`/`0x1000`/`0x1001`: all stream audio; drop type `0x1a` locally for `audio = off` |
 | H.265 cameras | No video | Detect and log unsupported; H.265 in a later milestone |
 | PTZ model differences | PTZ no-op/failure | Capability-driven ONVIF advertisement, conservative tests |
@@ -1456,8 +1516,14 @@ clean neighbours are not.
 Open questions to resolve before M9 (real-camera acceptance):
 
 - Exact password envelope across firmware versions; add more device captures.
-- Frame cadence and jitter against the negotiated frame rate; it decides
-  whether frame-grid timestamps are possible (M9 prefers them).
+- Frame cadence against the negotiated frame rate: resolved 2026-12-14 on the
+  tested camera, which negotiates 20 fps and captures at 15; timestamps follow
+  its capture clock (section 11.4). Open: the rate by day, and the capture
+  clock of other firmware (a clock that cannot be used falls back to the
+  service clock and is logged).
+- Lip sync is what the camera stamps (sd 17.5 ms between adjacent audio and
+  video frames, the same on SD and HD); a physical sync test, a clap in
+  view, has not been made.
 - Whether all models use the 16-byte media header and the 64/80 video pattern.
 - Audio on the tested v31 firmware is confirmed: type `0x1a`, PCMA 8 kHz mono,
   60 ms/480-byte frames, contiguous AES-128-ECB, shared epoch-ms timestamp.
@@ -1552,7 +1618,7 @@ WantedBy=multi-user.target
 - 4 cameras x SD+HD supported; 8 RTSP clients; 24 h mock soak; 1 h real camera.
 - Auth, prelogin, media login, 303, frame assembly, media header, video 64/80
   decryption, H.264 RTSP, audio type `0x1a` contiguous decryption, PCMA 20 ms
-  packetization, and A/V sync from the shared publish clock.
+  packetization, and A/V sync from the shared capture-clock timeline.
 - Reconnect/backoff works through camera resets and network loss.
 - ONVIF GetProfiles/GetStreamUri and PTZ ContinuousMove/Stop.
 - No credentials in argv/logs; systemd sandbox; config validation.

@@ -186,9 +186,9 @@ typedef struct {
     v380_stream_stats stats; /* cumulative per-stream counters */
     /* Media header of the latest frame of each track (docs/PROTOCOL.md
      * section 7.2): the camera's frame-ID counter and its epoch-millisecond
-     * clock, shared by audio and video. Kept for A/V validation and the M9
-     * timestamp decision (PLAN.md section 11.4); RTP timestamps come from
-     * the service clock. */
+     * clock, shared by audio and video. The timestamp is the frame's capture
+     * instant: the frame bus carries it to the stream's RTP timeline, which
+     * maps it on the service clock (PLAN.md section 11.4). */
     uint64_t video_ts_ms;
     uint64_t audio_ts_ms;
     uint32_t video_frame_id;

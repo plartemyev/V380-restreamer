@@ -272,10 +272,10 @@ void v380_service_dispatch(v380_loop_kind kind, uint32_t id, uint32_t events)
     }
 }
 
-void v380_service_publish_frame(uint32_t camera_index,
-                                v380_stream_kind quality,
+void v380_service_publish_frame(uint32_t camera_index, v380_stream_kind quality,
                                 const uint8_t *au, size_t len,
-                                const v380_h264_info *info, bool key_hint)
+                                const v380_h264_info *info, bool key_hint,
+                                uint64_t capture_ms)
 {
     /* Unit tests drive camera streams without a started service: there
      * are no subscribers to fan out to. */
@@ -286,8 +286,8 @@ void v380_service_publish_frame(uint32_t camera_index,
         !V380_ASSERT(camera_index < (uint32_t)v380_svc.cfg->camera_count)) {
         return;
     }
-    v380_rtsp_publish(&v380_svc.rtsp, v380_svc.loop, camera_index, quality,
-                      au, len, info, key_hint);
+    v380_rtsp_publish(&v380_svc.rtsp, v380_svc.loop, camera_index, quality, au,
+                      len, info, key_hint, capture_ms);
 }
 
 void v380_service_stream_down(uint32_t camera_index,
@@ -309,9 +309,9 @@ void v380_service_stream_down(uint32_t camera_index,
                           quality);
 }
 
-void v380_service_publish_audio(uint32_t camera_index,
-                                v380_stream_kind quality,
-                                const uint8_t *pcm, size_t packets)
+void v380_service_publish_audio(uint32_t camera_index, v380_stream_kind quality,
+                                const uint8_t *pcm, size_t packets,
+                                uint64_t capture_ms)
 {
     /* Unit tests drive camera streams without a started service: there
      * are no subscribers to fan out to. */
@@ -323,7 +323,7 @@ void v380_service_publish_audio(uint32_t camera_index,
         return;
     }
     v380_rtsp_publish_audio(&v380_svc.rtsp, v380_svc.loop, camera_index,
-                            quality, pcm, packets);
+                            quality, pcm, packets, capture_ms);
 }
 
 void v380_service_stream_demand(uint32_t camera_index,

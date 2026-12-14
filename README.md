@@ -13,12 +13,23 @@ under [Roadmap](#roadmap).
 
 Verified on a real camera (v31 firmware, HD 1280x720 and SD 640x360):
 
-- A 21-hour run with SD and HD in parallel: the service dropped no frames and
-  its memory use stayed flat, and it reconnected by itself after each of the
-  camera's link drops (the tested camera drops about every half hour).
+- A 21-hour run with SD and HD in parallel, on the builds before the
+  capture-clock timestamps: the service dropped no frames, its memory use
+  stayed flat, and it reconnected by itself after each of the camera's link
+  drops (the tested camera drops about every half hour).
 - ONVIF PTZ pan and tilt in all four directions, confirmed on captured frames.
+- `audio = off` on SD and on HD: the SDP and the ONVIF profile carry video
+  only, a one-minute recording holds the single video stream, and the camera
+  goes on sending audio, which the service discards.
+- Capture-clock timestamps, four minutes on each stream next to a passive
+  capture of the camera: every video interval lies on the camera's 5 ms
+  clock tick (interval sd 5.2 ms on SD and 4.1 ms on HD, against 23.8 ms and
+  34.4 ms with arrival timestamps) and every audio frame starts 60 ms after
+  the previous one. FFmpeg's `non monotonically increasing dts to muxer`
+  went from about once a second to not once in two minutes on either stream.
 
-Not yet verified on a real camera: `audio = off`.
+Not yet done on a real camera: a one-hour run of this build, and a physical
+lip-sync check (a clap in view).
 
 ## What it does
 
@@ -31,9 +42,13 @@ connection is lost, the stream reconnects with bounded exponential backoff.
 **Media.** Video is decrypted where the firmware encrypts (AES-128-ECB over 64
 of every 80 bytes), validated as H.264 Annex-B and published unchanged;
 nothing is transcoded. Audio (G.711 A-law, 8 kHz mono) is repacketized into
-20 ms RTP packets and shares the video clock. Malformed or unsupported frames
-are dropped and the parser resynchronizes without disturbing video. H.265 is
-detected and reported as unsupported.
+20 ms RTP packets and shares the video clock. RTP timestamps are the
+camera's own capture clock, so the link's delivery jitter stays out of the
+stream, out of live view and out of recordings, and audio and video keep the
+sync the camera gave them. A camera whose capture clock cannot be used is
+stamped by the service clock instead and logs `capture_clock_unusable`.
+Malformed or unsupported frames are dropped and the parser resynchronizes
+without disturbing video. H.265 is detected and reported as unsupported.
 
 **RTSP server.** Each stream is published at
 `rtsp://<host>:<rtsp_port>/cam/<camera>/<sd|hd>` for TCP-interleaved and
@@ -63,9 +78,7 @@ checked by the `rules` test suite where the source text allows.
 
 Before the `v1.0.0` tag (milestone M9 in `PLAN.md`):
 
-- Check `audio = off` on a real camera.
-- Settle the RTP timestamp policy for a camera whose frame cadence is not
-  regular at the negotiated frame rate.
+- A one-hour run of this build on the real camera, H.264 and PCMA.
 - An unattended 24-hour run of the mock soak harness,
   `tests/integration/soak_mock.sh`.
 
@@ -152,11 +165,21 @@ RTSP, XML, HTTP and config parsers. They run for 15 seconds each;
   `reconnect` line with `reason=stream_idle` means the camera stopped sending
   for 10 s; the service retries with backoff and resumes when the camera is
   back. The tested camera's link does this about every half hour.
-- FFmpeg prints `non monotonically increasing dts to muxer` a few times a
-  minute on this stream. It is a client heuristic: ffmpeg guesses an output
-  frame rate that does not divide the camera's real cadence, so two frames
-  can round to one output timestamp. No frame is lost; `-c:v copy`,
-  `-fps_mode vfr` or `-enc_time_base demux` avoid it.
+- FFmpeg prints `non monotonically increasing dts to muxer`. Two causes,
+  both gone on the tested camera: timestamps jittering faster than the
+  output frame rate FFmpeg guesses (the stream now carries the camera's
+  capture clock), and sender reports whose RTP timestamp did not match
+  their NTP time (each report now names one instant). It returns only when
+  a camera logs `capture_clock_unusable` and its stream is stamped on
+  arrival instead. No frame is lost either way; `-c:v copy`, `-fps_mode
+  vfr` or `-enc_time_base demux` avoid the message.
+- `ffprobe` reports 20 fps and the stream has 15. The camera negotiates 20
+  and captures at 15 (at night, on the tested unit). Timestamps follow the
+  capture clock, so playback runs at the right speed.
+- `capture_clock_unusable` in the log. The camera's media timestamps stepped
+  backwards, stood still or jumped eight units in a row, so this stream is
+  stamped by the service clock until it reconnects. Playback is then as
+  jittery as the link. Please report the camera model and firmware.
 - A PTZ move does nothing. PTZ is offered only for cameras that log `ptz=1`
   in their `auth_ok` line, and the camera may ignore a move shorter than
   0.3 s. Use the default 500 ms hold or `ptz_step = on`.

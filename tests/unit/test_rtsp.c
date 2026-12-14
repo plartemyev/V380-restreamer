@@ -247,16 +247,35 @@ static void build_au(bool params, bool idr, size_t payload_len)
     g_au_len = n + payload_len;
 }
 
-/* Publishes g_au as the camera layer does: parsed, cached, then fanned
- * out to the subscribers. */
-static void publish(void)
+/* The capture stamp a test gives a unit: the wall clock in milliseconds,
+ * as a camera stamps its media headers. It runs with the publish clock, so
+ * the RTP timeline under test adds no lead and trails only by the test's
+ * own pacing. */
+static uint64_t capture_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+        return 0u; /* only on a failed clock call: a stuck capture clock */
+    }
+    return ((uint64_t)ts.tv_sec * 1000u) + ((uint64_t)ts.tv_nsec / 1000000u);
+}
+
+/* Publishes g_au with the capture stamp stamp_ms. */
+static void publish_stamped(uint64_t stamp_ms)
 {
     v380_h264_info info;
     CHECKV(v380_frame_h264_parse(g_au, g_au_len, &info) == V380_FRAME_OK);
     v380_h264_cache_update(&g_cam.streams[V380_STREAM_SD].h264, &info, g_au_len,
                            1u);
     v380_rtsp_publish(g_rs, g_loop, 0u, V380_STREAM_SD, g_au, g_au_len, &info,
-                      false);
+                      false, stamp_ms);
+}
+
+/* Publishes g_au as the camera layer does: parsed, cached, then fanned
+ * out to the subscribers. */
+static void publish(void)
+{
+    publish_stamped(capture_ms());
 }
 
 /* One camera audio frame (M5): 480 bytes of A-law, the tested 60 ms frame,
@@ -275,7 +294,14 @@ static void fill_audio(void)
 static void publish_audio(void)
 {
     v380_rtsp_publish_audio(g_rs, g_loop, 0u, V380_STREAM_SD, g_audio,
-                           AUDIO_PACKETS);
+                            AUDIO_PACKETS, capture_ms());
+}
+
+/* Publishes g_audio with the capture stamp stamp_ms. */
+static void publish_audio_stamped(uint64_t stamp_ms)
+{
+    v380_rtsp_publish_audio(g_rs, g_loop, 0u, V380_STREAM_SD, g_audio,
+                            AUDIO_PACKETS, stamp_ms);
 }
 
 /* --- test client -----------------------------------------------------------
@@ -329,6 +355,53 @@ static uint64_t now_ms(void)
         return 0u;
     }
     return ((uint64_t)ts.tv_sec * 1000u) + ((uint64_t)ts.tv_nsec / 1000000u);
+}
+
+static uint64_t clock_us(clockid_t id)
+{
+    struct timespec ts;
+    if (clock_gettime(id, &ts) != 0) {
+        return 0u;
+    }
+    return ((uint64_t)ts.tv_sec * 1000000u) + ((uint64_t)ts.tv_nsec / 1000u);
+}
+
+/* Service clock readings around a sender report: monotonic and wall-clock
+ * microseconds from just before to just after it was built. */
+typedef struct {
+    uint64_t mono_us[2];
+    uint64_t wall_us[2];
+} sr_window;
+
+static void sr_window_open(sr_window *w)
+{
+    w->mono_us[0] = clock_us(CLOCK_MONOTONIC);
+    w->wall_us[0] = clock_us(CLOCK_REALTIME);
+}
+
+static void sr_window_close(sr_window *w)
+{
+    w->wall_us[1] = clock_us(CLOCK_REALTIME);
+    w->mono_us[1] = clock_us(CLOCK_MONOTONIC);
+}
+
+/* The sender report f, an interleaved RTCP SR, names one instant twice: its
+ * RTP timestamp is the stream clock's reading and its NTP time the wall
+ * clock, both inside window (RFC 3550 section 6.4.1). A client that syncs
+ * by reports gets the same mapping from every one of them. */
+static void check_sender_report(const uint8_t *f, const sr_window *w,
+                                bool audio)
+{
+    uint32_t rtp = be32(f + 20);
+    uint32_t from = audio ? v380_rtp_audio_ts_from_us(w->mono_us[0], 0u)
+                          : v380_rtp_ts_from_us(w->mono_us[0]);
+    uint32_t to = audio ? v380_rtp_audio_ts_from_us(w->mono_us[1], 0u)
+                        : v380_rtp_ts_from_us(w->mono_us[1]);
+    uint64_t unix_ms = (((uint64_t)be32(f + 12) - 2208988800u) * 1000u) +
+                       (((uint64_t)be32(f + 16) * 1000u) >> 32);
+    CHECKV((rtp >= from) && (rtp <= to));
+    CHECKV((unix_ms + 1u >= (w->wall_us[0] / 1000u)) &&
+           (unix_ms <= (w->wall_us[1] / 1000u)));
 }
 
 static void set_timeout(int fd)
@@ -975,6 +1048,7 @@ static int tcp_play_and_rtcp(void)
     size_t off = 0;
     uint32_t slot;
     size_t octets;
+    sr_window window;
     server_start(true, false);
     tc_open(tc);
     first = play_tcp(tc, 2u, 3u); /* not the default channels */
@@ -1018,7 +1092,9 @@ static int tcp_play_and_rtcp(void)
     /* The sender report is due five seconds after PLAY: RTCP on channel 3
      * with the session's SSRC and the queue counters. */
     g_rs->clients[slot].sr_due_ms -= V380_RTSP_SR_INTERVAL_MS;
+    sr_window_open(&window);
     fire_timer(slot);
+    sr_window_close(&window);
     tc_collect(tc);
     off = 0;
     CHECK(tc->len == V380_RTP_INTERLEAVED_HEADER + V380_RTCP_SR_BYTES);
@@ -1029,6 +1105,9 @@ static int tcp_play_and_rtcp(void)
     CHECK(be32(tc->buf + 8) == tc->ssrc);
     CHECK(be32(tc->buf + 24) == 4u); /* four RTP packets were queued */
     CHECK(be32(tc->buf + 28) == octets);
+    /* Its RTP timestamp is the video clock when it was built, not that of
+     * the last packet queued a while ago. */
+    check_sender_report(tc->buf, &window, false);
     teardown(tc, 40u);
     /* A playing client gets its RTCP BYE, then the end of the connection. */
     tc_collect(tc);
@@ -1701,6 +1780,8 @@ static int two_tracks_tcp(void)
     uint32_t slot;
     rtp_pkt p;
     size_t off = 0;
+    size_t at = 0u;
+    sr_window window;
     uint8_t ch = 0;
     uint8_t pt = 0;
     uint32_t ssrc = 0;
@@ -1744,17 +1825,24 @@ static int two_tracks_tcp(void)
     }
     CHECK(off == tc->len);
     tc_drop_frames(tc);
-    /* One RTCP SR per set-up track on its own RTCP channel and SSRC. */
+    /* One RTCP SR per set-up track on its own RTCP channel and SSRC, each
+     * naming the same instant in its own clock and in wall time. */
     g_rs->clients[slot].sr_due_ms -= V380_RTSP_SR_INTERVAL_MS;
+    sr_window_open(&window);
     fire_timer(slot);
+    sr_window_close(&window);
     tc_collect(tc);
     off = 0u;
+    at = off;
     get_rtcp(tc, &off, &ch, &pt, &ssrc, &rlen);
     CHECK((ch == 1u) && (pt == V380_RTCP_PT_SR) && (ssrc == tc->ssrc) &&
           (rlen == V380_RTCP_SR_BYTES));
+    check_sender_report(tc->buf + at, &window, false);
+    at = off;
     get_rtcp(tc, &off, &ch, &pt, &ssrc, &rlen);
     CHECK((ch == 3u) && (pt == V380_RTCP_PT_SR) && (ssrc == tc->audio_ssrc) &&
           (rlen == V380_RTCP_SR_BYTES));
+    check_sender_report(tc->buf + at, &window, true);
     CHECK(off == tc->len);
     teardown(tc, 40u);
     /* Two RTCP BYEs (one per track), then EOF. */
@@ -2167,6 +2255,77 @@ static int audio_timeline(void)
     return 0;
 }
 
+/* M9: the units reach the subscribers with their capture time, not their
+ * publish time (PLAN.md section 11.4). A frame the link delivers long after
+ * the previous one but stamped one frame later follows one frame later on the
+ * timeline, audio takes the video timeline, and a camera session that went
+ * down starts a new one. */
+static int capture_clock_timeline(void)
+{
+    tclient *tc = &g_tc[0];
+    uint32_t key_ts = 0u;
+    rtp_pkt p;
+    size_t off = 0;
+    uint64_t stamp = capture_ms();
+    server_start(true, true);
+    fill_audio();
+    tc_open(tc);
+    setup_video_tcp(tc, 0u, 1u);
+    CHECK(setup_audio_tcp(tc, 2u, 3u) == 200);
+    (void)play_session(tc);
+    CHECK(active_slot() < V380_RTSP_MAX_CLIENTS);
+    /* The keyframe anchors the capture clock on the publish clock. */
+    build_au(true, true, 120u);
+    publish_stamped(stamp);
+    tc_collect(tc);
+    get_frame(tc, &off, &p);
+    key_ts = p.ts;
+    tc_drop_frames(tc);
+    /* Captured one frame later and delivered at once: one frame later on the
+     * timeline, where the publish clock would put it right behind. */
+    build_au(false, false, 80u);
+    publish_stamped(stamp + 66u);
+    tc_collect(tc);
+    off = 0u;
+    get_frame(tc, &off, &p);
+    CHECK((p.channel == 0u) && (p.ts == key_ts + (66u * 90u)));
+    tc_drop_frames(tc);
+    /* Captured another frame later and delivered 400 ms late (a slow link):
+     * still one frame later; the publish clock would have moved the stream. */
+    pump(400u);
+    build_au(false, false, 80u);
+    publish_stamped(stamp + 132u);
+    tc_collect(tc);
+    off = 0u;
+    get_frame(tc, &off, &p);
+    CHECK(p.ts == key_ts + (132u * 90u));
+    tc_drop_frames(tc);
+    /* An audio frame captured 25 ms after the keyframe starts 25 ms after it
+     * (8 kHz ticks times 90 compare with 90 kHz ticks times 8). */
+    publish_audio_stamped(stamp + 25u);
+    tc_collect(tc);
+    off = 0u;
+    get_any_frame(tc, &off, &p);
+    CHECK((p.channel == 2u) && (p.pt == V380_RTP_PT_PCMA));
+    {
+        int32_t delta = (int32_t)((p.ts * 90u) - (key_ts * 8u) - 18000u);
+        CHECK((delta > -800) && (delta < 800));
+    }
+    tc_drop_frames(tc);
+    /* The camera session ends: the timeline is forgotten, and whatever clock
+     * the next session brings anchors afresh. */
+    v380_rtsp_stream_down(g_rs, g_loop, 0u, V380_STREAM_SD);
+    CHECK(!g_rs->timeline[0u][V380_STREAM_SD].anchored);
+    build_au(true, true, 120u);
+    publish_stamped(stamp + 3600000u);
+    CHECK(g_rs->timeline[0u][V380_STREAM_SD].anchored &&
+          !g_rs->timeline[0u][V380_STREAM_SD].broken);
+    tc_close(tc);
+    table_is_idle();
+    server_stop();
+    return 0;
+}
+
 /* M6: RTSP drives on_demand demand counts and touch notifications across
  * deferred DESCRIBE, immediate DESCRIBE, SETUP, multiple clients, and close. */
 static int demand_and_touch(void)
@@ -2405,6 +2564,7 @@ int main(void)
     RUN(audio_queue_is_bounded);
     RUN(audio_partial_write_framing);
     RUN(audio_timeline);
+    RUN(capture_clock_timeline);
     RUN(stream_down_drops_media);
     RUN(stream_down_rekeys);
     RUN(demand_and_touch);

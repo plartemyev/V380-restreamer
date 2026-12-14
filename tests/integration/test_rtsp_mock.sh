@@ -129,6 +129,18 @@ wait_log() { # $1=extended regex; bounded to ~15 s
     fail "timeout waiting for log pattern: $1"
 }
 
+wait_mock() { # $1=extended regex; bounded to ~15 s
+    i=0
+    while [ $i -lt 150 ]; do
+        if grep -qE -- "$1" "$base/mock.out"; then
+            return 0
+        fi
+        i=$((i + 1))
+        sleep 0.1
+    done
+    fail "timeout waiting for mock output: $1"
+}
+
 check_no_secrets() {
     if grep -qF -- "$pwtext" "$base/svc.log"; then
         fail "password text leaked into the log"
@@ -235,6 +247,8 @@ fi
 if grep -q '^badselector' "$base/mock.out"; then
     fail "cmd 301 did not send the 0x1000 selector when audio = off"
 fi
+# audio = off sends the app's sound/audio-enable command in its "off" form.
+wait_mock '^audio_cmd off$'
 check_no_client_errors
 check_no_secrets
 stop_svc

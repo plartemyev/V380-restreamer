@@ -10,8 +10,12 @@
  *            +-------------+------------+---------> BACKOFF -> CONNECTING
  *
  * AUTH (1167/1168), PRELOGIN (377/477), and MEDIA LOGIN (301/401) each run
- * on their own TCP connection; the prelogin and auth connections are closed
- * before the next stage. Network-class failures use exponential backoff
+ * on their own TCP connection; the auth connection is closed before the
+ * prelogin, and the prelogin connection then stays open as the stream's
+ * control channel, carrying a heartbeat every ~3 s until the stream ends
+ * (docs/PROTOCOL.md section 4). Once a stream is up, the app's
+ * sound/audio-enable command follows cmd 303 on the media connection
+ * (docs/PROTOCOL.md section 6). Network-class failures use exponential backoff
  * (1 s..30 s, +/-20% jitter); result codes 1011/1012/1018 are configuration
  * problems and use a minute-scale backoff with actionable log lines; other
  * 1168/477/401 results are camera-specific and retry with the bounded
@@ -40,6 +44,7 @@
 #define V380_CAM_JITTER_LO 80u
 #define V380_CAM_JITTER_SPAN 41u /* values in 0..40 -> 80..120 percent */
 #define V380_CAM_MAX_READS_PER_WAKE 8
+#define V380_CAM_CTRL_SINK_SIZE 256 /* bytes drained per control-channel wake */
 #define V380_CAM_REASON_MAX 32
 
 static const char *const v380_cam_state_names[] = {
@@ -254,6 +259,10 @@ int v380_camera_init(v380_camera *cam, const v380_camera_config *cfg,
         st->fd = -1;
         st->watch_slot = -1;
         st->timer = -1;
+        st->ctrl_fd = -1;
+        st->ctrl_watch_slot = -1;
+        st->ctrl_timer = -1;
+        st->audio_cmd_timer = -1;
         st->state = V380_CAM_IDLE;
         if (!st->configured) {
             continue;
@@ -302,8 +311,50 @@ static uint32_t jitter_delay(uint32_t base_ms)
     return (delay > 0) ? delay : base_ms;
 }
 
-/* Closes the socket and cancels the outstanding timer; state decisions stay
- * with the callers. */
+/* Closes the control channel and cancels its heartbeat timer. Every session
+ * teardown goes through close_socket(), so the control connection never
+ * outlives the media session it belongs to (docs/PROTOCOL.md section 4). */
+static void close_control(v380_camera *cam, v380_camera_stream *st,
+                          v380_loop *loop)
+{
+    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(st != NULL) ||
+        !V380_ASSERT(loop != NULL)) {
+        return;
+    }
+    if (st->ctrl_timer >= 0) {
+        v380_loop_timer_cancel(loop, st->ctrl_timer);
+        st->ctrl_timer = -1;
+    }
+    if (st->ctrl_watch_slot >= 0) {
+        v380_loop_unwatch(loop, st->ctrl_watch_slot);
+        st->ctrl_watch_slot = -1;
+    }
+    if (st->ctrl_fd >= 0) {
+        if (v380_net_close(st->ctrl_fd) != V380_NET_OK) {
+            v380_log(V380_LOG_WARN, V380_CAM_COMPONENT, "ctrl_close_failed",
+                     "camera=%s stream=%s", cam->cfg->name, quality_name(st));
+        }
+        st->ctrl_fd = -1;
+    }
+    st->ctrl_tx_left = 0;
+}
+
+/* Drops a sound/audio-enable command that has not been written yet; it
+ * belongs to the session that is ending. */
+static void cancel_audio_cmd(v380_camera_stream *st, v380_loop *loop)
+{
+    if (!V380_ASSERT(st != NULL) || !V380_ASSERT(loop != NULL)) {
+        return;
+    }
+    if (st->audio_cmd_timer >= 0) {
+        v380_loop_timer_cancel(loop, st->audio_cmd_timer);
+        st->audio_cmd_timer = -1;
+    }
+    st->audio_cmd_left = 0;
+}
+
+/* Closes the control channel, the socket, and their timers; state decisions
+ * stay with the callers. */
 static void close_socket(v380_camera *cam, v380_camera_stream *st,
                          v380_loop *loop)
 {
@@ -311,6 +362,8 @@ static void close_socket(v380_camera *cam, v380_camera_stream *st,
         !V380_ASSERT(loop != NULL)) {
         return;
     }
+    close_control(cam, st, loop);
+    cancel_audio_cmd(st, loop);
     if (st->timer >= 0) {
         v380_loop_timer_cancel(loop, st->timer);
         st->timer = -1;
@@ -423,6 +476,8 @@ static void detach_ptz_stream(v380_camera *cam, const v380_camera_stream *st,
         cancel_ptz_timer(cam, loop);
         v380_ptz_queue_clear(&cam->ptz);
         cam->ptz_stream = -1;
+        cam->ptz_active_cmd = V380_PTZ_STOP;
+        cam->ptz_deadline_ms = 0u;
     }
 }
 
@@ -876,9 +931,222 @@ static void start_prelogin(v380_camera *cam, v380_camera_stream *st,
     connect_next(cam, st, loop, V380_CAM_PRELOGIN_CONNECTING);
 }
 
-/* PRELOGIN_RX success path: the spec keeps the prelogin connection open as
- * the control/heartbeat channel; this implementation still closes it before
- * the media login (pending control-channel support). */
+/* PRELOGIN_RX success: the 377/477 connection becomes the session's control
+ * channel (docs/PROTOCOL.md section 4). It is re-registered with the control
+ * event kind and gains the periodic heartbeat timer. close_socket() no longer
+ * runs at this transition, so the handshake buffers are wiped here: cmd 377
+ * carried the ticket. Returns false, after entering the backoff, when the
+ * control channel cannot be armed. */
+static bool adopt_control(v380_camera *cam, v380_camera_stream *st,
+                          v380_loop *loop)
+{
+    uint32_t slot = 0;
+    if (!stream_slot(cam, st, &slot)) {
+        v380_loop_abort(loop, -EINVAL);
+        return false;
+    }
+    if (st->timer >= 0) {
+        v380_loop_timer_cancel(loop, st->timer);
+        st->timer = -1;
+    }
+    (void)memset_explicit(st->rx, 0, sizeof(st->rx));
+    (void)memset_explicit(st->tx, 0, sizeof(st->tx));
+    st->rx_len = 0;
+    v380_loop_unwatch(loop, st->watch_slot);
+    st->watch_slot = -1;
+    st->ctrl_fd = st->fd;
+    st->fd = -1;
+    st->ctrl_tx_left = 0;
+    st->ctrl_watch_slot =
+        v380_loop_watch(loop, st->ctrl_fd, V380_LK_CAMERA_CTRL, slot,
+                        V380_LO_IN);
+    st->ctrl_timer = -1;
+    if (st->ctrl_watch_slot < 0) {
+        st->ctrl_watch_slot = -1;
+        enter_backoff(cam, st, loop, "ctrl_watch_failed");
+        return false;
+    }
+    st->ctrl_timer = v380_loop_timer(loop, V380_CAM_CTRL_FIRST_MS,
+                                     V380_LK_CTRL_TIMER, slot,
+                                     V380_CAM_CTRL_PERIOD_MS);
+    if (st->ctrl_timer < 0) {
+        st->ctrl_timer = -1;
+        enter_backoff(cam, st, loop, "ctrl_timer_failed");
+        return false;
+    }
+    return true;
+}
+
+/* Writes the queued heartbeat. A partial beat keeps OUT interest until it is
+ * complete; a write error means the control channel is lost, and with it the
+ * session: the stream reconnects through the bounded backoff
+ * (docs/PROTOCOL.md section 4). */
+static void ctrl_flush(v380_camera *cam, v380_camera_stream *st,
+                       v380_loop *loop)
+{
+    size_t before = st->ctrl_tx_left;
+    if (before == 0u) {
+        return; /* nothing queued */
+    }
+    size_t off = (size_t)V380_PRELOGIN_CTRL_FRAME_SIZE - before;
+    size_t remaining = before;
+    v380_net_err rc =
+        v380_net_write(st->ctrl_fd, st->ctrl_tx + off, &remaining);
+    st->ctrl_tx_left = remaining;
+    if (rc == V380_NET_WOULD_BLOCK) {
+        if (v380_loop_watch_set(loop, st->ctrl_watch_slot,
+                                V380_LO_IN | V380_LO_OUT) != 0) {
+            enter_backoff(cam, st, loop, "ctrl_watch_failed");
+        }
+        return;
+    }
+    if (rc != V380_NET_OK) {
+        enter_backoff(cam, st, loop, "ctrl_write_error");
+        return;
+    }
+    /* The beat is complete: only a peer close needs watching again. */
+    if (v380_loop_watch_set(loop, st->ctrl_watch_slot, V380_LO_IN) != 0) {
+        enter_backoff(cam, st, loop, "ctrl_watch_failed");
+    }
+}
+
+/* The camera sends no payload on the control channel (docs/PROTOCOL.md
+ * section 4): input means the peer closed it. Anything else is drained and
+ * ignored. Returns false once the control channel is lost. */
+static bool ctrl_drain(v380_camera *cam, v380_camera_stream *st,
+                       v380_loop *loop)
+{
+    uint8_t sink[V380_CAM_CTRL_SINK_SIZE];
+    size_t got = 0;
+    v380_net_err rc = v380_net_read(st->ctrl_fd, sink, sizeof(sink), &got);
+    if (rc == V380_NET_EOF) {
+        enter_backoff(cam, st, loop, "ctrl_eof");
+        return false;
+    }
+    if (rc == V380_NET_ERROR) {
+        enter_backoff(cam, st, loop, "ctrl_read_error");
+        return false;
+    }
+    return true;
+}
+
+void v380_camera_on_ctrl_event(v380_camera *cam, size_t qi, v380_loop *loop,
+                               uint32_t events)
+{
+    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(loop != NULL) ||
+        !V380_ASSERT(qi < V380_STREAM_COUNT)) {
+        return;
+    }
+    v380_camera_stream *st = &cam->streams[qi];
+    if (st->ctrl_fd < 0) {
+        return; /* stale event after the control channel closed */
+    }
+    if ((events & V380_LO_ERROR) != 0) {
+        enter_backoff(cam, st, loop, "ctrl_hangup");
+        return;
+    }
+    if (((events & V380_LO_IN) != 0) && !ctrl_drain(cam, st, loop)) {
+        return;
+    }
+    if ((events & V380_LO_OUT) != 0) {
+        ctrl_flush(cam, st, loop);
+    }
+}
+
+void v380_camera_on_ctrl_timer(v380_camera *cam, size_t qi, v380_loop *loop)
+{
+    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(loop != NULL) ||
+        !V380_ASSERT(qi < V380_STREAM_COUNT)) {
+        return;
+    }
+    v380_camera_stream *st = &cam->streams[qi];
+    if (st->ctrl_fd < 0) {
+        return; /* stale expiry after the control channel closed */
+    }
+    if (st->ctrl_tx_left > 0u) {
+        return; /* the previous beat is still partly written */
+    }
+    v380_prelogin_build_heartbeat(st->ctrl_tx);
+    st->ctrl_tx_left = V380_PRELOGIN_CTRL_FRAME_SIZE;
+    ctrl_flush(cam, st, loop);
+}
+
+/* Writes the queued sound/audio-enable command onto the media connection. A
+ * partial write keeps OUT interest until the frame is complete, after which
+ * only a peer close is watched again (PTZ frames pending on the same socket
+ * keep their own OUT interest); a write error is a lost media connection
+ * like any other send failure. */
+static void flush_audio_cmd(v380_camera *cam, v380_camera_stream *st,
+                            v380_loop *loop)
+{
+    size_t off = (size_t)V380_MEDIA_CMD_SIZE - st->audio_cmd_left;
+    size_t remaining = st->audio_cmd_left;
+    v380_net_err rc = v380_net_write(st->fd, st->audio_cmd + off, &remaining);
+    st->audio_cmd_left = remaining;
+    if (rc == V380_NET_WOULD_BLOCK) {
+        if (v380_loop_watch_set(loop, st->watch_slot,
+                                V380_LO_IN | V380_LO_OUT) != 0) {
+            enter_backoff(cam, st, loop, "watch_failed");
+        }
+        return;
+    }
+    if (rc != V380_NET_OK) {
+        enter_backoff(cam, st, loop, "audio_cmd_failed");
+        return;
+    }
+    bool ptz_waiting = (cam->ptz_stream == (int)st->quality) &&
+                       v380_ptz_queue_has_pending(&cam->ptz);
+    if (!ptz_waiting && (st->watch_slot >= 0)) {
+        if (v380_loop_watch_set(loop, st->watch_slot, V380_LO_IN) != 0) {
+            enter_backoff(cam, st, loop, "watch_failed");
+        }
+    }
+}
+
+void v380_camera_on_audio_cmd_timer(v380_camera *cam, size_t qi,
+                                    v380_loop *loop)
+{
+    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(loop != NULL) ||
+        !V380_ASSERT(qi < V380_STREAM_COUNT)) {
+        return;
+    }
+    v380_camera_stream *st = &cam->streams[qi];
+    st->audio_cmd_timer = -1; /* the fired handle is spent */
+    if ((st->audio_cmd_left == 0u) || (st->state != V380_CAM_STREAMING) ||
+        (st->fd < 0)) {
+        st->audio_cmd_left = 0u; /* the session ended before the delay */
+        return;
+    }
+    flush_audio_cmd(cam, st, loop);
+}
+
+/* Queues the app's sound/audio-enable command for the session that just
+ * reached STREAMING: it goes out on the media connection after the app's
+ * 0.2-0.4 s delay (docs/PROTOCOL.md section 6). The camera streams with or
+ * without it, so a timer that cannot be armed only skips the command. */
+static void arm_audio_cmd(v380_camera *cam, v380_camera_stream *st,
+                          v380_loop *loop)
+{
+    uint32_t slot = 0;
+    v380_media_build_audio_enable(st->audio_enabled, st->audio_cmd);
+    st->audio_cmd_left = V380_MEDIA_CMD_SIZE;
+    if (!stream_slot(cam, st, &slot)) {
+        st->audio_cmd_left = 0u;
+        return;
+    }
+    st->audio_cmd_timer =
+        v380_loop_timer(loop, V380_CAM_AUDIO_CMD_DELAY_MS,
+                        V380_LK_AUDIO_CMD_TIMER, slot, 0u);
+    if (st->audio_cmd_timer < 0) {
+        st->audio_cmd_timer = -1;
+        st->audio_cmd_left = 0u;
+        v380_log(V380_LOG_WARN, V380_CAM_COMPONENT, "audio_cmd_timer_failed",
+                 "camera=%s stream=%s", cam->cfg->name, quality_name(st));
+    }
+}
+
+/* PRELOGIN_RX success path: the prelogin connection has just become the
+ * control channel; the media login opens a new connection. */
 static void start_media(v380_camera *cam, v380_camera_stream *st,
                         v380_loop *loop)
 {
@@ -975,6 +1243,7 @@ static void enter_streaming(v380_camera *cam, v380_camera_stream *st,
              cam->cfg->name, quality_name(st), st->width, st->height,
              st->fps, st->max_packet, st->audio_freq_code, st->audio_bits,
              st->audio_channels);
+    arm_audio_cmd(cam, st, loop);
 }
 
 /* Handles a fully received cmd 1168 response. The parsed ticket/session are
@@ -1045,9 +1314,7 @@ static void handle_prelogin_response(v380_camera *cam,
                  "camera=%s stream=%s result=%u", cam->cfg->name,
                  quality_name(st), result);
         enter_backoff(cam, st, loop, "prelogin_error");
-    } else {
-        /* The prelogin connection closes before the media login. */
-        close_socket(cam, st, loop);
+    } else if (adopt_control(cam, st, loop)) {
         start_media(cam, st, loop);
     }
 }
@@ -1572,11 +1839,39 @@ static void flush_ptz(v380_camera *cam, v380_loop *loop)
             return;
         }
     }
-    if (!v380_ptz_queue_has_pending(&cam->ptz) && (st->watch_slot >= 0)) {
+    if (!v380_ptz_queue_has_pending(&cam->ptz) &&
+        (st->audio_cmd_left == 0u) && (st->watch_slot >= 0)) {
         if (v380_loop_watch_set(loop, st->watch_slot, V380_LO_IN) != 0) {
             enter_backoff(cam, st, loop, "watch_failed");
         }
     }
+}
+
+/* Arms the timer that advances the active move; tick_ms is the time to its
+ * next repeat or to the final stop. Returns false when no timer is free. */
+static bool arm_ptz_tick(v380_camera *cam, v380_loop *loop, uint32_t tick_ms)
+{
+    int h = v380_loop_timer(loop, tick_ms, V380_LK_PTZ_TIMER, cam->index, 0u);
+    if (h < 0) {
+        v380_log(V380_LOG_WARN, V380_CAM_COMPONENT, "ptz_timer_failed",
+                 "camera=%s errno=%d", cam->cfg->name, -h);
+        return false;
+    }
+    cam->ptz_timer = h;
+    return true;
+}
+
+/* Makes cmd the active move for hold_ms and arms its first repeat tick
+ * (docs/PROTOCOL.md section 9: movement is driven by repeated frames).
+ * Returns false when the timer cannot be armed. */
+static bool start_ptz_move(v380_camera *cam, v380_loop *loop,
+                           v380_ptz_cmd cmd, uint32_t hold_ms, uint64_t now)
+{
+    cam->ptz_active_cmd = cmd;
+    cam->ptz_deadline_ms = now + (uint64_t)hold_ms;
+    uint32_t tick =
+        (hold_ms < V380_PTZ_REPEAT_MS) ? hold_ms : V380_PTZ_REPEAT_MS;
+    return arm_ptz_tick(cam, loop, tick);
 }
 
 v380_ptz_err v380_camera_ptz_move(v380_camera *cam, v380_loop *loop,
@@ -1600,7 +1895,11 @@ v380_ptz_err v380_camera_ptz_move(v380_camera *cam, v380_loop *loop,
     } else if (hold > V380_PTZ_STOP_MAX_MS) {
         hold = V380_PTZ_STOP_MAX_MS;
     }
-    v380_ptz_err rc = v380_ptz_queue_push(&cam->ptz, cmd, monotonic_ms());
+    if (cam->cfg->ptz_step) {
+        hold = V380_PTZ_STEP_MS; /* one press, one short step */
+    }
+    uint64_t now = monotonic_ms();
+    v380_ptz_err rc = v380_ptz_queue_push(&cam->ptz, cmd, now);
     if (rc != V380_PTZ_OK) {
         return rc;
     }
@@ -1608,13 +1907,18 @@ v380_ptz_err v380_camera_ptz_move(v380_camera *cam, v380_loop *loop,
         cam->ptz_stream = qi;
     }
     cancel_ptz_timer(cam, loop);
+    bool moving = false;
     if (cmd != V380_PTZ_STOP) {
-        int h = v380_loop_timer(loop, hold, V380_LK_PTZ_TIMER, cam->index, 0u);
-        if (h < 0) {
-            v380_log(V380_LOG_WARN, V380_CAM_COMPONENT, "ptz_timer_failed",
-                     "camera=%s errno=%d", cam->cfg->name, -h);
-        } else {
-            cam->ptz_timer = h;
+        moving = start_ptz_move(cam, loop, cmd, hold, now);
+    }
+    if (!moving) {
+        /* An explicit stop is already queued. A move whose timer could not be
+         * armed must not start, because nothing would end it: the neutral
+         * frame takes the place of the direction frame still in the queue. */
+        cam->ptz_active_cmd = V380_PTZ_STOP;
+        cam->ptz_deadline_ms = 0u;
+        if (cmd != V380_PTZ_STOP) {
+            v380_ptz_queue_push_autostop(&cam->ptz);
         }
     }
     v380_log(V380_LOG_INFO, V380_CAM_COMPONENT, "ptz_cmd",
@@ -1641,10 +1945,40 @@ void v380_camera_on_ptz_timer(v380_camera *cam, v380_loop *loop)
     if (find_streaming_quality(cam) < 0) {
         v380_ptz_queue_clear(&cam->ptz);
         cam->ptz_stream = -1;
+        cam->ptz_active_cmd = V380_PTZ_STOP;
+        cam->ptz_deadline_ms = 0u;
         return;
     }
+    uint64_t now = monotonic_ms();
+    if ((cam->ptz_active_cmd != V380_PTZ_STOP) &&
+        (now < cam->ptz_deadline_ms)) {
+        uint64_t rem = cam->ptz_deadline_ms - now;
+        uint32_t tick = (rem < (uint64_t)V380_PTZ_REPEAT_MS)
+                            ? (uint32_t)rem
+                            : V380_PTZ_REPEAT_MS;
+        if (arm_ptz_tick(cam, loop, tick)) {
+            v380_ptz_queue_push_repeat(&cam->ptz, cam->ptz_active_cmd);
+            flush_ptz(cam, loop);
+            return;
+        }
+        /* No timer is left to end the move: stop it now. */
+    }
+    cam->ptz_active_cmd = V380_PTZ_STOP;
+    cam->ptz_deadline_ms = 0u;
     v380_ptz_queue_push_autostop(&cam->ptz);
     flush_ptz(cam, loop);
+}
+
+/* Media-socket writability while STREAMING: finish a partial audio-enable
+ * command before sending PTZ frames. */
+static void on_streaming_writable(v380_camera *cam, v380_camera_stream *st,
+                                  size_t qi, v380_loop *loop)
+{
+    if (st->audio_cmd_left > 0u) {
+        flush_audio_cmd(cam, st, loop);
+    } else if (cam->ptz_stream == (int)qi) {
+        flush_ptz(cam, loop);
+    }
 }
 
 void v380_camera_on_event(v380_camera *cam, size_t qi, v380_loop *loop,
@@ -1699,8 +2033,8 @@ void v380_camera_on_event(v380_camera *cam, size_t qi, v380_loop *loop,
             on_readable(cam, st, loop);
         }
         if ((st->state == V380_CAM_STREAMING) &&
-            ((events & V380_LO_OUT) != 0) && (cam->ptz_stream == (int)qi)) {
-            flush_ptz(cam, loop);
+            ((events & V380_LO_OUT) != 0)) {
+            on_streaming_writable(cam, st, qi, loop);
         }
         break;
     case V380_CAM_IDLE:

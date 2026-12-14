@@ -11,6 +11,8 @@
 #include <errno.h>
 #include <netinet/in.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <time.h>
 
 static int backoff_sequence(void)
 {
@@ -205,6 +207,260 @@ static int on_demand_lifecycle(void)
     return 0;
 }
 
+/* Control channel (docs/PROTOCOL.md section 4). Attaches fd as the stream's
+ * control connection the way adopt_control() does, without the socket move.
+ * CHECKV: a helper may not return a status. */
+static void attach_control(v380_camera_stream *st, v380_loop *l, int fd)
+{
+    st->ctrl_fd = fd;
+    st->ctrl_watch_slot =
+        v380_loop_watch(l, fd, V380_LK_CAMERA_CTRL, 0u, V380_LO_IN);
+    st->ctrl_timer = v380_loop_timer(l, V380_CAM_CTRL_FIRST_MS,
+                                     V380_LK_CTRL_TIMER, 0u,
+                                     V380_CAM_CTRL_PERIOD_MS);
+    CHECKV((st->ctrl_watch_slot >= 0) && (st->ctrl_timer >= 0));
+}
+
+/* A nonblocking socketpair standing in for a camera connection. */
+static int open_pair(int sv[2])
+{
+    return socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0,
+                      sv);
+}
+
+/* The heartbeat timer writes the constant 0xbc frame onto the control
+ * connection and leaves nothing queued once the beat is complete. */
+static int ctrl_timer_sends_heartbeat(void)
+{
+    v380_loop *l = v380_loop_new();
+    CHECK(l != NULL);
+    v380_camera_config cfg;
+    fill_camera_config(&cfg);
+    v380_camera cam;
+    CHECK(v380_camera_init(&cam, &cfg, 0u, false) == 0);
+    v380_camera_stream *st = &cam.streams[0];
+    int sv[2] = { -1, -1 };
+    CHECK(open_pair(sv) == 0);
+    attach_control(st, l, sv[0]);
+
+    v380_camera_on_ctrl_timer(&cam, V380_STREAM_SD, l);
+    CHECK(st->ctrl_tx_left == 0u);
+    uint8_t expect[V380_PRELOGIN_CTRL_FRAME_SIZE];
+    v380_prelogin_build_heartbeat(expect);
+    uint8_t got[V380_PRELOGIN_CTRL_FRAME_SIZE];
+    size_t len = 0;
+    CHECK(v380_net_read(sv[1], got, sizeof(got), &len) == V380_NET_OK);
+    CHECK(len == sizeof(got));
+    CHECK(memcmp(got, expect, sizeof(got)) == 0);
+
+    v380_camera_shutdown(&cam, l);
+    CHECK(v380_net_close(sv[1]) == V380_NET_OK);
+    v380_loop_free(l);
+    return 0;
+}
+
+/* The camera sends no payload on the control connection: whatever arrives is
+ * drained and ignored, and the stream carries on. */
+static int ctrl_data_is_ignored(void)
+{
+    v380_loop *l = v380_loop_new();
+    CHECK(l != NULL);
+    v380_camera_config cfg;
+    fill_camera_config(&cfg);
+    v380_camera cam;
+    CHECK(v380_camera_init(&cam, &cfg, 0u, false) == 0);
+    v380_camera_stream *st = &cam.streams[0];
+    int sv[2] = { -1, -1 };
+    CHECK(open_pair(sv) == 0);
+    attach_control(st, l, sv[0]);
+    st->state = V380_CAM_MEDIA_RX;
+
+    static const uint8_t junk[5] = {1u, 2u, 3u, 4u, 5u};
+    size_t len = sizeof(junk);
+    CHECK(v380_net_write(sv[1], junk, &len) == V380_NET_OK);
+    v380_camera_on_ctrl_event(&cam, V380_STREAM_SD, l, V380_LO_IN);
+    CHECK(st->state == V380_CAM_MEDIA_RX);
+    CHECK(st->ctrl_fd == sv[0]);
+    CHECK(st->stats.reconnects == 0u);
+
+    v380_camera_shutdown(&cam, l);
+    CHECK(v380_net_close(sv[1]) == V380_NET_OK);
+    v380_loop_free(l);
+    return 0;
+}
+
+/* Losing the control connection ends the session: the stream drops the
+ * control channel and enters the normal reconnect path, whether the camera
+ * closed it (IN, then EOF) or the socket failed. */
+static int ctrl_loss_enters_backoff(uint32_t events, v380_cam_state state)
+{
+    v380_loop *l = v380_loop_new();
+    CHECK(l != NULL);
+    v380_camera_config cfg;
+    fill_camera_config(&cfg);
+    v380_camera cam;
+    CHECK(v380_camera_init(&cam, &cfg, 0u, false) == 0);
+    v380_camera_stream *st = &cam.streams[0];
+    int sv[2] = { -1, -1 };
+    CHECK(open_pair(sv) == 0);
+    attach_control(st, l, sv[0]);
+    st->state = state;
+
+    bool peer_closed = (events & V380_LO_IN) != 0;
+    if (peer_closed) {
+        CHECK(v380_net_close(sv[1]) == V380_NET_OK);
+    }
+    v380_camera_on_ctrl_event(&cam, V380_STREAM_SD, l, events);
+    CHECK(st->state == V380_CAM_BACKOFF);
+    CHECK(st->ctrl_fd < 0);
+    CHECK(st->ctrl_watch_slot < 0);
+    CHECK(st->ctrl_timer < 0);
+    CHECK(st->stats.reconnects == 1u);
+    CHECK(st->timer >= 0); /* the retry timer is armed */
+
+    v380_camera_shutdown(&cam, l);
+    if (!peer_closed) {
+        CHECK(v380_net_close(sv[1]) == V380_NET_OK);
+    }
+    v380_loop_free(l);
+    return 0;
+}
+
+static int ctrl_eof_enters_backoff(void)
+{
+    return ctrl_loss_enters_backoff(V380_LO_IN, V380_CAM_MEDIA_RX);
+}
+
+static int ctrl_error_enters_backoff(void)
+{
+    return ctrl_loss_enters_backoff(V380_LO_ERROR, V380_CAM_STREAMING);
+}
+
+/* A move is driven by its repeat timer. When no timer is free the move must
+ * not start: the wire carries the neutral frame, not the direction frame. */
+static int ptz_without_timer_stays_stopped(void)
+{
+    v380_loop *l = v380_loop_new();
+    CHECK(l != NULL);
+    int handles[V380_LOOP_MAX_TIMERS];
+    for (int i = 0; i < V380_LOOP_MAX_TIMERS; i++) {
+        handles[i] = v380_loop_timer(l, 60000u, V380_LK_TIMER, (uint32_t)i, 0);
+        CHECK(handles[i] >= 0);
+    }
+    v380_camera_config cfg;
+    fill_camera_config(&cfg);
+    v380_camera cam;
+    CHECK(v380_camera_init(&cam, &cfg, 0u, false) == 0);
+    v380_camera_stream *st = &cam.streams[0];
+    int sv[2] = { -1, -1 };
+    CHECK(open_pair(sv) == 0);
+    st->fd = sv[0];
+    st->state = V380_CAM_STREAMING;
+    cam.ptz_cap = true;
+
+    CHECK(v380_camera_ptz_move(&cam, l, V380_PTZ_RIGHT, 1000u) ==
+          V380_PTZ_OK);
+    CHECK(cam.ptz_timer < 0);
+    CHECK(cam.ptz_active_cmd == V380_PTZ_STOP);
+    uint8_t expect[V380_PTZ_FRAME_SIZE];
+    uint8_t got[V380_PTZ_FRAME_SIZE];
+    CHECK(v380_ptz_build_frame(V380_PTZ_STOP, expect));
+    size_t len = 0;
+    CHECK(v380_net_read(sv[1], got, sizeof(got), &len) == V380_NET_OK);
+    CHECK(len == sizeof(got));
+    CHECK(memcmp(got, expect, sizeof(got)) == 0);
+
+    v380_camera_shutdown(&cam, l);
+    CHECK(v380_net_close(sv[1]) == V380_NET_OK);
+    v380_loop_free(l);
+    return 0;
+}
+
+/* The sound/audio-enable command queued at STREAMING reaches the media
+ * connection when its delay expires (docs/PROTOCOL.md section 6). */
+static int audio_cmd_written_on_timer(void)
+{
+    v380_loop *l = v380_loop_new();
+    CHECK(l != NULL);
+    v380_camera_config cfg;
+    fill_camera_config(&cfg);
+    v380_camera cam;
+    CHECK(v380_camera_init(&cam, &cfg, 0u, false) == 0);
+    v380_camera_stream *st = &cam.streams[0];
+    int sv[2] = { -1, -1 };
+    CHECK(open_pair(sv) == 0);
+    st->fd = sv[0];
+    st->state = V380_CAM_STREAMING;
+    st->audio_enabled = true;
+    v380_media_build_audio_enable(true, st->audio_cmd);
+    st->audio_cmd_left = V380_MEDIA_CMD_SIZE;
+    st->audio_cmd_timer =
+        v380_loop_timer(l, V380_CAM_AUDIO_CMD_DELAY_MS,
+                        V380_LK_AUDIO_CMD_TIMER, 0u, 0);
+    CHECK(st->audio_cmd_timer >= 0);
+
+    v380_camera_on_audio_cmd_timer(&cam, V380_STREAM_SD, l);
+    CHECK(st->audio_cmd_timer < 0);
+    CHECK(st->audio_cmd_left == 0u);
+    uint8_t expect[V380_MEDIA_CMD_SIZE];
+    uint8_t got[V380_MEDIA_CMD_SIZE];
+    v380_media_build_audio_enable(true, expect);
+    size_t len = 0;
+    CHECK(v380_net_read(sv[1], got, sizeof(got), &len) == V380_NET_OK);
+    CHECK(len == sizeof(got));
+    CHECK(memcmp(got, expect, sizeof(got)) == 0);
+
+    /* The session ending first drops the command instead of sending it. */
+    v380_media_build_audio_enable(true, st->audio_cmd);
+    st->audio_cmd_left = V380_MEDIA_CMD_SIZE;
+    st->state = V380_CAM_MEDIA_RX;
+    v380_camera_on_audio_cmd_timer(&cam, V380_STREAM_SD, l);
+    CHECK(st->audio_cmd_left == 0u);
+    len = 0u;
+    CHECK(v380_net_read(sv[1], got, sizeof(got), &len) == V380_NET_WOULD_BLOCK);
+
+    v380_camera_shutdown(&cam, l);
+    CHECK(v380_net_close(sv[1]) == V380_NET_OK);
+    v380_loop_free(l);
+    return 0;
+}
+
+/* ptz_step = on: a move lasts one V380_PTZ_STEP_MS however long the client
+ * asked to hold; the default keeps the requested hold. */
+static int ptz_step_caps_hold(void)
+{
+    static const bool step_mode[2] = { false, true };
+    for (int i = 0; i < 2; i++) {
+        v380_loop *l = v380_loop_new();
+        CHECK(l != NULL);
+        v380_camera_config cfg;
+        fill_camera_config(&cfg);
+        cfg.ptz_step = step_mode[i];
+        v380_camera cam;
+        CHECK(v380_camera_init(&cam, &cfg, 0u, false) == 0);
+        v380_camera_stream *st = &cam.streams[0];
+        int sv[2] = { -1, -1 };
+        CHECK(open_pair(sv) == 0);
+        st->fd = sv[0];
+        st->state = V380_CAM_STREAMING;
+        cam.ptz_cap = true;
+
+        struct timespec now;
+        CHECK(clock_gettime(CLOCK_MONOTONIC, &now) == 0);
+        uint64_t before = (uint64_t)now.tv_sec * 1000u;
+        CHECK(v380_camera_ptz_move(&cam, l, V380_PTZ_RIGHT, 2000u) ==
+              V380_PTZ_OK);
+        uint32_t want = step_mode[i] ? V380_PTZ_STEP_MS : 2000u;
+        uint64_t hold = cam.ptz_deadline_ms - before;
+        CHECK((hold >= want) && (hold < want + 1000u));
+
+        v380_camera_shutdown(&cam, l);
+        CHECK(v380_net_close(sv[1]) == V380_NET_OK);
+        v380_loop_free(l);
+    }
+    return 0;
+}
+
 int main(void)
 {
     RUN(backoff_sequence);
@@ -217,5 +473,12 @@ int main(void)
     RUN(unconfigured_stream_stays_idle);
     RUN(timer_exhaustion_aborts);
     RUN(on_demand_lifecycle);
+    RUN(ctrl_timer_sends_heartbeat);
+    RUN(ctrl_data_is_ignored);
+    RUN(ctrl_eof_enters_backoff);
+    RUN(ctrl_error_enters_backoff);
+    RUN(ptz_without_timer_stays_stopped);
+    RUN(audio_cmd_written_on_timer);
+    RUN(ptz_step_caps_hold);
     return test_report();
 }

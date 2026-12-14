@@ -8,9 +8,11 @@
 # parallel, a prelogin failure result, a missing prelogin response, a media
 # failure result, the media-login timeout, invalid fragment headers with
 # resynchronization, H.265 detection (never exposed as H.264), the cmd 303
-# token check, and recovery when the camera starts serving a valid handshake
-# after failures. Every scenario asserts that no secret material appears in
-# the logs.
+# token check, recovery when the camera starts serving a valid handshake
+# after failures, the heartbeat on the kept-open 377/477 connection with the
+# sound/audio-enable command, and the reconnect when the camera closes that
+# control connection. Every scenario
+# asserts that no secret material appears in the logs.
 # args: <service binary> <mock camera binary> <rtsp probe binary>
 
 set -eu
@@ -149,7 +151,7 @@ check_no_secrets() {
 }
 
 check_mock_protocol() { # fails when the mock saw a protocol violation
-    if grep -qE '^(bad303|badcmd|badauth|badticket|badselector|badquality)' \
+    if grep -qE '^(bad303|badcmd|badauth|badticket|badselector|badquality|badctrl)' \
         "$base/mock.out"; then
         fail "mock observed a protocol violation: $(grep -E '^bad' "$base/mock.out" | head -n 1)"
     fi
@@ -353,6 +355,49 @@ stop_mock
 start_mock "$recovery_port" normal
 wait_log 'event=stream_up camera=front stream=sd width=640'
 check_mock_protocol
+check_no_secrets
+stop_svc
+stop_mock
+
+# --- scenario: heartbeat on the kept-open 377/477 connection -----------------
+
+start_mock 0 stream
+write_conf "$mock_port" sd
+start_svc
+wait_log 'event=stream_up camera=front stream=sd'
+# The first 0xbc heartbeat follows the 477 response by ~2.5 s and the next
+# ones every ~3 s: two beats prove the periodic timer, not only the first.
+# The app's sound/audio-enable command follows cmd 303 on the media
+# connection (docs/PROTOCOL.md section 6); audio = on sends the "on" form.
+wait_mock '^audio_cmd on$'
+i=0
+while [ "$(grep -c '^ctrl_hb$' "$base/mock.out")" -lt 2 ] && [ $i -lt 150 ]; do
+    i=$((i + 1))
+    sleep 0.1
+done
+[ "$(grep -c '^ctrl_hb$' "$base/mock.out")" -ge 2 ] ||
+    fail "control connection carried no periodic heartbeat"
+check_mock_protocol
+check_no_secrets
+stop_svc
+stop_mock
+
+# --- scenario: the camera closes the control connection ----------------------
+
+start_mock 0 ctrlclose
+write_conf "$mock_port" sd
+start_svc
+# A lost control channel takes the whole session down: the stream reconnects
+# through the bounded backoff like after any other lost connection.
+wait_log 'event=reconnect.*reason=ctrl_eof'
+i=0
+while [ "$(grep -c 'event=reconnect.*reason=ctrl_eof' "$base/svc.log")" -lt 2 ] &&
+      [ $i -lt 150 ]; do
+    i=$((i + 1))
+    sleep 0.1
+done
+[ "$(grep -c 'event=reconnect.*reason=ctrl_eof' "$base/svc.log")" -ge 2 ] ||
+    fail "stream did not retry after losing the control connection"
 check_no_secrets
 stop_svc
 stop_mock

@@ -59,12 +59,21 @@ or digit; they appear in RTSP URLs and log fields.
 | `password_file` | path, 1..1023 bytes | yes |
 | `streams` | unique subset of `sd,hd`, at least one | yes |
 | `audio` | `on`, `off` (default `on`) | no |
+| `ptz_step` | `on`, `off` (default `off`) | no |
 
 Duplicate camera names and duplicate device ids are errors.
 
 The camera sends audio regardless of the cmd 301 audio selector, so
 `audio = off` keeps the media session but discards type-`0x1a` frames locally
-and omits the PCMA track from SDP (and ONVIF in M7).
+and omits the PCMA track from SDP and ONVIF.
+
+`ptz_step` changes how ONVIF PTZ moves behave, and only matters for a camera
+that advertises PTZ capability (`ptz=1` in its `auth_ok` log line). The motor
+has a single speed: with the default `off`, a `ContinuousMove` keeps the camera
+moving for as long as the client asks (its `Timeout`, 500 ms when omitted),
+like the app's press-and-hold. With `ptz_step = on` every move is cut to one
+300 ms step, about 32 px at 720p on the tested camera, whatever `Timeout` was
+requested, so one press is one small nudge and the camera stops by itself.
 
 ## Streams
 

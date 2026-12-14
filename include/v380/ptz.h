@@ -18,6 +18,11 @@
 #define V380_PTZ_STOP_DEFAULT_MS 500u
 #define V380_PTZ_STOP_MIN_MS 100u
 #define V380_PTZ_STOP_MAX_MS 5000u
+#define V380_PTZ_REPEAT_MS 100u /* 10 Hz repeat while ContinuousMove is active */
+/* ptz_step = on: one press is one move of this length. On the tested v31
+ * camera 0.3 s (three direction frames) is the shortest move that is never
+ * dropped, about 32 px at 720p; 0.2 s was dropped in half of the tries. */
+#define V380_PTZ_STEP_MS 300u
 
 typedef enum {
     V380_PTZ_STOP = 0,
@@ -83,6 +88,10 @@ void v380_ptz_queue_clear(v380_ptz_queue *q);
 /* Enqueues an internal auto-stop (bypasses rate limit and evicts any unstarted
  * queued moves so motors always stop on timeout). */
 void v380_ptz_queue_push_autostop(v380_ptz_queue *q);
+
+/* Enqueues a 10 Hz repeat frame for an active ContinuousMove (bypasses rate
+ * limit; no-op if a frame is already queued or in flight). */
+void v380_ptz_queue_push_repeat(v380_ptz_queue *q, v380_ptz_cmd cmd);
 
 /* Ensures q->tx_buf holds the next pending 16-byte frame; returns true when
  * bytes are ready to write (q->tx_off < q->tx_len). */

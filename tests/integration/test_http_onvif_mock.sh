@@ -90,7 +90,7 @@ stop_mocks() {
     mock2_pid=0
 }
 
-write_conf() { # $1=stream_mode, $2=port1, $3=port2
+write_conf() { # $1=stream_mode, $2=port1, $3=port2, [$4=front ptz_step: on|off]
     rtsp_port=$("$probe" --free-port)
     http_port=$("$probe" --free-port)
     while [ "$http_port" = "$rtsp_port" ]; do http_port=$("$probe" --free-port); done
@@ -107,6 +107,7 @@ ip = 127.0.0.1
 port = $2
 streams = sd,hd
 audio = on
+ptz_step = ${4:-off}
 password_file = $pw
 
 [camera drive]
@@ -241,6 +242,7 @@ check_no_secrets_or_asserts
 stop_mocks
 
 # --- scenario 2: always streaming -> /readyz 200, /metrics, ONVIF, PTZ -------
+# (front uses the default press-and-hold PTZ)
 
 start_mock 1 0 # front: PTZ capable, audio=on
 start_mock 2 1 # drive: NO PTZ (MOCK_NO_PTZ=1), audio=off
@@ -393,6 +395,41 @@ grep -qE 'v380_camera_ptz_dropped_total\{camera="front"\} [1-9]' "$base/resp" ||
 if grep -qE '12345|67890' "$base/resp"; then
     fail "/metrics leaked camera device ID"
 fi
+
+stop_svc
+check_no_secrets_or_asserts
+stop_mocks
+
+# --- scenario 4: ptz_step = on cuts every move to one 300 ms step ------------
+
+start_mock 1 0 # front: PTZ capable
+start_mock 2 1
+write_conf always "$mock1_port" "$mock2_port" on
+start_svc
+wait_log 'event=h264_ready camera=front stream=sd'
+
+right_before=$(grep -c '^ptz right$' "$base/mock1.out" || true)
+stop_before=$(grep -c '^ptz stop$' "$base/mock1.out" || true)
+# A 2 s hold is asked for; the camera must get three direction frames (0,
+# 100, 200 ms) and the neutral frame at 300 ms instead of twenty of them.
+st=$(soap_post /onvif/ptz_service '<tptz:ContinuousMove><tptz:ProfileToken>front_sd</tptz:ProfileToken><tptz:Velocity><tt:PanTilt x="0.8" y="0.0"/></tptz:Velocity><tptz:Timeout>PT2S</tptz:Timeout></tptz:ContinuousMove>')
+[ "$st" = "200" ] || fail "step-mode ContinuousMove returned $st"
+i=0
+while [ "$(grep -c '^ptz stop$' "$base/mock1.out")" -le "$stop_before" ] &&
+      [ $i -lt 100 ]; do
+    i=$((i + 1))
+    sleep 0.1
+done
+[ "$(grep -c '^ptz stop$' "$base/mock1.out")" -gt "$stop_before" ] ||
+    fail "step mode did not stop by itself"
+sleep 0.5 # past the asked-for hold's first repeats: no frame may follow
+right_after=$(grep -c '^ptz right$' "$base/mock1.out" || true)
+[ "$((right_after - right_before))" -eq 3 ] ||
+    fail "step mode sent $((right_after - right_before)) direction frames, expected 3"
+st=$(soap_post /onvif/ptz_service '<tptz:GetStatus><tptz:ProfileToken>front_sd</tptz:ProfileToken></tptz:GetStatus>')
+[ "$st" = "200" ] || fail "GetStatus after the step returned $st"
+grep -q '<tt:PanTilt>IDLE</tt:PanTilt>' "$base/resp" ||
+    fail "GetStatus not IDLE after the step"
 
 stop_svc
 check_no_secrets_or_asserts

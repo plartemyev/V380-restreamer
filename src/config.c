@@ -57,6 +57,7 @@ typedef struct {
     bool cam_set_password_file;
     bool cam_set_streams;
     bool cam_set_audio;
+    bool cam_set_ptz_step;
     bool mem_mode;
     const char *pw_buf;
     size_t pw_len;
@@ -702,26 +703,30 @@ static v380_config_err apply_camera_ip(parser_ctx *p, v380_camera_config *cam,
     return V380_CONFIG_OK;
 }
 
-static v380_config_err apply_camera_audio(parser_ctx *p,
-                                          v380_camera_config *cam,
-                                          const char *key, size_t klen,
-                                          const char *val, size_t vlen,
-                                          unsigned line)
+/* An on|off camera key (audio, ptz_step). dup marks the key as seen so a
+ * second occurrence is a duplicate; *target receives the value. */
+static v380_config_err apply_camera_switch(parser_ctx *p, const char *key,
+                                           size_t klen, const char *val,
+                                           size_t vlen, unsigned line,
+                                           bool *dup, bool *target)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(cam != NULL) ||
-        !V380_ASSERT(val != NULL)) {
+    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(val != NULL) ||
+        !V380_ASSERT(dup != NULL) || !V380_ASSERT(target != NULL)) {
         return V380_CONFIG_E_SYNTAX;
     }
-    v380_config_err rc = dup_key(p, key, klen, line, &p->cam_set_audio);
+    v380_config_err rc = dup_key(p, key, klen, line, dup);
     if (rc != V380_CONFIG_OK) {
         return rc;
     }
     if (span_is(val, vlen, "on")) {
-        cam->audio = true;
+        *target = true;
     } else if (span_is(val, vlen, "off")) {
-        cam->audio = false;
+        *target = false;
     } else {
-        set_err(p, line, "audio must be on|off");
+        char msg[V380_CONFIG_MSG_MAX];
+        (void)snprintf(msg, sizeof(msg), "%.*s must be on|off", (int)klen,
+                       key);
+        set_err(p, line, msg);
         return V380_CONFIG_E_VALUE;
     }
     return V380_CONFIG_OK;
@@ -766,7 +771,12 @@ static v380_config_err apply_camera_key(parser_ctx *p, const char *key,
         return parse_streams(p, val, vlen, line);
     }
     if (span_is(key, klen, "audio")) {
-        return apply_camera_audio(p, cam, key, klen, val, vlen, line);
+        return apply_camera_switch(p, key, klen, val, vlen, line,
+                                   &p->cam_set_audio, &cam->audio);
+    }
+    if (span_is(key, klen, "ptz_step")) {
+        return apply_camera_switch(p, key, klen, val, vlen, line,
+                                   &p->cam_set_ptz_step, &cam->ptz_step);
     }
     set_err_tok(p, line, "unknown key", key, klen);
     return V380_CONFIG_E_UNKNOWN_KEY;
@@ -825,6 +835,7 @@ static v380_config_err parse_section(parser_ctx *p, const char *s, size_t n,
         p->cam_set_password_file = false;
         p->cam_set_streams = false;
         p->cam_set_audio = false;
+        p->cam_set_ptz_step = false;
         return V380_CONFIG_OK;
     }
     set_err_tok(p, line, "unknown section", s, n);

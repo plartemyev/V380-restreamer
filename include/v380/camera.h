@@ -9,10 +9,12 @@
  *
  * with every failure entering BACKOFF (exponential for network-class
  * failures, minute-scale for auth rejections). AUTH+PRELOGIN+MEDIA each run
- * on their own TCP connection (docs/PROTOCOL.md sections 1, 4, 5). The
- * state machine is driven by the service dispatcher; each stream owns one
- * socket watcher and at most one outstanding loop timer, keyed by the
- * stream slot id = camera index * 2 + quality.
+ * on their own TCP connection (docs/PROTOCOL.md sections 1, 4, 5); after
+ * PRELOGIN_RX the prelogin connection stays open as the stream's control
+ * channel and carries the periodic heartbeat. The state machine is driven by
+ * the service dispatcher; each stream owns a media socket and, once adopted,
+ * a control socket, each with one watcher and at most one outstanding timer
+ * of each kind, keyed by the stream slot id = camera index * 2 + quality.
  *
  * STREAMING assembles the media frames (src/frame.c): video is decrypted
  * with the 64/80-byte stride and validated as H.264, audio (M5) with a
@@ -31,7 +33,9 @@
 #include "v380/crypto.h"
 #include "v380/frame.h"
 #include "v380/loop.h"
+#include "v380/media_login.h"
 #include "v380/net.h"
+#include "v380/prelogin.h"
 #include "v380/ptz.h"
 
 #include <stddef.h>
@@ -54,6 +58,14 @@
 /* Grace period before stopping an on_demand stream after its last subscriber
  * or DESCRIBE leaves; covers the DESCRIBE->SETUP gap and rapid reconnects. */
 #define V380_CAM_ONDEMAND_LINGER_MS 5000u
+/* Control-channel heartbeat on the kept-open 377/477 connection
+ * (docs/PROTOCOL.md section 4): the app's first beat follows the 477
+ * response by 2.4-2.8 s, then repeats every ~3.0 s. */
+#define V380_CAM_CTRL_FIRST_MS 2500u
+#define V380_CAM_CTRL_PERIOD_MS 3000u
+/* The app's sound/audio-enable command follows cmd 303 by 0.2-0.4 s
+ * (docs/PROTOCOL.md section 6). */
+#define V380_CAM_AUDIO_CMD_DELAY_MS 300u
 /* Streaming read buffer (PLAN.md section 7: camera read buffer 64 KiB). */
 #define V380_CAM_RX_SIZE 65536u
 
@@ -101,6 +113,21 @@ typedef struct {
     int fd;
     int watch_slot;
     int timer;
+    /* Control channel (docs/PROTOCOL.md section 4): the 377/477 connection
+     * kept open for the live session once PRELOGIN_RX succeeds. It carries
+     * only the heartbeat; a periodic timer refills ctrl_tx, which is
+     * non-empty only while a beat is partly written. */
+    int ctrl_fd;
+    int ctrl_watch_slot;
+    int ctrl_timer;
+    uint8_t ctrl_tx[V380_PRELOGIN_CTRL_FRAME_SIZE];
+    size_t ctrl_tx_left;
+    /* Sound/audio-enable command queued when a session reaches STREAMING and
+     * written to the media connection once audio_cmd_timer expires.
+     * audio_cmd_left is non-zero only until the frame is fully written. */
+    int audio_cmd_timer;
+    uint8_t audio_cmd[V380_MEDIA_CMD_SIZE];
+    size_t audio_cmd_left;
     uint32_t failures; /* consecutive network-class failures */
     uint32_t demand;   /* active RTSP clients waiting for SDP or bound */
     /* Monotonic deadlines for on_demand idle stop and active backoff; 0 when
@@ -175,10 +202,12 @@ typedef struct {
     bool caps_known;
     bool ptz_cap;
     uint8_t ptz_type;
-    /* Per-camera PTZ queue and auto-stop timer (PLAN.md section 12.3). */
+    /* Per-camera PTZ queue, 10 Hz repeat, and auto-stop timer (PLAN 12.3). */
     v380_ptz_queue ptz;
     int ptz_timer;
     int ptz_stream; /* streaming quality index carrying PTZ, or -1 */
+    v380_ptz_cmd ptz_active_cmd;
+    uint64_t ptz_deadline_ms;
     v380_camera_stream streams[V380_STREAM_COUNT];
 } v380_camera;
 
@@ -227,20 +256,38 @@ void v380_camera_on_event(v380_camera *cam, size_t qi, v380_loop *loop,
 void v380_camera_on_timer(v380_camera *cam, size_t qi, v380_loop *loop);
 
 /* Enqueues a PTZ command onto an active STREAMING session of cam, subject to
- * capability check, 5 cmd/s rate limit, and depth-8 queue cap. A move arms
- * the auto-stop timer (stop_ms == 0 uses V380_PTZ_STOP_DEFAULT_MS). */
+ * capability check, 5 cmd/s rate limit, and depth-8 queue cap. A move is
+ * driven by repeating its direction frame every V380_PTZ_REPEAT_MS until the
+ * hold time ends (stop_ms == 0 uses V380_PTZ_STOP_DEFAULT_MS). With the
+ * camera's ptz_step option the hold is always V380_PTZ_STEP_MS. */
 [[nodiscard]] v380_ptz_err v380_camera_ptz_move(v380_camera *cam,
                                                 v380_loop *loop,
                                                 v380_ptz_cmd cmd,
                                                 uint32_t stop_ms);
 
-/* Enqueues an explicit PTZ stop and cancels any pending auto-stop timer. */
+/* Enqueues an explicit PTZ stop and cancels any pending movement timer. */
 [[nodiscard]] v380_ptz_err v380_camera_ptz_stop(v380_camera *cam,
                                                 v380_loop *loop);
 
-/* Handles expiry of cam's PTZ auto-stop timer: sends PTZ_STOP on the active
- * media connection. */
+/* Handles expiry of cam's PTZ movement timer: repeats the active direction
+ * frame on the media connection while the hold time lasts, then sends
+ * PTZ_STOP. */
 void v380_camera_on_ptz_timer(v380_camera *cam, v380_loop *loop);
+
+/* Handles socket readiness flags (V380_LO_*) for the control channel of
+ * stream quality qi. Inbound bytes are drained and ignored; EOF or an error
+ * tears the stream down into its reconnect path. */
+void v380_camera_on_ctrl_event(v380_camera *cam, size_t qi, v380_loop *loop,
+                               uint32_t events);
+
+/* Handles expiry of the control-channel heartbeat timer of stream quality
+ * qi: queues the next heartbeat on the control connection. */
+void v380_camera_on_ctrl_timer(v380_camera *cam, size_t qi, v380_loop *loop);
+
+/* Handles expiry of the sound/audio-enable timer of stream quality qi:
+ * writes the command onto the media connection. */
+void v380_camera_on_audio_cmd_timer(v380_camera *cam, size_t qi,
+                                    v380_loop *loop);
 
 /* Closes sockets, cancels timers, frees the frame buffers and AES contexts,
  * and zeroizes secret material. Safe to call after a failed init. */

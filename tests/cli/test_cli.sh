@@ -74,4 +74,17 @@ if "$bin" --config "$cfg" --check >/dev/null 2>&1; then
     fail "world-readable password file accepted"
 fi
 
+# ptz_step = on is reported on the camera line.
+chmod 600 "$pw"
+printf 'ptz_step = on\n' >> "$cfg"
+out=$("$bin" --config "$cfg" --check) || fail "--check rejected ptz_step = on"
+printf '%s\n' "$out" | grep -q 'camera front:.* ptz=step$' ||
+    fail "--check does not report ptz=step"
+sed 's/^ptz_step = on$/ptz_step = maybe/' "$cfg" > "$base/step.conf"
+if "$bin" --config "$base/step.conf" --check >"$base/step.out" 2>&1; then
+    fail "ptz_step = maybe accepted"
+fi
+grep -q 'ptz_step must be on|off' "$base/step.out" ||
+    fail "ptz_step error message: $(cat "$base/step.out")"
+
 echo "cli tests passed"

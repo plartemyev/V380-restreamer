@@ -2,8 +2,9 @@
 
 /* Media login packet layer (docs/PROTOCOL.md sections 5 and 6): the
  * 256-byte cmd 301 request, the 32-byte cmd 401 response with its optional
- * 6-byte all-zero ack, and the 256-byte cmd 303 stream start. Pure packet
- * functions; no sockets, no timers. */
+ * 6-byte all-zero ack, the 256-byte cmd 303 stream start, and the 16-byte
+ * sound/audio-enable command sent after it. Pure packet functions; no
+ * sockets, no timers. */
 
 #include "v380/media_login.h"
 
@@ -108,4 +109,17 @@ v380_media_err v380_media_build_start(uint8_t out[V380_MEDIA_REQ_SIZE])
     v380_wr_le32(out + 0, 303u);
     v380_wr_le32(out + 4, V380_MEDIA_START_TOKEN);
     return V380_MEDIA_E_OK;
+}
+
+void v380_media_build_audio_enable(bool audio_on,
+                                   uint8_t out[V380_MEDIA_CMD_SIZE])
+{
+    if (!V380_ASSERT(out != NULL)) {
+        return;
+    }
+    (void)memset(out, 0, V380_MEDIA_CMD_SIZE);
+    v380_wr_le32(out + 0, V380_MEDIA_CMD_AUDIO);
+    /* +4: channel 0. */
+    v380_wr_le16(out + 8,
+                 audio_on ? V380_MEDIA_AUDIO_ON : V380_MEDIA_AUDIO_OFF);
 }

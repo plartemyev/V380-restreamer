@@ -162,6 +162,16 @@ With
 .BR off ,
 incoming type-0x1a audio frames are discarded locally and the PCMA track is
 omitted from SDP and ONVIF profiles.
+.TP
+.B ptz_step
+Either
+.B off
+(default) or
+.BR on .
+With
+.BR on ,
+every ONVIF PTZ move is cut to one 300 ms step (about 32 px at 720p on the
+tested camera) instead of lasting for the requested timeout.
 .SH ENDPOINTS
 .SS RTSP
 Each configured quality is published at:
@@ -209,7 +219,11 @@ and PTZ
 .BR Stop ,
 .BR GetStatus ,
 gated by the camera's cmd 1168 PTZ capability and rate-limited to 5 commands
-per second with a 500 ms default auto-stop).
+per second; the direction frame is repeated at 10 Hz while a move lasts, which
+is the request's timeout, 500 ms when omitted, or one 300 ms step when the
+camera's
+.B ptz_step
+is on).
 .SH SIGNALS
 .TP
 .B SIGTERM, SIGINT, SIGHUP

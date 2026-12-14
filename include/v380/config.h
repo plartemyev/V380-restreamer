@@ -61,6 +61,11 @@ typedef struct {
     /* audio = on (default): the PCMA track is published (M5). The camera
      * streams audio regardless, so off drops type-0x1a frames locally. */
     bool audio;
+    /* ptz_step = on: every ONVIF ContinuousMove is cut to one short step
+     * (V380_PTZ_STEP_MS) whatever hold was asked for, so each press moves a
+     * small fixed distance and stops. Off (default) keeps the app's
+     * press-and-hold (docs/PROTOCOL.md section 9). */
+    bool ptz_step;
 } v380_camera_config;
 
 typedef struct {

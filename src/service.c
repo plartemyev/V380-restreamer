@@ -206,8 +206,14 @@ static void dispatch_camera(v380_loop_kind kind, uint32_t id,
     v380_camera *cam = &v380_svc.cameras[camera_index];
     if (kind == V380_LK_CAMERA) {
         v380_camera_on_event(cam, qi, v380_svc.loop, events);
-    } else {
+    } else if (kind == V380_LK_TIMER) {
         v380_camera_on_timer(cam, qi, v380_svc.loop);
+    } else if (kind == V380_LK_CAMERA_CTRL) {
+        v380_camera_on_ctrl_event(cam, qi, v380_svc.loop, events);
+    } else if (kind == V380_LK_CTRL_TIMER) {
+        v380_camera_on_ctrl_timer(cam, qi, v380_svc.loop);
+    } else {
+        v380_camera_on_audio_cmd_timer(cam, qi, v380_svc.loop);
     }
 }
 
@@ -249,6 +255,9 @@ void v380_service_dispatch(v380_loop_kind kind, uint32_t id, uint32_t events)
         break;
     case V380_LK_CAMERA:
     case V380_LK_TIMER:
+    case V380_LK_CAMERA_CTRL:
+    case V380_LK_CTRL_TIMER:
+    case V380_LK_AUDIO_CMD_TIMER:
         dispatch_camera(kind, id, events);
         break;
     case V380_LK_STATS_TIMER:

@@ -119,7 +119,7 @@ License: GPL-2.0-only. See `LICENSE`.
 | OS | Linux (aarch64 and x86_64), kernel 5.10+ |
 | Compilers | GCC >= 14 or Clang >= 18, `-Werror` in CI |
 | libc | glibc >= 2.43 for C23 `memset_explicit` (Arch ships 2.44) |
-| Build | Meson >= 1.4 + Ninja |
+| Build | Meson >= 1.6 + Ninja |
 | Crypto | OpenSSL libcrypto >= 3.0 (`EVP_*`, `RAND_bytes`) |
 | Event loop | Linux `epoll`, `signalfd`, timer min-heap, nonblocking sockets; single static dispatch, no callbacks |
 | Threads | Single reactor thread for v1; optional worker pool later |
@@ -362,8 +362,9 @@ Rules:
   frames per 10 s on 2026-12-11. Video-only mode must drop type-`0x1a` frames
   locally; the camera cannot be asked to stop them.
 - The app also sends a 16-byte `0x21` sound/audio-enable command after 303
-  (`0x1000` off, `0x1001` on). It is optional; the working LAN client omits it
-  and audio frames are still sent.
+  (`0x1000` off, `0x1001` on). The service sends it 300 ms after cmd 303 for
+  parity: `0x1001` for `audio = on`, `0x1000` for `audio = off`. The camera
+  streams without it and audio frames are sent either way.
 - Every media frame carries a 16-byte plaintext header with a global frame ID,
   media type, rate hint, and a shared 64-bit Unix-epoch-millisecond timestamp.
   Audio and video timestamps are only a few milliseconds apart; keep that
@@ -810,6 +811,12 @@ v1 keeps the explicit path.
   timer expires; both send a neutral frame.
 - Zoom is not implemented in v1; `GetNodes` advertises pan/tilt only.
 - Rate limit 5 commands/s per camera; stop timer default 500 ms; queue depth 8.
+- `ptz_step = on` (per camera, default off) cuts every `ContinuousMove` to one
+  300 ms step: three direction frames at 10 Hz, then neutral. On the tested
+  v31 camera that is the shortest move that was never dropped (about 32 px at
+  720p); a 0.2 s hold was dropped in half of the tries and a single frame
+  never moves. The frame rate does not change the motor speed (5 Hz and 10 Hz
+  covered the same distance), so the hold is the only speed control.
 - PTZ requires an active camera stream. If none, return a SOAP fault/503.
 - Keep the 377/477 prelogin connection open as the control channel and send
   the 16-byte `bc 00 ... 00` heartbeat about every 3 s. Drain/ignore inbound
@@ -902,8 +909,9 @@ v380-restreamer --help
   shared pool of 1024 x 64 KiB, 64 MiB in total) plus a fixed 20-packet
   (400 ms) audio ring per client. The extra MiB over the frame cap holds the
   RTP/FU-A and interleaved framing of a maximum-size access unit.
-- Event loop watcher table: 320 slots (32 camera streams + 64 RTSP clients x
-  up to 3 watchers for control + video/audio UDP RTCP + 32 HTTP + 2 listeners).
+- Event loop watcher table: 320 slots (32 camera streams + 32 control
+  channels + 64 RTSP clients x up to 3 watchers for control + video/audio
+  UDP RTCP + 32 HTTP + 2 listeners).
 - Max frame: 8 MiB; max fragment: 64 KiB; max audio payload: 1 KiB (496 bytes
   observed).
 

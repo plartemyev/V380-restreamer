@@ -202,8 +202,12 @@ static void print_summary(const v380_config *cfg)
                 first = false;
             }
         }
-        (void)printf(" mode=%s\n", cfg->server.always_on ? "always"
-                                                         : "on_demand");
+        (void)printf(" mode=%s", cfg->server.always_on ? "always"
+                                                       : "on_demand");
+        if (c->ptz_step) {
+            (void)printf(" ptz=step");
+        }
+        (void)printf("\n");
     }
 }
 

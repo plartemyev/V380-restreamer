@@ -49,6 +49,11 @@ first.
   Exporting `MOCK_NO_PTZ=1` clears the cmd 1168 PTZ capability bytes for
   testing non-PTZ capability gating; in `stream`/`heavy` modes the mock also
   reads incoming 16-byte PTZ command frames and prints `ptz <cmd>` or `badptz`.
+  After a 477 response the mock keeps the prelogin connection open as the
+  control channel, printing `ctrl_hb` or `badctrl` on each 16-byte frame;
+  `ctrlclose` closes it shortly after 477 for reconnect testing. In
+  `stream`/`heavy` modes the mock also prints `audio_cmd on|off` for the
+  sound/audio-enable command that follows cmd 303.
 
 ## Intentional state
 

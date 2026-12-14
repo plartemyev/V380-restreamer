@@ -7,10 +7,13 @@
  *   - cmd 1167: validates the envelope layout (and decrypts it when the
  *     test script exports MOCK_PASSWORD), replies 256 bytes (1168) with the
  *     configured result code and a synthetic ticket.
- *   - cmd 377: validates the ticket, replies 16 bytes (477).
+ *   - cmd 377: validates the ticket, replies 16 bytes (477), then keeps the
+ *     connection open as the control channel and validates 16-byte 0xbc
+ *     heartbeats (printing "ctrl_hb" or "badctrl").
  *   - cmd 301: validates the ticket, selector (0x1000), and quality,
  *     optionally sends the 6-byte zero ack, replies 32 bytes (401) with
- *     synthetic negotiated values, then validates cmd 303 and sends H.264
+ *     synthetic negotiated values, then validates cmd 303, reports the
+ *     sound/audio-enable command that follows it, and sends H.264
  *     frames from the synthetic clip in mock_clip.h: a spec-layout 16-byte
  *     media header, then Annex-B access units (SPS/PPS and IDR every tenth
  *     unit, non-IDR slices in between), encrypted with the derived media key
@@ -19,7 +22,7 @@
  *     header + 480 bytes contiguous AES-128-ECB) on a 10 ms monotonic tick.
  *
  * Modes: normal | ack | close | truncate | early | noprelogin |
- * badprelogin | badmedia | badframe | h265 | earlymedia | v30 | delay:<ms> |
+ * badprelogin | ctrlclose | badmedia | badframe | h265 | earlymedia | v30 | delay:<ms> |
  * mediadelay:<ms> | stream[:<frames>] | heavy[:<frames>]. Optional 4th
  * argument selects stream-mode audio:
  * tone (default) | silence | malformed | legacy | stop | none.
@@ -113,6 +116,7 @@ typedef enum {
     MODE_EARLY_CLOSE,/* close immediately after accept, before the request */
     MODE_NOPRELOGIN, /* close the prelogin connection without a response */
     MODE_BAD_PRELOGIN,  /* 477 with a failure result */
+    MODE_CTRL_CLOSE,    /* close the control connection shortly after 477 */
     MODE_BAD_MEDIA,     /* 401 with a failure result */
     MODE_BAD_FRAME,     /* invalid header/control bytes before the frames */
     MODE_H265,          /* one synthetic H.265 parameter-set access unit */
@@ -392,7 +396,48 @@ static void handle_prelogin(int fd, const uint8_t *cmd)
     uint32_t result = (mode == MODE_BAD_PRELOGIN) ? 1002u : 1001u;
     wr_le32(resp + 4, result);
     size_t n = (mode == MODE_TRUNCATE) ? 8u : 16u;
-    (void)write_all(fd, resp, n);
+    if (write_all(fd, resp, n) != 0) {
+        return;
+    }
+    if ((mode == MODE_BAD_PRELOGIN) || (mode == MODE_TRUNCATE)) {
+        return;
+    }
+    if (mode == MODE_CTRL_CLOSE) {
+        sleep_ms(150);
+        return;
+    }
+    /* Keep the 377/477 connection open as the control channel and validate
+     * incoming 16-byte 0xbc heartbeats until peer close or SIGTERM. */
+    struct timeval tv = { .tv_sec = 0, .tv_usec = 200000 };
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    static const uint8_t exp_hb[16] = {
+        0xbc, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    };
+    uint8_t hb[16];
+    size_t have = 0;
+    while (g_stop == 0) {
+        ssize_t r = read(fd, hb + have, sizeof(hb) - have);
+        if (r < 0) {
+            if ((errno == EINTR) || (errno == EAGAIN) || (errno == EWOULDBLOCK)) {
+                continue;
+            }
+            return;
+        }
+        if (r == 0) {
+            return;
+        }
+        have += (size_t)r;
+        if (have == sizeof(hb)) {
+            if (memcmp(hb, exp_hb, sizeof(exp_hb)) == 0) {
+                printf("ctrl_hb\n");
+            } else {
+                printf("badctrl\n");
+            }
+            fflush(stdout);
+            have = 0;
+        }
+    }
 }
 
 /* Loads clip access unit index (the clip is looped) behind the 16-byte
@@ -582,8 +627,9 @@ static int send_h265_frame(int fd, const uint8_t key[V380_CRYPTO_MEDIA_KEY_LEN])
                            MEDIA_HEADER_SIZE + sizeof(h265_au));
 }
 
-/* Drains any 16-byte PTZ command frames sent on the live media stream and
- * prints "ptz <cmd>" (or "badptz" if the bytes do not match PROTOCOL.md §9). */
+/* Drains the 16-byte frames sent on the live media stream: PTZ commands
+ * (PROTOCOL.md §9) print as "ptz <cmd>" and the sound/audio-enable command
+ * (§6) as "audio_cmd on|off"; anything else prints "badptz". */
 static void drain_ptz(int fd, uint8_t buf[16], size_t *have)
 {
     static const uint8_t cmds[5][16] = {
@@ -599,6 +645,13 @@ static void drain_ptz(int fd, uint8_t buf[16], size_t *have)
          0xe8, 0x03, 0xec, 0x03, 0x00, 0x00, 0x00, 0x00},
     };
     static const char *const names[5] = {"stop", "right", "left", "up", "down"};
+    /* Sound/audio-enable command (PROTOCOL.md §6): off, then on. */
+    static const uint8_t audio[2][16] = {
+        {0x01, 0x21, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+         0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+        {0x01, 0x21, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+         0x01, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+    };
     for (int step = 0; step < 16; step++) {
         ssize_t n = recv(fd, buf + *have, 16u - *have, MSG_DONTWAIT);
         if (n <= 0) {
@@ -609,6 +662,7 @@ static void drain_ptz(int fd, uint8_t buf[16], size_t *have)
             return;
         }
         *have = 0u;
+        const char *kind = "ptz";
         const char *matched = NULL;
         for (int k = 0; k < 5; k++) {
             if (memcmp(buf, cmds[k], 16u) == 0) {
@@ -616,8 +670,16 @@ static void drain_ptz(int fd, uint8_t buf[16], size_t *have)
                 break;
             }
         }
+        if (matched == NULL) {
+            kind = "audio_cmd";
+            if (memcmp(buf, audio[0], 16u) == 0) {
+                matched = "off";
+            } else if (memcmp(buf, audio[1], 16u) == 0) {
+                matched = "on";
+            }
+        }
         if (matched != NULL) {
-            printf("ptz %s\n", matched);
+            printf("%s %s\n", kind, matched);
         } else {
             printf("badptz\n");
         }
@@ -933,7 +995,7 @@ int main(int argc, char **argv)
     if ((argc < 3) || (argc > 5)) {
         fprintf(stderr,
                 "usage: mock_camera <port> <auth-result> [normal|ack|close|"
-                "truncate|early|noprelogin|badprelogin|badmedia|badframe|"
+                "truncate|early|noprelogin|badprelogin|ctrlclose|badmedia|badframe|"
                 "h265|earlymedia|v30|delay:<ms>|mediadelay:<ms>|"
                 "stream[:<frames>]|heavy[:<frames>]] "
                 "[tone|silence|malformed|legacy|stop|none]\n");
@@ -959,6 +1021,8 @@ int main(int argc, char **argv)
             mode = MODE_NOPRELOGIN;
         } else if (strcmp(m, "badprelogin") == 0) {
             mode = MODE_BAD_PRELOGIN;
+        } else if (strcmp(m, "ctrlclose") == 0) {
+            mode = MODE_CTRL_CLOSE;
         } else if (strcmp(m, "badmedia") == 0) {
             mode = MODE_BAD_MEDIA;
         } else if (strcmp(m, "badframe") == 0) {

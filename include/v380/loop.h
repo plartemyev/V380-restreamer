@@ -16,8 +16,9 @@
 typedef struct v380_loop v380_loop;
 
 /* Closed event-kind enum for dispatch routing (PLAN.md section 16.1
- * rule 9). A camera stream (per quality) uses one watcher and at most one
- * outstanding timer; its id is the stream slot: camera index *
+ * rule 9). A camera stream (per quality) uses one watcher for its media
+ * socket, one for its control channel, and at most one outstanding timer of
+ * each kind; its id is the stream slot: camera index *
  * V380_STREAM_COUNT + quality. An RTSP client uses one watcher for its
  * control connection, up to two for its UDP RTCP sockets (one per set-up
  * track under UDP transport), and at most one timer; its id is the client
@@ -25,6 +26,9 @@ typedef struct v380_loop v380_loop;
 typedef enum {
     V380_LK_CAMERA = 1,     /* camera socket readiness; id = stream slot */
     V380_LK_TIMER,          /* camera timer expiry; id = stream slot */
+    V380_LK_CAMERA_CTRL,    /* camera control-channel readiness; id = stream slot */
+    V380_LK_CTRL_TIMER,     /* camera control-channel heartbeat; id = stream slot */
+    V380_LK_AUDIO_CMD_TIMER, /* camera delayed audio-enable; id = stream slot */
     V380_LK_PTZ_TIMER,      /* camera PTZ auto-stop timer; id = camera index */
     V380_LK_RTSP_LISTENER,  /* RTSP listener readiness; id = 0 */
     V380_LK_RTSP_CLIENT,    /* RTSP control socket; id = client slot */
@@ -44,11 +48,12 @@ typedef enum {
 #define V380_LO_ERROR 0x4u
 
 /* Capacities sized from the PLAN.md section 13.3 limits: 16 cameras x 2
- * stream sockets (32) + 64 RTSP clients with a control socket and up to
- * two UDP RTCP sockets for video and audio (192) + 32 HTTP connections +
- * 2 listeners = 258 watchers, with headroom. 256 timer slots cover 32 camera
- * streams + 16 PTZ auto-stop timers + 64 RTSP clients + 32 HTTP clients +
- * periodic stats housekeeping (145) with headroom. */
+ * stream sockets (32) + 32 control channels + 64 RTSP clients with a control
+ * socket and up to two UDP RTCP sockets for video and audio (192) + 32 HTTP
+ * connections + 2 listeners = 290 watchers, with headroom. 256 timer slots
+ * cover 32 camera streams + 32 control heartbeats + 32 delayed audio-enable
+ * commands + 16 PTZ auto-stop timers + 64 RTSP clients + 32 HTTP clients +
+ * periodic stats housekeeping (209) with headroom. */
 #define V380_LOOP_MAX_WATCHERS 320
 #define V380_LOOP_MAX_TIMERS 256
 #define V380_LOOP_MAX_TIMERS_PER_WAKE 64

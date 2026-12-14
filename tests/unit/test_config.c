@@ -780,6 +780,49 @@ static int camera_audio(void)
     return 0;
 }
 
+/* ptz_step is off by default and takes on|off only; the error message names
+ * the key, and a second occurrence is a duplicate. */
+static int camera_ptz_step(void)
+{
+    CHECK(write_pw("pw-step", 0600) == 0);
+    v380_config cfg;
+    char err[V380_CONFIG_ERROR_MAX];
+
+    CHECK(load_cam(full_body, &cfg, err, sizeof(err)) == V380_CONFIG_OK);
+    CHECK(!cfg.cameras[0].ptz_step);
+    v380_config_zero(&cfg);
+
+    char body[512];
+    (void)snprintf(body, sizeof(body), "%sptz_step = on\n", full_body);
+    CHECK(load_cam(body, &cfg, err, sizeof(err)) == V380_CONFIG_OK);
+    CHECK(cfg.cameras[0].ptz_step);
+    v380_config_zero(&cfg);
+
+    (void)snprintf(body, sizeof(body), "%sptz_step = off\n", full_body);
+    CHECK(load_cam(body, &cfg, err, sizeof(err)) == V380_CONFIG_OK);
+    CHECK(!cfg.cameras[0].ptz_step);
+    v380_config_zero(&cfg);
+
+    static const char *const bad[] = {
+        "ptz_step = yes\n", "ptz_step = 1\n", "ptz_step = ON\n",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        (void)snprintf(body, sizeof(body), "%s%s", full_body, bad[i]);
+        CHECK(load_cam(body, &cfg, err, sizeof(err)) == V380_CONFIG_E_VALUE);
+        CHECK(strstr(err, "ptz_step must be on|off") != NULL);
+        v380_config_zero(&cfg);
+    }
+    (void)snprintf(body, sizeof(body), "%sptz_step = \n", full_body);
+    CHECK(load_cam(body, &cfg, err, sizeof(err)) == V380_CONFIG_E_VALUE);
+    v380_config_zero(&cfg);
+
+    (void)snprintf(body, sizeof(body), "%sptz_step = on\nptz_step = off\n",
+                   full_body);
+    CHECK(load_cam(body, &cfg, err, sizeof(err)) == V380_CONFIG_E_DUPLICATE);
+    v380_config_zero(&cfg);
+    return 0;
+}
+
 static int parse_mem_api(void)
 {
     static const char text[] =
@@ -834,6 +877,7 @@ int main(void)
     RUN(err_equal_ports);
     RUN(camera_port);
     RUN(camera_audio);
+    RUN(camera_ptz_step);
     RUN(parse_mem_api);
     RUN(error_names);
     (void)unlink(CFG_PATH);

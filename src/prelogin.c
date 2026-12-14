@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
 /* Prelogin packet layer (docs/PROTOCOL.md section 4): the 256-byte cmd 377
- * request and the 16-byte cmd 477 response. Field layouts are the normative
- * notes; nothing here touches sockets or timers. */
+ * request, the 16-byte cmd 477 response, and the constant control-channel
+ * heartbeat sent on that connection afterwards. Field layouts are the
+ * normative notes; nothing here touches sockets or timers. */
 
 #include "v380/prelogin.h"
 
@@ -35,4 +36,16 @@ v380_prelogin_err v380_prelogin_parse_response(
     }
     *result = v380_rd_le32(in + 4);
     return V380_PRELOGIN_E_OK;
+}
+
+void v380_prelogin_build_heartbeat(uint8_t out[V380_PRELOGIN_CTRL_FRAME_SIZE])
+{
+    static const uint8_t heartbeat[V380_PRELOGIN_CTRL_FRAME_SIZE] = {
+        0xbc, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    };
+    if (!V380_ASSERT(out != NULL)) {
+        return;
+    }
+    (void)memcpy(out, heartbeat, sizeof(heartbeat));
 }

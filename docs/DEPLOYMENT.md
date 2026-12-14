@@ -7,7 +7,7 @@ and `SECURITY.md` for the threat model.
 ## 1. Building and installing
 
 Requirements: Linux (kernel 5.10+), GCC >= 14 or Clang >= 18, glibc >= 2.43
-(for C23 `memset_explicit`), Meson >= 1.4, Ninja, and OpenSSL `libcrypto` >= 3.
+(for C23 `memset_explicit`), Meson >= 1.6, Ninja, and OpenSSL `libcrypto` >= 3.
 
 ```bash
 meson setup build --prefix=/usr --buildtype=release

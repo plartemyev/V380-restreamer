@@ -61,9 +61,22 @@ static int response_parse(void)
     return 0;
 }
 
+static int heartbeat_layout(void)
+{
+    uint8_t hb[V380_PRELOGIN_CTRL_FRAME_SIZE];
+    (void)memset(hb, 0xa5, sizeof(hb));
+    v380_prelogin_build_heartbeat(hb);
+    CHECK(hb[0] == 0xbcu);
+    for (size_t i = 1; i < sizeof(hb); i++) {
+        CHECK(hb[i] == 0u);
+    }
+    return 0;
+}
+
 int main(void)
 {
     RUN(request_layout);
     RUN(response_parse);
+    RUN(heartbeat_layout);
     return test_report();
 }

@@ -300,9 +300,10 @@ Two optional details from the official app's LAN capture:
   with channel `0` and audio `0x1000` (off/paused) or `0x1001` (on):
   `01 21 00 00 00 00 00 00 00 10 00 00 00 00 00 00` (off) and
   `01 21 00 00 00 00 00 00 01 10 00 00 00 00 00 00` (on). The native app names
-  this command Sound/audioEnable; it is not a channel selector. The tested
-  working client omits it and the camera still streams; audio frames are sent
-  regardless (section 8).
+  this command Sound/audioEnable; it is not a channel selector. The camera
+  streams without it and audio frames are sent regardless (section 8), so it
+  is optional; v380-restreamer sends it 300 ms after cmd 303 for parity, with
+  `0x1001` when the stream's audio is on and `0x1000` when it is off.
 - There is no cmd 5005 acknowledgement traffic on the LAN path (that is a cloud
   bulk-channel detail). Do not send it.
 

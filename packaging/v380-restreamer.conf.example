@@ -20,3 +20,4 @@ ip = 192.0.2.10
 password_file = /etc/v380-restreamer/front.password
 streams = sd,hd
 # audio = on            # on (default) or off (drop type-0x1a locally)
+# ptz_step = off        # on: one ONVIF press = one 300 ms step, then stop

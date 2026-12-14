@@ -149,6 +149,21 @@ void v380_ptz_queue_push_autostop(v380_ptz_queue *q)
     q->commands_total++;
 }
 
+void v380_ptz_queue_push_repeat(v380_ptz_queue *q, v380_ptz_cmd cmd)
+{
+    if (!V380_ASSERT(q != NULL) ||
+        !V380_ASSERT((cmd > V380_PTZ_STOP) && (cmd < V380_PTZ_CMD_COUNT))) {
+        return;
+    }
+    if ((q->count > 0u) || (q->tx_off < q->tx_len)) {
+        return;
+    }
+    q->head = 0u;
+    q->cmds[0] = cmd;
+    q->count = 1u;
+    q->moving = true;
+}
+
 bool v380_ptz_queue_prepare_tx(v380_ptz_queue *q)
 {
     if (!V380_ASSERT(q != NULL) ||

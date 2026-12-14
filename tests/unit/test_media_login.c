@@ -2,9 +2,9 @@
 
 /* Media login unit tests (PLAN.md sections 8, 17; docs/PROTOCOL.md
  * sections 5 and 6): cmd 301 request layout, cmd 401 response parsing with
- * and without the optional 6-byte zero ack, short-read handling, and the
- * cmd 303 stream-start layout. All inputs are synthetic; no real device
- * data. */
+ * and without the optional 6-byte zero ack, short-read handling, the cmd 303
+ * stream-start layout, and the sound/audio-enable command. All inputs are
+ * synthetic; no real device data. */
 
 #include "test_util.h"
 #include "v380/endian.h"
@@ -192,6 +192,27 @@ static int start_layout(void)
     return 0;
 }
 
+/* Sound/audio-enable command (docs/PROTOCOL.md section 6): 0x2101, channel 0,
+ * audio mode at +8, zero elsewhere. The service sends "on" for audio = on. */
+static int audio_enable_layout(void)
+{
+    uint8_t on[V380_MEDIA_CMD_SIZE];
+    uint8_t off[V380_MEDIA_CMD_SIZE];
+    (void)memset(on, 0xa5, sizeof(on));
+    (void)memset(off, 0xa5, sizeof(off)); /* catch missed zeroing */
+    v380_media_build_audio_enable(true, on);
+    v380_media_build_audio_enable(false, off);
+    static const uint8_t exp_on[V380_MEDIA_CMD_SIZE] = {
+        0x01, 0x21, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x01, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    static const uint8_t exp_off[V380_MEDIA_CMD_SIZE] = {
+        0x01, 0x21, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    CHECK(memcmp(on, exp_on, sizeof(on)) == 0);
+    CHECK(memcmp(off, exp_off, sizeof(off)) == 0);
+    return 0;
+}
+
 int main(void)
 {
     RUN(request_layout);
@@ -200,5 +221,6 @@ int main(void)
     RUN(response_short_reads);
     RUN(response_rejects_garbage);
     RUN(start_layout);
+    RUN(audio_enable_layout);
     return test_report();
 }

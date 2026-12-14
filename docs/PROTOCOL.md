@@ -12,10 +12,16 @@ the missing audio specification (type `0x1a`, PCMA, contiguous AES-128-ECB,
 60 ms frames), documents the 16-byte media header and shared millisecond
 timestamp, corrects the auth-response domain offset, corrects the cmd 301
 reserved field, records that the cmd 301 audio selector does not gate audio
-(`0`, `0x1000`, and `0x1001` all streamed audio on 2026-12-11), and fixes the PTZ
-left/right byte values. It also documents the app-to-camera speak packet shape
-and the 16-byte light, starlight/IR, and image-orientation commands captured from
-the same app session.
+(`0`, `0x1000`, and `0x1001` all streamed audio on 2026-12-11), and (as it
+turned out, incorrectly) reversed the PTZ left/right byte values. It also
+documents the app-to-camera speak packet shape and the 16-byte light,
+starlight/IR, and image-orientation commands captured from the same app session.
+
+Revision 2026-12-14: corrects section 9 from a direct capture of the official
+app's live-view PTZ pad. Pan left is `1001` and right is `1002` (the 2026-12-11
+reversal was wrong), tilt up is `1003` and down is `1004`, neutral is `1000`,
+and the step byte is `0` for the pad's continuous move. The revision also
+documents the app's repeat/stop behaviour and the control-channel heartbeat.
 
 Terminology:
 
@@ -28,7 +34,8 @@ Terminology:
 
 - TCP, IPv4, port 8800 (default; configurable per camera).
 - Several independent TCP connections are used: authentication, prelogin, and
-  media.
+  media. Authentication is short-lived; the prelogin connection is kept open
+  for the live session as the control channel (see section 9).
 - No TLS. The protocol is for a trusted LAN or VPN.
 - No DNS. Use an IPv4 literal.
 
@@ -478,21 +485,68 @@ milestone, not as a decoding recipe.
 
 ## 9. PTZ command frames
 
-PTZ commands are 16-byte frames sent on the live media TCP stream:
+PTZ commands are plaintext 16-byte frames sent on the live media TCP connection
+(the same connection that carries cmd 301/303 and the media frames). They are
+not part of the encrypted media payload. The frame has two independent 16-bit
+axis words:
 
-| Command | Bytes |
+| Offset | Size | Field |
+|---:|---:|---|
+| 0 | 4 | command word, `aa 00 00 00` |
+| 4 | 2 | constant `1000` |
+| 6 | 2 | constant `1000` |
+| 8 | 2 | pan axis: `1000` neutral, `1001` left, `1002` right |
+| 10 | 2 | tilt axis: `1000` neutral, `1003` up, `1004` down |
+| 12 | 2 | zero |
+| 14 | 1 | step: `0` continuous (press-and-hold), `1` swipe step |
+| 15 | 1 | zero |
+
+All fields are little-endian. The complete frames captured from the official
+app on 2026-12-14 are:
+
+| Action | Bytes |
 |---|---|
-| right | `aa 00 00 00 e8 03 e8 03 ea 03 e8 03 00 00 01 00` |
-| left | `aa 00 00 00 e8 03 e8 03 e9 03 e8 03 00 00 01 00` |
-| up | `aa 00 00 00 e8 03 e8 03 e8 03 eb 03 00 00 01 00` |
-| down | `aa 00 00 00 e8 03 e8 03 e8 03 ec 03 00 00 01 00` |
-| stop | `aa 00 00 00 e8 03 e8 03 e8 03 e8 03 00 00 01 00` |
+| pan left | `aa 00 00 00 e8 03 e8 03 e9 03 e8 03 00 00 00 00` |
+| pan right | `aa 00 00 00 e8 03 e8 03 ea 03 e8 03 00 00 00 00` |
+| tilt up | `aa 00 00 00 e8 03 e8 03 e8 03 eb 03 00 00 00 00` |
+| tilt down | `aa 00 00 00 e8 03 e8 03 e8 03 ec 03 00 00 00 00` |
+| neutral | `aa 00 00 00 e8 03 e8 03 e8 03 e8 03 00 00 00 00` |
 
-Send a direction command, wait for the movement interval, then send stop. Right
-is `0xea` and left is `0xe9` (verified visually against the real v31 camera on
-2026-12-13). Do not assume
-all cameras have motors; capability byte 67 and the PTZ type byte decide whether
-ONVIF PTZ is advertised. Zoom is not specified in this document.
+Left is `1001` and right is `1002`; earlier notes had these two reversed.
+Evidence: the app's live-view PTZ pad produced `1002` for its right arrow and
+`1001` for its left arrow, and the view moved right/returned accordingly.
+
+The app also keeps the 377/477 prelogin TCP connection open for the whole live
+session and uses it as a control channel: after 477 it sends
+`01 21 00 00 00 00 00 00 01 10 00 00 00 00 00 00` (camera select), then a
+16-byte `bc 00 ...` heartbeat about every 3 s. The PTZ frames themselves go on
+the media connection. A client that closes the prelogin socket can still
+receive video, but the camera may ignore control frames; this is the leading
+explanation for PTZ frames that reach the camera without moving it.
+
+Movement behaviour:
+
+- While a direction button is held, the app repeats the direction frame about
+  every 100 ms, then stops sending when the button is released. It sends **no
+  neutral frame** on release; the camera stops itself after the last direction
+  frame.
+- A neutral frame stops movement immediately and is the safe choice for
+  `Stop` and for movement timeouts.
+- Movement is driven by the repeated frames. A single frame must not be assumed
+  to produce continuous motion, so ONVIF `ContinuousMove` is translated into
+  repeated direction frames while movement is active. The app repeats at about
+  10 Hz; a steady 5-10 Hz tick is the intended range.
+- The two axis words were captured only one axis at a time. Diagonal movement
+  (both words non-neutral in one frame) is permitted by the layout but was not
+  captured; verify it on hardware before advertising diagonal motion.
+- The trailer's byte 14 is the step selector: `00` for the live-view pad's
+  continuous move, `01` for the app's swipe/fling step. All frames in the
+  2026-12-14 pad capture carried `00`; the `01` variant used by earlier
+  reference frames was not captured but exists in the app's native code.
+  ONVIF `ContinuousMove` should use step `00`.
+
+Do not assume all cameras have motors; capability byte 67 and the PTZ type byte
+decide whether ONVIF PTZ is advertised. Zoom is not specified in this document.
 
 ### 9.1 Light, starlight/IR, and image orientation
 

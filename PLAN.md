@@ -799,11 +799,19 @@ v1 keeps the explicit path.
 
 ### 12.3 PTZ
 
-- Map ONVIF `ContinuousMove` x/y velocity to camera `PTZ_LEFT/RIGHT/UP/DOWN`
-  16-byte commands; `Stop` sends `PTZ_STOP`.
+- Map ONVIF `ContinuousMove` x/y velocity to the 16-byte PTZ frames specified
+  in `docs/PROTOCOL.md` §9: pan left `1001`/right `1002`, tilt up `1003`/down
+  `1004`, neutral `1000`, step byte `0`.
+- Movement is driven by repeated frames. `ContinuousMove` repeats the active
+  direction frame at 5-10 Hz (the app uses 10 Hz) until `Stop` or the movement
+  timer expires; both send a neutral frame.
 - Zoom is not implemented in v1; `GetNodes` advertises pan/tilt only.
 - Rate limit 5 commands/s per camera; stop timer default 500 ms; queue depth 8.
 - PTZ requires an active camera stream. If none, return a SOAP fault/503.
+- Keep the 377/477 prelogin connection open as the control channel and send
+  its camera-select frame and ~3 s `bc` heartbeats. In the 2026-12-14 test the
+  PTZ frames reached the camera on the media socket but did not move it when
+  the prelogin socket had been closed; see `docs/PROTOCOL.md` §9.
 - PTZ hardware support varies by model; capability decoding decides whether
   endpoints advertise PTZ. Never assume a camera with an app PTZ button has
   motors.

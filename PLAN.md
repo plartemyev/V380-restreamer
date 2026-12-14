@@ -990,7 +990,10 @@ ts=... level=info component=rtsp client=... event=play path=/cam/front/hd
 - Rate-limit repetitive errors (e.g., one line per state change, summary every
   30 s).
 - A camera whose capture clock cannot be used (section 11.4) logs
-  `capture_clock_unusable` once per camera session.
+  `capture_clock_unusable` once per camera session. Every adjustment of a
+  stream's timeline is logged as it happens (`timeline_adjusted`,
+  `reason=pull_down|reanchor|step`, `by_ms=`): it tells a capture clock that
+  steps from a link that changes.
 
 ---
 

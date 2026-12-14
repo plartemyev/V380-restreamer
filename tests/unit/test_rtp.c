@@ -411,6 +411,7 @@ static int timeline_follows_capture_clock(void)
     }
     CHECK(tl.video_last == prev);
     CHECK(tl.video_valid && tl.anchored && !tl.broken);
+    CHECK(tl.adjust == V380_RTP_TL_ADJUST_NONE); /* nothing had to move */
     return 0;
 }
 
@@ -479,6 +480,10 @@ static int timeline_pull_down_and_audio_skip(void)
     CHECK(ts == v380_rtp_ts_from_us(TL_T0 + 1000u + V380_RTP_TL_LEAD_US));
     CHECK(tl.anchor ==
           ((int64_t)TL_T0 - (int64_t)(TL_BASE_MS * 1000u) - 199000));
+    /* The adjustment is recorded for the server's log, anchor movement with
+     * its sign. */
+    CHECK((tl.adjust == V380_RTP_TL_ADJUST_PULL_DOWN) &&
+          (tl.adjust_us == -199000));
     /* Three audio frames belong before the one already sent. */
     CHECK(!tl_audio(&tl, 1u, TL_T0 + 1100u, &start));
     CHECK(!tl_audio(&tl, 2u, TL_T0 + 1200u, &start));
@@ -538,6 +543,8 @@ static int timeline_reanchors_on_persistent_lag(void)
     /* The fifth trailing unit that is not catching up re-anchors. */
     CHECK(tl_video(&tl, 5u, TL_T0 + 330000u + 3000000u) ==
           v380_rtp_ts_from_us(TL_T0 + 330000u + 3000000u));
+    CHECK((tl.adjust == V380_RTP_TL_ADJUST_REANCHOR) &&
+          (tl.adjust_us == 3000000));
     CHECK(tl_video(&tl, 6u, TL_T0 + 396000u + 3000000u) ==
           v380_rtp_ts_from_us(TL_T0 + 330000u + 3000000u) + TL_VIDEO_TICKS);
     return 0;
@@ -567,6 +574,9 @@ static int timeline_camera_clock_steps(void)
                   v380_rtp_ts_from_us(TL_T0) + TL_VIDEO_TICKS);
             CHECK(tl_audio_at(&tl, audio, TL_T0 + 60100u, &start));
         }
+        /* One adjustment that undoes the step, whoever met it. */
+        CHECK((tl.adjust == V380_RTP_TL_ADJUST_STEP) &&
+              (tl.adjust_us == (-step[c] * 1000)));
         /* The audio frame after the step is contiguous, the video regular. */
         CHECK(start ==
               v380_rtp_audio_ts_from_us(TL_T0 + 100u, 0u) + TL_AUDIO_TICKS);

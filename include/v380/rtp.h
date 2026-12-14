@@ -106,17 +106,28 @@ uint32_t v380_rtp_audio_ts_from_us(uint64_t us, uint32_t packet);
 /* Consecutive units with an unusable capture interval that abandon it. */
 #define V380_RTP_TL_SUSPECT 8u
 
+/* The last adjustment of a timeline's anchor, for the server to log and
+ * clear. */
+typedef enum {
+    V380_RTP_TL_ADJUST_NONE = 0,
+    V380_RTP_TL_ADJUST_PULL_DOWN, /* a unit led the publish clock by too much */
+    V380_RTP_TL_ADJUST_REANCHOR,  /* the timeline trailed for good */
+    V380_RTP_TL_ADJUST_STEP       /* the capture clock stepped */
+} v380_rtp_timeline_adjust;
+
 typedef struct {
     int64_t anchor;        /* publish clock us minus capture clock us */
     int64_t capture_us[2]; /* capture clock us of the last unit, video, audio */
     uint64_t now_us[2];    /* publish clock us of the same units */
     int64_t last_lead; /* lead of the last video unit over the publish clock */
+    int64_t adjust_us; /* by how much the anchor last moved, signed */
     uint32_t video_last; /* RTP timestamp of the last video unit */
     uint32_t audio_next; /* RTP timestamp where the next audio frame starts */
     uint32_t audio_skip; /* 8 kHz ticks a pull-down takes out of the audio */
-    uint8_t suspect;     /* consecutive units with an unusable interval */
-    uint8_t lagging;     /* trailing video units that are not catching up */
-    bool have[2];        /* capture_us and now_us hold a unit of the track */
+    v380_rtp_timeline_adjust adjust; /* the last adjustment, uncleared */
+    uint8_t suspect; /* consecutive units with an unusable interval */
+    uint8_t lagging; /* trailing video units that are not catching up */
+    bool have[2];    /* capture_us and now_us hold a unit of the track */
     bool anchored;
     bool broken;      /* the capture clock was abandoned this session */
     bool reported;    /* its abandonment was logged */

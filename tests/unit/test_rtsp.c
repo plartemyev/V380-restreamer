@@ -2255,6 +2255,10 @@ static int audio_timeline(void)
     return 0;
 }
 
+/* The run's log capture (assert_log_open() below): a test that needs the
+ * log to itself hands the lines back to it afterwards. */
+static FILE *g_assert_log;
+
 /* M9: the units reach the subscribers with their capture time, not their
  * publish time (PLAN.md section 11.4). A frame the link delivers long after
  * the previous one but stamped one frame later follows one frame later on the
@@ -2320,6 +2324,29 @@ static int capture_clock_timeline(void)
     publish_stamped(stamp + 3600000u);
     CHECK(g_rs->timeline[0u][V380_STREAM_SD].anchored &&
           !g_rs->timeline[0u][V380_STREAM_SD].broken);
+    /* Every adjustment of the timeline is logged as it happens, with its
+     * size: a unit captured 400 ms after that one and published at once
+     * leads the publish clock, and the timeline comes down by the excess. */
+    FILE *log = tmpfile();
+    CHECK(log != NULL);
+    v380_log_set_sink(log);
+    v380_log_set_level(V380_LOG_INFO);
+    build_au(false, false, 80u);
+    publish_stamped(stamp + 3600400u);
+    v380_log_set_sink(g_assert_log);
+    v380_log_set_level(V380_LOG_DEBUG);
+    char line[512];
+    bool seen = false;
+    rewind(log);
+    while (fgets(line, sizeof(line), log) != NULL) {
+        seen = seen || ((strstr(line, "event=timeline_adjusted") != NULL) &&
+                        (strstr(line, "camera=front stream=sd") != NULL) &&
+                        (strstr(line, "reason=pull_down by_ms=-299") != NULL));
+    }
+    (void)fclose(log);
+    CHECK(seen);
+    CHECK(g_rs->timeline[0u][V380_STREAM_SD].adjust ==
+          V380_RTP_TL_ADJUST_NONE); /* logged once, then cleared */
     tc_close(tc);
     table_is_idle();
     server_stop();
@@ -2508,9 +2535,8 @@ static int server_and_stream_stats(void)
 
 /* The server suite never passes invalid arguments on purpose, so an
  * assertion that fires in the service code is a defect in this change:
- * the log is captured and any assertion failure fails the run. */
-static FILE *g_assert_log;
-
+ * the log is captured (g_assert_log, above) and any assertion failure
+ * fails the run. */
 static void assert_log_open(void)
 {
     g_assert_log = tmpfile(); /* anonymous: removed when closed */

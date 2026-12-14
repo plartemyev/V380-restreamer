@@ -78,6 +78,8 @@ static void timeline_correct(v380_rtp_timeline *tl, unsigned other,
     }
     int64_t anchor = tl->anchor;
     tl->anchor += shift;
+    tl->adjust = V380_RTP_TL_ADJUST_STEP;
+    tl->adjust_us = shift;
     bool old_clock =
         tl->have[other] &&
         ((tl->capture_us[other] + anchor - (int64_t)tl->now_us[other]) >=
@@ -136,6 +138,8 @@ static void timeline_window(v380_rtp_timeline *tl, int64_t *mapped, int64_t now)
         int64_t pull = lead - (int64_t)V380_RTP_TL_LEAD_US;
         uint64_t ticks = (uint64_t)pull / V380_RTP_TL_AUDIO_TICK_US;
         tl->anchor -= pull;
+        tl->adjust = V380_RTP_TL_ADJUST_PULL_DOWN;
+        tl->adjust_us = -pull;
         *mapped = now + (int64_t)V380_RTP_TL_LEAD_US;
         tl->audio_skip = (ticks > (uint64_t)(UINT32_MAX - tl->audio_skip))
                              ? UINT32_MAX
@@ -151,6 +155,8 @@ static void timeline_window(v380_rtp_timeline *tl, int64_t *mapped, int64_t now)
             tl->lagging++;
         }
         if (tl->lagging >= (uint8_t)V380_RTP_TL_LAG_UNITS) {
+            tl->adjust = V380_RTP_TL_ADJUST_REANCHOR;
+            tl->adjust_us = now - *mapped;
             tl->anchor += now - *mapped;
             *mapped = now;
             tl->lagging = 0u;

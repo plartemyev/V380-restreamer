@@ -180,6 +180,12 @@ RTSP, XML, HTTP and config parsers. They run for 15 seconds each;
   backwards, stood still or jumped eight units in a row, so this stream is
   stamped by the service clock until it reconnects. Playback is then as
   jittery as the link. Please report the camera model and firmware.
+- `timeline_adjusted ... reason=pull_down` in the log. A unit arrived more
+  than 100 ms sooner after its capture than the first unit of the session
+  did, so the timeline was brought down and audio frames that no longer
+  fitted before the audio already sent were skipped (`rtsp_audio_dropped`).
+  Now and then is normal on a changing link; `reason=step` means the
+  camera's clock was corrected and costs nothing.
 - A PTZ move does nothing. PTZ is offered only for cameras that log `ptz=1`
   in their `auth_ok` line, and the camera may ignore a move shorter than
   0.3 s. Use the default 500 ms hold or `ptz_step = on`.

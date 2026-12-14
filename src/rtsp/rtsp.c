@@ -1261,23 +1261,48 @@ static void send_au(v380_rtsp_server *rs, uint32_t idx, v380_loop *loop,
     client_close(rs, idx, loop, "queue_full");
 }
 
-/* Logs once per camera session that its capture clock was abandoned: the
- * stream then carries publish-clock timestamps until it reconnects. */
-static void report_capture_clock(v380_rtsp_server *rs, uint32_t camera,
-                                 v380_stream_kind quality,
-                                 v380_rtp_timeline *tl)
+/* Name of a timeline adjustment for the log. */
+static const char *adjust_name(v380_rtp_timeline_adjust adjust)
+{
+    switch (adjust) {
+    case V380_RTP_TL_ADJUST_PULL_DOWN:
+        return "pull_down";
+    case V380_RTP_TL_ADJUST_REANCHOR:
+        return "reanchor";
+    case V380_RTP_TL_ADJUST_STEP:
+        return "step";
+    case V380_RTP_TL_ADJUST_NONE:
+        break;
+    }
+    return "none";
+}
+
+/* Logs what the timeline of a stream went through: the abandonment of its
+ * capture clock once per camera session (the stream then carries
+ * publish-clock timestamps until it reconnects), and every adjustment of the
+ * anchor as it happens, which tells a capture clock that steps from a link
+ * that changes. */
+static void report_timeline(v380_rtsp_server *rs, uint32_t camera,
+                            v380_stream_kind quality, v380_rtp_timeline *tl)
 {
     if (!V380_ASSERT((rs != NULL) && (tl != NULL)) ||
         !V380_ASSERT(camera < rs->cam_count)) {
         return;
     }
-    if (!tl->broken || tl->reported) {
+    if (tl->broken && !tl->reported) {
+        tl->reported = true;
+        v380_log(V380_LOG_WARN, V380_RTSP_COMPONENT, "capture_clock_unusable",
+                 "camera=%s stream=%s timestamps=publish_clock",
+                 rs->cams[camera].cfg->name, v380_stream_name(quality));
+    }
+    if (tl->adjust == V380_RTP_TL_ADJUST_NONE) {
         return;
     }
-    tl->reported = true;
-    v380_log(V380_LOG_WARN, V380_RTSP_COMPONENT, "capture_clock_unusable",
-             "camera=%s stream=%s timestamps=publish_clock",
-             rs->cams[camera].cfg->name, v380_stream_name(quality));
+    v380_log(V380_LOG_INFO, V380_RTSP_COMPONENT, "timeline_adjusted",
+             "camera=%s stream=%s reason=%s by_ms=%lld",
+             rs->cams[camera].cfg->name, v380_stream_name(quality),
+             adjust_name(tl->adjust), (long long)(tl->adjust_us / 1000));
+    tl->adjust = V380_RTP_TL_ADJUST_NONE;
 }
 
 void v380_rtsp_publish(v380_rtsp_server *rs, v380_loop *loop, uint32_t camera,
@@ -1295,7 +1320,7 @@ void v380_rtsp_publish(v380_rtsp_server *rs, v380_loop *loop, uint32_t camera,
     v380_rtp_timeline *tl = &rs->timeline[camera][quality];
     uint64_t us = now_us();
     uint32_t ts = v380_rtp_timeline_video(tl, capture_ms, us);
-    report_capture_clock(rs, camera, quality, tl);
+    report_timeline(rs, camera, quality, tl);
     bool key = info->has_idr || key_hint;
     for (uint32_t idx = 0; idx < V380_RTSP_MAX_CLIENTS; idx++) {
         v380_rtsp_client *c = &rs->clients[idx];
@@ -1399,7 +1424,7 @@ void v380_rtsp_publish_audio(v380_rtsp_server *rs, v380_loop *loop,
         rs->stream_stats[camera][quality].audio_dropped++;
         return;
     }
-    report_capture_clock(rs, camera, quality, tl);
+    report_timeline(rs, camera, quality, tl);
     for (uint32_t idx = 0; idx < V380_RTSP_MAX_CLIENTS; idx++) {
         v380_rtsp_client *c = &rs->clients[idx];
         if (!c->active || !c->bound || (c->camera != camera) ||

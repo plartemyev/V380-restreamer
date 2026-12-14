@@ -14,8 +14,8 @@ under [Roadmap](#roadmap).
 Verified on a real camera (v31 firmware, HD 1280x720 and SD 640x360):
 
 - A 21-hour run with SD and HD in parallel: the service dropped no frames and
-  its memory use stayed flat, and it reconnected by itself whenever the camera
-  went away.
+  its memory use stayed flat, and it reconnected by itself after each of the
+  camera's link drops (the tested camera drops about every half hour).
 - ONVIF PTZ pan and tilt in all four directions, confirmed on captured frames.
 
 Not yet verified on a real camera: `audio = off`.
@@ -148,6 +148,10 @@ RTSP, XML, HTTP and config parsers. They run for 15 seconds each;
 
 ## Troubleshooting
 
+- The stream goes down and comes back by itself every so often. A
+  `reconnect` line with `reason=stream_idle` means the camera stopped sending
+  for 10 s; the service retries with backoff and resumes when the camera is
+  back. The tested camera's link does this about every half hour.
 - FFmpeg prints `non monotonically increasing dts to muxer` a few times a
   minute on this stream. It is a client heuristic: ffmpeg guesses an output
   frame rate that does not divide the camera's real cadence, so two frames

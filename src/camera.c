@@ -876,8 +876,9 @@ static void start_prelogin(v380_camera *cam, v380_camera_stream *st,
     connect_next(cam, st, loop, V380_CAM_PRELOGIN_CONNECTING);
 }
 
-/* PRELOGIN_RX success path: close the prelogin connection (the spec closes
- * it before the media login) and start the media login. */
+/* PRELOGIN_RX success path: the spec keeps the prelogin connection open as
+ * the control/heartbeat channel; this implementation still closes it before
+ * the media login (pending control-channel support). */
 static void start_media(v380_camera *cam, v380_camera_stream *st,
                         v380_loop *loop)
 {

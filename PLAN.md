@@ -349,7 +349,9 @@ Rules:
 
 - Each quality has its own TCP connection and auth ticket; do not assume the
   camera shares one media session across qualities.
-- The 377/477 prelogin is a separate connection and is closed before 301.
+- The 377/477 prelogin is a separate connection kept open as the control
+  channel (16-byte `0xbc` heartbeat every ~3 s; section 4 of PROTOCOL.md);
+  the media login uses yet another new connection.
 - The optional 6-byte zero ack is consumed before resp401; resp401 is exactly
   32 bytes, and a larger read swallows the start of the media stream.
 - No "go" wait on LAN; send 303 immediately after resp401. The camera may start
@@ -359,8 +361,9 @@ Rules:
   on the tested firmware: `0`, `0x1000`, and `0x1001` all produced 165 audio
   frames per 10 s on 2026-12-11. Video-only mode must drop type-`0x1a` frames
   locally; the camera cannot be asked to stop them.
-- The app also sends a 16-byte `0x21` channel-select after 303. It is optional
-  for one-channel operation; the working LAN client omits it.
+- The app also sends a 16-byte `0x21` sound/audio-enable command after 303
+  (`0x1000` off, `0x1001` on). It is optional; the working LAN client omits it
+  and audio frames are still sent.
 - Every media frame carries a 16-byte plaintext header with a global frame ID,
   media type, rate hint, and a shared 64-bit Unix-epoch-millisecond timestamp.
   Audio and video timestamps are only a few milliseconds apart; keep that
@@ -809,9 +812,11 @@ v1 keeps the explicit path.
 - Rate limit 5 commands/s per camera; stop timer default 500 ms; queue depth 8.
 - PTZ requires an active camera stream. If none, return a SOAP fault/503.
 - Keep the 377/477 prelogin connection open as the control channel and send
-  its camera-select frame and ~3 s `bc` heartbeats. In the 2026-12-14 test the
-  PTZ frames reached the camera on the media socket but did not move it when
-  the prelogin socket had been closed; see `docs/PROTOCOL.md` §9.
+  the 16-byte `bc 00 ... 00` heartbeat about every 3 s. Drain/ignore inbound
+  bytes; on control EOF/error, tear down and reconnect the stream. One control
+  connection per media stream. In the 2026-12-14 test the PTZ frames reached
+  the camera on the media socket but did not move it when the prelogin socket
+  had been closed; see `docs/PROTOCOL.md` §4 and §9.
 - PTZ hardware support varies by model; capability decoding decides whether
   endpoints advertise PTZ. Never assume a camera with an app PTZ button has
   motors.
@@ -1460,8 +1465,8 @@ Open questions to resolve before M9 (real-camera acceptance):
 - Light/starlight support is model-dependent; `0xc5` is the night-vision /
   starlight command on the tested unit, but other models may map it differently.
   Add a capability probe before exposing any control.
-- Meaning of the optional `0x21` channel-select and `0x5b` frames on multi-lens
-  or newer firmware.
+- Meaning of the optional `0x21` sound/audio-enable and `0x5b` frames on
+  multi-lens or newer firmware.
 - Camera maximum parallel sessions and long-term behavior, including audio.
 - PTZ zoom support and command mapping for other models.
 - Whether `--channel`/multi-lens uses a different LAN command; v1 targets one

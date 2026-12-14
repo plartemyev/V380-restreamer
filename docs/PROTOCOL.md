@@ -22,6 +22,11 @@ app's live-view PTZ pad. Pan left is `1001` and right is `1002` (the 2026-12-11
 reversal was wrong), tilt up is `1003` and down is `1004`, neutral is `1000`,
 and the step byte is `0` for the pad's continuous move. The revision also
 documents the app's repeat/stop behaviour and the control-channel heartbeat.
+A second pass the same day makes the 377/477 connection persistent (section 4),
+documents the full 16-byte `0xbc` heartbeat and its lifecycle, and corrects the
+`0x2101` frame in section 6: it is a sound/audio-enable command (`0x1000` off,
+`0x1001` on) on the media connection, not a channel selector on the control
+connection.
 
 Terminology:
 
@@ -33,9 +38,11 @@ Terminology:
 ## 1. Transport
 
 - TCP, IPv4, port 8800 (default; configurable per camera).
-- Several independent TCP connections are used: authentication, prelogin, and
-  media. Authentication is short-lived; the prelogin connection is kept open
-  for the live session as the control channel (see section 9).
+- Three independent TCP connections are used per media stream: authentication
+  (short-lived), prelogin/control (kept open for the live session), and media.
+  The control connection carries a 16-byte `0xbc` heartbeat every ~3 s; the
+  media connection carries media and the 16-byte audio/PTZ commands (sections
+  4, 6, and 9).
 - No TLS. The protocol is for a trusted LAN or VPN.
 - No DNS. Use an IPv4 literal.
 
@@ -165,7 +172,7 @@ media logins use new TCP connections. The auth ticket is required by the media
 login. Treat it as opaque; do not assume it is stable across connections or
 sessions.
 
-## 4. Prelogin: cmd 377 / 477 (separate connection)
+## 4. Prelogin / control: cmd 377 / 477 (persistent connection)
 
 Open a **new** TCP connection to the camera. Send 256 bytes:
 
@@ -184,9 +191,27 @@ Read 16 bytes:
 | 4 | 4 | result `1001` on success |
 | 8 | 8 | reserved |
 
-Close this connection after the response. Do not send the media login on this
-connection. The camera can answer the media login without the prelogin but may
-never start frames; perform the prelogin first.
+**Do not close this connection after the 477 response.** Keep it open for the
+lifetime of the media stream as the control/heartbeat channel:
+
+- Send the 16-byte heartbeat `bc 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  00` (every byte except the leading `bc` is zero). The app's first heartbeat
+  follows the 477 response by about 2.4-2.8 s, then repeats every ~3.0 s
+  (measured 2.96-3.05 s in a 132-beat capture). No field was observed to vary
+  across more than 700 collected beats in five capture files.
+- The camera sends no payload on this socket after 477; the captures contain
+  only TCP ACKs. Drain and ignore any inbound bytes.
+- Close it when the stream ends. Treat EOF or a socket error on it as a lost
+  control channel: tear down and reconnect the stream and its media connection.
+- Do not send the media login on this connection. The camera can answer cmd 301
+  without the prelogin but may never start frames; perform the prelogin first
+  and open a new TCP connection for the media login.
+- One control connection per media stream is supported: the app opens one
+  377/477 connection for each stream it starts, and two parallel streams with
+  independent prelogin connections worked in testing. A single shared control
+  connection per camera is not required and was not captured.
+
+Only the auth connection (section 3) is closed after its response.
 
 ## 5. Media login: cmd 301 / 401
 
@@ -269,10 +294,15 @@ logic must skip.
 
 Two optional details from the official app's LAN capture:
 
-- The app also sends a 16-byte **channel-select** packet after cmd 303:
-  `01 21 00 00 00 00 00 00 00 10 00 00 00 00 00 00`. The tested working client
-  omits it and the camera still streams, so it is not required for one-channel
-  operation.
+- The app also sends a 16-byte **sound/audio-enable** command on the media
+  connection after cmd 303 (about 0.2-0.4 s later):
+  `01 21 00 00 <channel:u32 LE> <audio:u16 LE> 00 00 00 00 00 00`
+  with channel `0` and audio `0x1000` (off/paused) or `0x1001` (on):
+  `01 21 00 00 00 00 00 00 00 10 00 00 00 00 00 00` (off) and
+  `01 21 00 00 00 00 00 00 01 10 00 00 00 00 00 00` (on). The native app names
+  this command Sound/audioEnable; it is not a channel selector. The tested
+  working client omits it and the camera still streams; audio frames are sent
+  regardless (section 8).
 - There is no cmd 5005 acknowledgement traffic on the LAN path (that is a cloud
   bulk-channel detail). Do not send it.
 
@@ -517,12 +547,11 @@ Evidence: the app's live-view PTZ pad produced `1002` for its right arrow and
 `1001` for its left arrow, and the view moved right/returned accordingly.
 
 The app also keeps the 377/477 prelogin TCP connection open for the whole live
-session and uses it as a control channel: after 477 it sends
-`01 21 00 00 00 00 00 00 01 10 00 00 00 00 00 00` (camera select), then a
-16-byte `bc 00 ...` heartbeat about every 3 s. The PTZ frames themselves go on
-the media connection. A client that closes the prelogin socket can still
-receive video, but the camera may ignore control frames; this is the leading
-explanation for PTZ frames that reach the camera without moving it.
+session and sends the 16-byte `bc` heartbeat on it every ~3 s (section 4). The
+PTZ frames themselves go on the media connection. A client that closes the
+prelogin socket can still receive video, but the camera may ignore PTZ; this is
+the leading explanation for PTZ frames that reach the camera without moving it
+(not yet proven).
 
 Movement behaviour:
 

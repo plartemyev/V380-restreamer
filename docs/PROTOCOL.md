@@ -317,7 +317,7 @@ Every fragment starts with a 12-byte outer header:
 |---:|---:|---|
 | 0 | 1 | magic `0x7f` |
 | 1 | 1 | frame type: `0x00` I-frame, `0x01` P-frame, `0x1a` audio |
-| 2 | 1 | channel: `1` video, `2` audio (informational) |
+| 2 | 1 | sequence: the low byte of the media-header frame ID (§7.2); in the app capture that read as `1` for a video and `2` for an audio frame. Not a channel; every fragment of a frame repeats it |
 | 3 | 2 | total fragments |
 | 5 | 2 | current fragment index (0-based) |
 | 7 | 2 | payload length |
@@ -442,9 +442,10 @@ frames locally, not by asking the camera to stop them.
 
 ### 8.1 Frame shape
 
-Audio uses outer type `0x1a`, channel `2`, `total = 1`, `current = 0`. The
-captured payload length is 496 bytes: a 16-byte media header plus 480 bytes of
-encrypted A-law.
+Audio uses outer type `0x1a`, `total = 1`, `current = 0`. The captured
+payload length is 496 bytes: a 16-byte media header plus 480 bytes of
+encrypted A-law. (The `02` in the outer header below is the frame ID's low
+byte, §7.1.)
 
 ```
 outer header:  7f 1a 02 01 00 00 00 f0 01 00 00 00

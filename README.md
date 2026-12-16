@@ -7,9 +7,8 @@ cloud.
 
 ## Status
 
-Pre-release, version 0.1.0. Everything described below is implemented and
-covered by the test gates. What is left before the `v1.0.0` tag is listed
-under [Roadmap](#roadmap).
+Version 1.0.0. Everything described below is implemented and covered by
+the test gates.
 
 Verified on a real camera (v31 firmware, HD 1280x720 and SD 640x360):
 
@@ -33,6 +32,10 @@ Verified on a real camera (v31 firmware, HD 1280x720 and SD 640x360):
   recordings hold A/V within 60 ms over 56 minutes with zero FFmpeg dts
   errors; the service's memory stayed flat at 16.9 MiB and no frame was
   dropped.
+- The 24-hour mock soak (2026-12-15/16), `tests/integration/soak_mock.sh`,
+  unattended on this build: 4 cameras x SD+HD against 8 churning RTSP
+  clients, about 34,000 sessions, RSS flat at 29 MiB from hour four, no
+  file-descriptor growth, zero errors or protocol violations.
 
 Not yet done on a real camera: a physical lip-sync check (a clap in view).
 
@@ -81,10 +84,9 @@ checked by the `rules` test suite where the source text allows.
 
 ## Roadmap
 
-Before the `v1.0.0` tag (milestone M9 in `PLAN.md`):
-
-- An unattended 24-hour run of the mock soak harness,
-  `tests/integration/soak_mock.sh`, on this build.
+The `v1.0.0` gate (milestone M9 in `PLAN.md`) is closed: the one-hour
+real-camera run and the unattended 24-hour mock soak both passed on this
+build.
 
 Later:
 

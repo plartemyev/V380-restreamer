@@ -21,8 +21,8 @@ libFuzzer audio harness), and M6 (multi-camera and parallel SD+HD streams,
 per-stream and RTSP server stats logged every 30 s and at shutdown, TCP
 interleaved partial-write framing preservation under backpressure and
 camera reconnects, multi-camera/backpressure/reconnect integration tests,
-and the 4-camera x SD+HD x 8-client mock soak harness; the unattended 24 h
-soak run remains pending), and M7 (nonblocking HTTP/1.1 server for `/healthz`,
+and the 4-camera x SD+HD x 8-client mock soak harness; its unattended
+24 h run passed on 2026-12-15/16), and M7 (nonblocking HTTP/1.1 server for `/healthz`,
 `/readyz`, Prometheus `/metrics`, bounded iterative XML tokenizer rejecting
 DTD/entities, ONVIF SOAP 1.2 Device/Media/PTZ endpoints consistent with SDP
 audio and cmd 1168 PTZ capabilities, rate-limited depth-8 PTZ queue with
@@ -1404,7 +1404,8 @@ clean neighbours are not.
   stats, reconnect.
 - Exit: 2 cameras x SD+HD against mock; slow client does not affect others;
   24 h mock soak passes.
-- Implemented (full 24 h unattended soak pending). `stream_mode = on_demand`
+- Implemented (the unattended 24 h soak passed on 2026-12-15/16).
+  `stream_mode = on_demand`
   leaves configured streams `IDLE` until an RTSP `DESCRIBE`/`SETUP` arrives
   and returns them to `IDLE` after a 5 s linger grace period once demand
   drops to zero; `stream_mode = always` connects every configured stream at
@@ -1417,10 +1418,14 @@ clean neighbours are not.
   verified with new unit tests (`test_camera`, `test_rtsp`, `test_config`),
   `multicam-mock` (2 cameras x SD+HD parallel streaming, `on_demand`
   lifecycle, slow-client backpressure isolation under heavy load, and
-  mid-stream camera restart/reconnect isolation), and a smoke run of the
-  4-camera x SD+HD x 8-client `tests/integration/soak_mock.sh` harness
-  (flat RSS ~12 MiB, stable FD count, zero errors); the unattended 24 h
-  run of `soak_mock.sh` remains for full M6 soak sign-off.
+  mid-stream camera restart/reconnect isolation), a smoke run and the
+  unattended 24 h run of the 4-camera x SD+HD x 8-client
+  `tests/integration/soak_mock.sh` harness (2026-12-15/16, THINKCENTRE,
+  on this build: SOAK PASS at the full 86400 s, RSS flat at 29184 KiB
+  from hour four with peak 47 fds equal to the baseline, 8 client workers
+  x 4250-4254 cycles - about 34000 sessions - with zero failures, zero
+  mock protocol violations, a clean SIGTERM exit, and no secret material
+  in the log).
 
 ### M7 - HTTP/ONVIF/PTZ
 
@@ -1509,6 +1514,9 @@ clean neighbours are not.
   both tracks to NTP. Service RSS flat at 16.9 MiB for the hour
   (13-17 fds, one thread), zero malformed frames, zero bad requests, no
   leaks.
+- The unattended 24 h mock soak (2026-12-15/16, the THINKCENTRE, in
+  parallel with the 1 h acceptance run): SOAK PASS at the full 86400 s
+  (section 19, M6). The last M9 gate is closed.
 - Exit: 1 h session stable with H.264 + PCMA and aligned A/V; audio-disabled
   mode works; reconnect after camera reset; no leaks; tag `v1.0.0`.
 

@@ -386,7 +386,7 @@ static bool do_get_device_info(const v380_onvif_ctx *ctx, xml_buf *b)
     if (!V380_ASSERT(ctx != NULL) || !V380_ASSERT(b != NULL)) {
         return false;
     }
-    const char *ver = (ctx->version != NULL) ? ctx->version : "0.1.0";
+    const char *ver = (ctx->version != NULL) ? ctx->version : "1.0.0";
     return xbuf_printf(
         b,
         "<tds:GetDeviceInformationResponse>"

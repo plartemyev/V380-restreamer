@@ -58,6 +58,31 @@ uint32_t v380_rtp_audio_ts_from_us(uint64_t us, uint32_t packet)
 /* Microseconds per tick of the audio clock. */
 #define V380_RTP_TL_AUDIO_TICK_US 125u
 
+/* Saturating signed arithmetic for timestamp/clock differences: a corrupt or
+ * hostile media-header timestamp must not overflow the timeline math. These
+ * are pure arithmetic helpers with no meaningful Boolean precondition. */
+static int64_t sat_add(int64_t a, int64_t b)
+{
+    if ((b > 0) && (a > (INT64_MAX - b))) {
+        return INT64_MAX;
+    }
+    if ((b < 0) && (a < (INT64_MIN - b))) {
+        return INT64_MIN;
+    }
+    return a + b;
+}
+
+static int64_t sat_sub(int64_t a, int64_t b)
+{
+    if ((b < 0) && (a > (INT64_MAX + b))) {
+        return INT64_MAX;
+    }
+    if ((b > 0) && (a < (INT64_MIN + b))) {
+        return INT64_MIN;
+    }
+    return a - b;
+}
+
 void v380_rtp_timeline_reset(v380_rtp_timeline *tl)
 {
     if (!V380_ASSERT(tl != NULL)) {
@@ -77,15 +102,16 @@ static void timeline_correct(v380_rtp_timeline *tl, unsigned other,
         return;
     }
     int64_t anchor = tl->anchor;
-    tl->anchor += shift;
+    tl->anchor = sat_add(tl->anchor, shift);
     tl->adjust = V380_RTP_TL_ADJUST_STEP;
     tl->adjust_us = shift;
     bool old_clock =
         tl->have[other] &&
-        ((tl->capture_us[other] + anchor - (int64_t)tl->now_us[other]) >=
+        (sat_sub(sat_add(tl->capture_us[other], anchor),
+                 (int64_t)tl->now_us[other]) >=
          -(int64_t)V380_RTP_TL_WILD_US);
     if (old_clock) {
-        tl->capture_us[other] -= shift;
+        tl->capture_us[other] = sat_sub(tl->capture_us[other], shift);
     }
 }
 
@@ -100,16 +126,18 @@ static int64_t timeline_map(v380_rtp_timeline *tl, unsigned track,
         return now;
     }
     if (!tl->anchored) {
-        tl->anchor = now - capture_us;
+        tl->anchor = sat_sub(now, capture_us);
         tl->anchored = true;
     }
     if (tl->have[track]) {
-        int64_t d_capture = capture_us - tl->capture_us[track];
-        int64_t d_now = now - (int64_t)tl->now_us[track];
-        bool unusable = (d_capture - d_now > (int64_t)V380_RTP_TL_WILD_US) ||
-                        ((track == V380_RTP_TL_VIDEO) && (d_capture <= 0));
+        int64_t d_capture = sat_sub(capture_us, tl->capture_us[track]);
+        int64_t d_now = sat_sub(now, (int64_t)tl->now_us[track]);
+        bool unusable =
+            (sat_sub(d_capture, d_now) > (int64_t)V380_RTP_TL_WILD_US) ||
+            (d_capture < 0) ||
+            ((track == V380_RTP_TL_VIDEO) && (d_capture == 0));
         if (unusable) {
-            timeline_correct(tl, 1u - track, d_now - d_capture);
+            timeline_correct(tl, 1u - track, sat_sub(d_now, d_capture));
             if (tl->suspect < UINT8_MAX) {
                 tl->suspect++;
             }
@@ -120,7 +148,7 @@ static int64_t timeline_map(v380_rtp_timeline *tl, unsigned track,
             tl->broken = true;
         }
     }
-    return tl->broken ? now : capture_us + tl->anchor;
+    return tl->broken ? now : sat_add(capture_us, tl->anchor);
 }
 
 /* Keeps the video timeline within V380_RTP_TL_LEAD_US of the publish clock
@@ -130,17 +158,17 @@ static void timeline_window(v380_rtp_timeline *tl, int64_t *mapped, int64_t now)
     if (!V380_ASSERT((tl != NULL) && (mapped != NULL))) {
         return;
     }
-    int64_t lead = *mapped - now;
+    int64_t lead = sat_sub(*mapped, now);
     if (lead > (int64_t)V380_RTP_TL_LEAD_US) {
         /* Ahead of the publish clock: the timeline comes down to the limit.
          * The audio already sent stays where it is, so the audio skips what
          * no longer fits before it. */
-        int64_t pull = lead - (int64_t)V380_RTP_TL_LEAD_US;
+        int64_t pull = sat_sub(lead, (int64_t)V380_RTP_TL_LEAD_US);
         uint64_t ticks = (uint64_t)pull / V380_RTP_TL_AUDIO_TICK_US;
-        tl->anchor -= pull;
+        tl->anchor = sat_sub(tl->anchor, pull);
         tl->adjust = V380_RTP_TL_ADJUST_PULL_DOWN;
         tl->adjust_us = -pull;
-        *mapped = now + (int64_t)V380_RTP_TL_LEAD_US;
+        *mapped = sat_add(now, (int64_t)V380_RTP_TL_LEAD_US);
         tl->audio_skip = (ticks > (uint64_t)(UINT32_MAX - tl->audio_skip))
                              ? UINT32_MAX
                              : tl->audio_skip + (uint32_t)ticks;
@@ -149,15 +177,16 @@ static void timeline_window(v380_rtp_timeline *tl, int64_t *mapped, int64_t now)
     } else if (lead < -(int64_t)V380_RTP_TL_LAG_US) {
         /* Trailing: harmless while the units catch up (a stall); a link that
          * got slower shows a lead that stays. */
-        if (lead >= (tl->last_lead + (int64_t)V380_RTP_TL_CATCH_US)) {
+        if (lead >= sat_add(tl->last_lead, (int64_t)V380_RTP_TL_CATCH_US)) {
             tl->lagging = 0u;
         } else if (tl->lagging < UINT8_MAX) {
             tl->lagging++;
         }
         if (tl->lagging >= (uint8_t)V380_RTP_TL_LAG_UNITS) {
+            int64_t shift = sat_sub(now, *mapped);
             tl->adjust = V380_RTP_TL_ADJUST_REANCHOR;
-            tl->adjust_us = now - *mapped;
-            tl->anchor += now - *mapped;
+            tl->adjust_us = shift;
+            tl->anchor = sat_add(tl->anchor, shift);
             *mapped = now;
             tl->lagging = 0u;
             lead = 0;
@@ -172,7 +201,8 @@ uint32_t v380_rtp_timeline_video(v380_rtp_timeline *tl, uint64_t capture_ms,
                                  uint64_t now_us)
 {
     if (!V380_ASSERT(tl != NULL) ||
-        !V380_ASSERT(capture_ms <= (UINT64_MAX / 1000u))) {
+        !V380_ASSERT(capture_ms <= ((uint64_t)INT64_MAX / 1000u)) ||
+        !V380_ASSERT(now_us <= (uint64_t)INT64_MAX)) {
         return v380_rtp_ts_from_us(now_us);
     }
     int64_t capture_us = (int64_t)(capture_ms * 1000u);
@@ -201,7 +231,8 @@ bool v380_rtp_timeline_audio(v380_rtp_timeline *tl, uint64_t capture_ms,
     if (!V380_ASSERT((tl != NULL) && (start != NULL)) ||
         !V380_ASSERT((packets > 0u) &&
                      (packets <= (uint32_t)V380_AUDIO_MAX_PACKETS)) ||
-        !V380_ASSERT(capture_ms <= (UINT64_MAX / 1000u))) {
+        !V380_ASSERT(capture_ms <= ((uint64_t)INT64_MAX / 1000u)) ||
+        !V380_ASSERT(now_us <= (uint64_t)INT64_MAX)) {
         return false;
     }
     int64_t capture_us = (int64_t)(capture_ms * 1000u);
@@ -407,7 +438,8 @@ static void rtp_header(uint8_t *h, const v380_rtp_stream *s, bool marker,
 bool v380_rtp_put_single(v380_rtp_buf *out, v380_rtp_stream *s,
                          const uint8_t *nal, size_t nal_len, bool marker)
 {
-    if (!V380_ASSERT(nal != NULL) ||
+    if (!V380_ASSERT(out != NULL) || !V380_ASSERT(s != NULL) ||
+        !V380_ASSERT(nal != NULL) ||
         !V380_ASSERT((nal_len > 0u) &&
                      (nal_len <= (size_t)V380_RTP_NAL_SINGLE_MAX))) {
         return false;

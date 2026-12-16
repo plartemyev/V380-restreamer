@@ -7,7 +7,7 @@ cloud.
 
 ## Status
 
-Version 1.0.0. Everything described below is implemented and covered by
+Version 1.1.0. Everything described below is implemented and covered by
 the test gates.
 
 Verified on a real camera (v31 firmware, HD 1280x720 and SD 640x360):

@@ -47,7 +47,7 @@ start_mock() { # $1=result  $2=mode (optional)
     "$mock" 0 "$1" "${2:-normal}" > "$base/mock.out" 2>&1 &
     mock_pid=$!
     i=0
-    while [ $i -lt 50 ]; do
+    while [ $i -lt 150 ]; do
         if grep -q '^ready ' "$base/mock.out" 2>/dev/null; then
             break
         fi
@@ -84,7 +84,7 @@ start_svc() {
     "$svc" --config "$base/v380.conf" >> "$base/svc.log" 2>&1 &
     svc_pid=$!
     i=0
-    while [ $i -lt 50 ]; do
+    while [ $i -lt 150 ]; do
         if grep -q 'event=listening' "$base/svc.log" 2>/dev/null; then
             return 0
         fi

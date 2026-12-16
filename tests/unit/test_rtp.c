@@ -634,11 +634,33 @@ static int timeline_rejects_bad_arguments(void)
     CHECK(!v380_rtp_timeline_audio(
         &tl, TL_BASE_MS, TL_T0, (uint32_t)V380_AUDIO_MAX_PACKETS + 1u, &start));
     CHECK(!v380_rtp_timeline_audio(&tl, UINT64_MAX, TL_T0, 3u, &start));
+    CHECK(!v380_rtp_timeline_audio(&tl, UINT64_C(9223372036854776), TL_T0, 3u,
+                                   &start));
+    CHECK(!v380_rtp_timeline_audio(&tl, TL_BASE_MS, UINT64_MAX, 3u, &start));
     CHECK(v380_rtp_timeline_video(NULL, TL_BASE_MS, TL_T0) ==
           v380_rtp_ts_from_us(TL_T0));
     CHECK(v380_rtp_timeline_video(&tl, UINT64_MAX, TL_T0) ==
           v380_rtp_ts_from_us(TL_T0));
+    CHECK(v380_rtp_timeline_video(&tl, UINT64_C(9223372036854776), TL_T0) ==
+          v380_rtp_ts_from_us(TL_T0));
     CHECK(!tl.anchored && (start == 1u));
+    return 0;
+}
+
+/* Extreme but accepted timestamps must saturate instead of overflowing the
+ * signed timeline arithmetic (UBSan-clean). */
+static int timeline_extreme_timestamps(void)
+{
+    v380_rtp_timeline tl;
+    v380_rtp_timeline_reset(&tl);
+    uint64_t max_ms = (uint64_t)INT64_MAX / 1000u;
+    uint32_t first = v380_rtp_timeline_video(&tl, max_ms, TL_T0);
+    CHECK(first == v380_rtp_ts_from_us(TL_T0));
+    /* A jump from the largest accepted timestamp to zero is a saturated
+     * step; the timeline stays monotonic and defined. */
+    uint32_t second = v380_rtp_timeline_video(&tl, 0u, TL_T0 + 66000u);
+    CHECK((int32_t)(second - first) > 0);
+    CHECK(tl.video_valid && !tl.broken);
     return 0;
 }
 
@@ -662,5 +684,6 @@ int main(void)
     RUN(timeline_camera_clock_steps);
     RUN(timeline_abandons_stuck_clock);
     RUN(timeline_rejects_bad_arguments);
+    RUN(timeline_extreme_timestamps);
     return test_report();
 }

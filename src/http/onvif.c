@@ -386,7 +386,7 @@ static bool do_get_device_info(const v380_onvif_ctx *ctx, xml_buf *b)
     if (!V380_ASSERT(ctx != NULL) || !V380_ASSERT(b != NULL)) {
         return false;
     }
-    const char *ver = (ctx->version != NULL) ? ctx->version : "1.0.0";
+    const char *ver = (ctx->version != NULL) ? ctx->version : "1.1.0";
     return xbuf_printf(
         b,
         "<tds:GetDeviceInformationResponse>"
@@ -476,7 +476,7 @@ static bool do_get_datetime(xml_buf *b)
     return xbuf_printf(
         b,
         "<tds:GetSystemDateAndTimeResponse><tds:SystemDateAndTime>"
-        "<tt:DateTimeType>NTP</tt:DateTimeType>"
+        "<tt:DateTimeType>Manual</tt:DateTimeType>"
         "<tt:DaylightSavings>false</tt:DaylightSavings>"
         "<tt:TimeZone><tt:TZ>UTC0</tt:TZ></tt:TimeZone>"
         "<tt:UTCDateTime><tt:Time><tt:Hour>%d</tt:Hour>"

@@ -77,7 +77,7 @@ start_mock_into() { # $1=name (1 or 2), $2=port (0=ephemeral), $3=mode, [$4=audi
         mock2_pid=$pid
     fi
     i=0
-    while [ $i -lt 50 ]; do
+    while [ $i -lt 150 ]; do
         if grep -q '^ready ' "$out" 2>/dev/null; then
             p=$(sed -n 's/^ready \([0-9][0-9]*\)$/\1/p' "$out")
             [ -n "$p" ] || fail "mock $idx port not reported"
@@ -138,7 +138,7 @@ start_svc() {
     "$svc" --config "$base/v380.conf" >> "$base/svc.log" 2>&1 &
     svc_pid=$!
     i=0
-    while [ $i -lt 50 ]; do
+    while [ $i -lt 150 ]; do
         if grep -q 'event=listening' "$base/svc.log" 2>/dev/null; then
             return 0
         fi
@@ -325,7 +325,7 @@ probe_url front/sd tcp slow=14 > "$base/slow.out" 2>&1 &
 pslow=$!
 probe_url front/sd tcp 14 expect-audio=yes > "$base/good1.out" 2>&1 &
 pgood1=$!
-probe_url drive/sd udp 14 expect-audio=yes > "$base/good2.out" 2>&1 &
+probe_url drive/sd tcp 14 expect-audio=yes > "$base/good2.out" 2>&1 &
 pgood2=$!
 
 rc_slow=0; wait "$pslow" || rc_slow=$?

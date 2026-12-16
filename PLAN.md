@@ -30,7 +30,8 @@ audio and cmd 1168 PTZ capabilities, rate-limited depth-8 PTZ queue with
 in-memory `fuzz_config` harness completing all six fuzzers, `scan-build`,
 hardened systemd unit verified under `systemd-run`, man page, `SECURITY.md`,
 `docs/DEPLOYMENT.md`, and Meson install rules) are implemented; M9
-(real-camera acceptance and `v1.0.0`) is next.
+(real-camera acceptance) is complete and `v1.0.0` was released (section 19);
+`v1.1.0` is the current minor release with the project-review fixes.
 This document defines the clean-room implementation plan for a pure C23
 Linux service that talks to V380 cameras over the LAN and republishes
 their streams over RTSP/ONVIF without any cloud dependency.
@@ -805,7 +806,7 @@ v1 keeps the explicit path.
 ### 12.1 HTTP server
 
 - HTTP/1.1, `Content-Length`, connection close; no chunked requests.
-- Max request line 4 KiB, headers 8 KiB, body 64 KiB.
+- Max request line 4 KiB, headers 8 KiB, body 64 KiB; 32 clients, 16 per IP.
 - Endpoints:
   - `/healthz` - 200 if the process is alive.
   - `/readyz` - 200 if at least one configured camera stream is streaming;
@@ -937,7 +938,7 @@ v380-restreamer --help
 - Max cameras: 16.
 - Max streams per camera: 2 (sd/hd).
 - Max RTSP clients: 64.
-- Max ONVIF/HTTP connections: 32.
+- Max ONVIF/HTTP connections: 32 (16 per IP).
 - Max queued bytes per client: 9 MiB for video (RTSP media chunks come from a
   shared pool of 1024 x 64 KiB, 64 MiB in total) plus a fixed 20-packet
   (400 ms) audio ring per client. The extra MiB over the frame cap holds the
@@ -1032,15 +1033,14 @@ Checks:
 - `valgrind --leak-check=full` on the unit suite in CI
   (`meson test --setup=valgrind --suite=unit`); integration runs under
   ASan/LSan.
-- `clang -fsanitize=fuzzer,address` for the frame/RTSP/XML parsers; a
-  harness lands with the parser it covers (frame in M3, RTSP in M4,
-  HTTP/XML in M7). `tests/fuzz/fuzz_frame.c` and `tests/fuzz/fuzz_rtsp.c`
-  compile the service sources into the harness and run as the `fuzz`
-  Meson suite (a 15 s smoke run each; `FUZZ_SECONDS` tunes it) with a
-  dedicated CI job of ten minutes per parser. The Meson test timeout must
-  exceed `FUZZ_SECONDS` (it is 900 s): a longer run is killed and reported
-  as a timeout, which is how the original 600 s job failed. Synthetic
-  seeds live in `tests/fuzz/corpus_frame` and `tests/fuzz/corpus_rtsp`.
+- `clang -fsanitize=fuzzer,address` for all six parser harnesses (frame,
+  audio, RTSP, XML, HTTP, and config in `tests/fuzz/fuzz_*.c`); each
+  harness compiles the service sources in and runs as the `fuzz` Meson
+  suite (a 15 s smoke run each; `FUZZ_SECONDS` tunes it) with a dedicated
+  CI job of ten minutes per parser. Synthetic seeds live in
+  `tests/fuzz/corpus_{frame,audio,rtsp,xml,http,config}`. The Meson test
+  timeout must exceed `FUZZ_SECONDS` (it is 900 s): a longer run is killed
+  and reported as a timeout, which is how the original 600 s job failed.
 - `gcov`/`lcov` coverage report; target >= 80% for protocol/crypto/RTSP.
   The report is not yet a CI gate: auth/crypto have unit vectors and the
   frame and RTSP parsers have unit tests, a loopback server suite, and
@@ -1324,7 +1324,7 @@ clean neighbours are not.
 | CPU on Pi 4 | < 20% for 2 cameras SD+HD |
 | RSS | < 128 MiB |
 | Startup to ready | < 2 s |
-| Reconnect after camera return | < 35 s (30 s backoff cap + jitter) |
+| Reconnect after camera return | < 40 s (30 s backoff cap + up to 20% jitter) |
 | Frame drops | 0 for keyframes; P-frame drops only under client backpressure |
 | Leaks | 0 under ASan/LSan/valgrind |
 
@@ -1420,8 +1420,8 @@ clean neighbours are not.
   lifecycle, slow-client backpressure isolation under heavy load, and
   mid-stream camera restart/reconnect isolation), a smoke run and the
   unattended 24 h run of the 4-camera x SD+HD x 8-client
-  `tests/integration/soak_mock.sh` harness (2026-12-15/16, THINKCENTRE,
-  on this build: SOAK PASS at the full 86400 s, RSS flat at 29184 KiB
+  `tests/integration/soak_mock.sh` harness (2026-12-15/16, on the deployment
+  host, on this build: SOAK PASS at the full 86400 s, RSS flat at 29184 KiB
   from hour four with peak 47 fds equal to the baseline, 8 client workers
   x 4250-4254 cycles - about 34000 sessions - with zero failures, zero
   mock protocol violations, a clean SIGTERM exit, and no secret material
@@ -1494,7 +1494,7 @@ clean neighbours are not.
   FFmpeg `non monotonically increasing dts to muxer` in two minutes on
   either stream, against about 140 before; and recovery from two of the
   camera's link drops without a restart.
-- The 1 h session on this build (2026-12-15, the THINKCENTRE deployment,
+- The 1 h session on this build (2026-12-15, the production deployment,
   SD and HD recorded in parallel with the NVR attached and the 24 h mock
   soak running on the same machine): one camera outage mid-hour rode
   through on the bounded backoff (`stream_idle`, then `connect_timeout`
@@ -1514,7 +1514,7 @@ clean neighbours are not.
   both tracks to NTP. Service RSS flat at 16.9 MiB for the hour
   (13-17 fds, one thread), zero malformed frames, zero bad requests, no
   leaks.
-- The unattended 24 h mock soak (2026-12-15/16, the THINKCENTRE, in
+- The unattended 24 h mock soak (2026-12-15/16, on the deployment host, in
   parallel with the 1 h acceptance run): SOAK PASS at the full 86400 s
   (section 19, M6). The last M9 gate is closed.
 - Exit: 1 h session stable with H.264 + PCMA and aligned A/V; audio-disabled

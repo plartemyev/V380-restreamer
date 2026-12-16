@@ -19,12 +19,16 @@
 #include <stdint.h>
 
 #define V380_HTTP_MAX_CLIENTS 32u
+/* Half the client table, mirroring the RTSP per-IP cap. */
+#define V380_HTTP_MAX_PER_IP 16u
 #define V380_HTTP_REQ_LINE_MAX 4096u
 #define V380_HTTP_HEAD_MAX 8192u
 #define V380_HTTP_BODY_MAX 65536u
 #define V380_HTTP_MAX_HEADERS 64u
 #define V380_HTTP_RX_SIZE (V380_HTTP_HEAD_MAX + V380_HTTP_BODY_MAX)
-#define V380_HTTP_TX_SIZE 65536u
+/* Holds the largest /metrics or ONVIF response for 16 cameras x 2 streams
+ * with 64-character camera names (metrics ~75 KiB, GetProfiles ~71 KiB). */
+#define V380_HTTP_TX_SIZE (128u * 1024u)
 #define V380_HTTP_TIMEOUT_MS 10000u
 #define V380_HTTP_PATH_MAX 128u
 #define V380_HTTP_HOST_MAX 64u
@@ -58,6 +62,7 @@ typedef struct {
     int fd;
     int watch;
     int timer;
+    struct sockaddr_in peer;
     char peer_ip[INET_ADDRSTRLEN];
     char local_ip[INET_ADDRSTRLEN];
     size_t rx_len;
@@ -69,6 +74,8 @@ typedef struct {
 
 typedef struct {
     uint64_t connections;
+    uint64_t rejected_full;
+    uint64_t rejected_ip;
     uint64_t requests;
     uint64_t bad_requests;
     uint64_t onvif_requests;

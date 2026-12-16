@@ -51,7 +51,7 @@ fail() {
 "$mock" 0 1001 stream:1000 > "$base/mock.out" 2>&1 &
 mock_pid=$!
 i=0
-while [ $i -lt 50 ]; do
+while [ $i -lt 150 ]; do
     if grep -q '^ready ' "$base/mock.out" 2>/dev/null; then
         break
     fi

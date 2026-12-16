@@ -36,6 +36,7 @@ tests/tmp/
 secrets/
 local.conf
 v380.conf
+AGENTS.local.md
 
 # Python bytecode (the rule gate is imported by one-off checks)
 __pycache__/

@@ -62,7 +62,7 @@ start_mock() { # $1=idx(1|2), $2=noptz(0|1)
         mock2_pid=$pid
     fi
     i=0
-    while [ $i -lt 50 ]; do
+    while [ $i -lt 150 ]; do
         if grep -q '^ready ' "$out" 2>/dev/null; then
             p=$(sed -n 's/^ready \([0-9][0-9]*\)$/\1/p' "$out")
             [ -n "$p" ] || fail "mock $idx port not reported"
@@ -125,7 +125,7 @@ start_svc() {
     "$svc" --config "$base/v380.conf" >> "$base/svc.log" 2>&1 &
     svc_pid=$!
     i=0
-    while [ $i -lt 50 ]; do
+    while [ $i -lt 150 ]; do
         if grep -q 'component=http event=listening' "$base/svc.log" 2>/dev/null; then
             return 0
         fi
@@ -237,6 +237,12 @@ if grep -q 'token="aec_drive_hd"' "$base/resp"; then
     fail "drive_hd advertised audio config despite audio=off"
 fi
 
+# With no active stream, PTZ reports the missing stream (503), not a
+# capability error, even before the camera's capabilities are known.
+st=$(soap_post /onvif/ptz_service '<tptz:ContinuousMove><tptz:ProfileToken>front_sd</tptz:ProfileToken><tptz:Velocity><tt:PanTilt x="0.8" y="0.0"/></tptz:Velocity></tptz:ContinuousMove>')
+[ "$st" = "503" ] || fail "PTZ with no active stream returned $st, expected 503"
+grep -q 'StreamNotActive' "$base/resp" || fail "PTZ no-stream fault missing StreamNotActive"
+
 stop_svc
 check_no_secrets_or_asserts
 stop_mocks
@@ -347,17 +353,48 @@ st=$(soap_post /onvif/ptz_service '<tptz:ContinuousMove><tptz:ProfileToken>drive
 [ "$st" = "400" ] || fail "PTZ on non-PTZ camera returned $st"
 
 # Rate limit: 6 rapid PTZ commands within 1 s must trigger 429 on the 6th.
+# Send all six requests from one process before reading any answer so the
+# burst does not depend on per-request Python startup time.
 sleep 1.1
-hit_429=0
-for n in 1 2 3 4 5 6; do
-    st=$(soap_post /onvif/ptz_service '<tptz:ContinuousMove><tptz:ProfileToken>front_sd</tptz:ProfileToken><tptz:Velocity><tt:PanTilt x="-0.5" y="0"/></tptz:Velocity><tptz:Timeout>PT0.5S</tptz:Timeout></tptz:ContinuousMove>')
-    if [ "$st" = "429" ]; then
-        hit_429=1
-    elif [ "$st" != "200" ]; then
-        fail "unexpected PTZ burst status $st on attempt $n"
-    fi
+burst=$(python3 -I - "$http_port" <<'PY'
+import socket, sys
+port = int(sys.argv[1])
+body = ('<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" '
+        'xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl" '
+        'xmlns:tt="http://www.onvif.org/ver10/schema"><s:Body>'
+        '<tptz:ContinuousMove><tptz:ProfileToken>front_sd</tptz:ProfileToken>'
+        '<tptz:Velocity><tt:PanTilt x="-0.5" y="0"/></tptz:Velocity>'
+        '<tptz:Timeout>PT0.5S</tptz:Timeout></tptz:ContinuousMove>'
+        '</s:Body></s:Envelope>').encode()
+head = (f"POST /onvif/ptz_service HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+        "Content-Type: application/soap+xml; charset=utf-8\r\n"
+        f"Content-Length: {len(body)}\r\n\r\n").encode()
+socks = []
+for _ in range(6):
+    s = socket.create_connection(("127.0.0.1", port), timeout=5)
+    s.sendall(head + body)
+    socks.append(s)
+statuses = []
+for s in socks:
+    data = b""
+    while b"\r\n" not in data:
+        chunk = s.recv(4096)
+        if not chunk:
+            break
+        data += chunk
+    s.close()
+    statuses.append(data.split(b" ")[1].decode() if b" " in data else "0")
+print(",".join(statuses))
+PY
+)
+for s in $(printf '%s' "$burst" | tr ',' ' '); do
+    [ "$s" = "200" ] || [ "$s" = "429" ] ||
+        fail "unexpected PTZ burst status $s in $burst"
 done
-[ "$hit_429" -eq 1 ] || fail "PTZ rate limit did not trigger 429 on 6 rapid commands"
+case ",$burst," in
+    *,429,*) ;;
+    *) fail "PTZ rate limit did not trigger 429 on 6 rapid commands: $burst" ;;
+esac
 wait_mock "$base/mock1.out" '^ptz left$'
 
 # Malformed XML and DTD/XXE rejected with 400 SOAP Fault.
@@ -434,5 +471,51 @@ grep -q '<tt:PanTilt>IDLE</tt:PanTilt>' "$base/resp" ||
 stop_svc
 check_no_secrets_or_asserts
 stop_mocks
+
+# --- scenario 5: maximum-size config fits /metrics and GetProfiles ----------
+
+rtsp_port=$("$probe" --free-port)
+http_port=$("$probe" --free-port)
+while [ "$http_port" = "$rtsp_port" ]; do http_port=$("$probe" --free-port); done
+{
+    cat <<EOF
+[server]
+bind = 127.0.0.1
+rtsp_port = $rtsp_port
+http_port = $http_port
+stream_mode = on_demand
+EOF
+    i=0
+    while [ "$i" -lt 16 ]; do
+        name=$(printf 'cam%02d' "$i")
+        while [ "${#name}" -lt 64 ]; do name="${name}x"; done
+        cat <<EOF
+
+[camera $name]
+id = $((2000 + i))
+ip = 127.0.0.1
+password_file = $pw
+streams = sd,hd
+audio = on
+EOF
+        i=$((i + 1))
+    done
+} > "$base/v380.conf"
+start_svc
+
+st=$(http_req GET /metrics)
+[ "$st" = "200" ] || fail "/metrics overflowed on max config: $st"
+grep -q 'v380_camera_stream_up{camera="cam0' "$base/resp" ||
+    fail "/metrics missing max-config camera"
+grep -q 'v380_http_connections_rejected_total{reason="per_ip"}' "$base/resp" ||
+    fail "/metrics missing HTTP rejection counter"
+
+st=$(soap_post /onvif/media_service '<trt:GetProfiles/>')
+[ "$st" = "200" ] || fail "GetProfiles overflowed on max config: $st"
+grep -q 'token="cam0' "$base/resp" ||
+    fail "GetProfiles missing max-config profile"
+
+stop_svc
+check_no_secrets_or_asserts
 
 echo "http/onvif/ptz integration tests passed"

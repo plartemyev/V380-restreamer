@@ -221,6 +221,35 @@ static int loopback_endpoints(void)
                         "Transfer-Encoding: chunked\r\n\r\n",
                         resp, sizeof(resp)) == 501);
 
+    /* A single peer cannot occupy more than V380_HTTP_MAX_PER_IP slots. */
+    int held[V380_HTTP_MAX_PER_IP];
+    for (uint32_t i = 0u; i < V380_HTTP_MAX_PER_IP; i++) {
+        held[i] = socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(held[i] >= 0);
+        struct sockaddr_in sa;
+        (void)memset(&sa, 0, sizeof(sa));
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons(g_hs.port);
+        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        CHECK(connect(held[i], (const struct sockaddr *)&sa, sizeof(sa)) == 0);
+    }
+    pump(20u); /* one accept wake takes all 16 connections */
+    int extra = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(extra >= 0);
+    struct sockaddr_in sa;
+    (void)memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(g_hs.port);
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(connect(extra, (const struct sockaddr *)&sa, sizeof(sa)) == 0);
+    pump(20u);
+    CHECK((g_hs.stats.rejected_ip == 1u) && (g_hs.stats.rejected_full == 0u));
+    (void)close(extra);
+    for (uint32_t i = 0u; i < V380_HTTP_MAX_PER_IP; i++) {
+        (void)close(held[i]);
+    }
+    pump(20u); /* let the server see the disconnects */
+
     v380_http_shutdown(&g_hs, g_loop);
     v380_loop_free(g_loop);
     return 0;

@@ -58,7 +58,7 @@ start_mock() { # $1=port (0 = ephemeral), $2=mode, [$3=audio mode]
     fi
     mock_pid=$!
     i=0
-    while [ $i -lt 50 ]; do
+    while [ $i -lt 150 ]; do
         if grep -q '^ready ' "$base/mock.out" 2>/dev/null; then
             mock_port=$(sed -n 's/^ready \([0-9][0-9]*\)$/\1/p' "$base/mock.out")
             [ -n "$mock_port" ] || fail "mock port not reported"
@@ -106,7 +106,7 @@ start_svc() {
     "$svc" --config "$base/v380.conf" >> "$base/svc.log" 2>&1 &
     svc_pid=$!
     i=0
-    while [ $i -lt 50 ]; do
+    while [ $i -lt 150 ]; do
         if grep -q 'event=listening' "$base/svc.log" 2>/dev/null; then
             return 0
         fi

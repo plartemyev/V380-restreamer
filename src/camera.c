@@ -1224,8 +1224,6 @@ static void enter_streaming(v380_camera *cam, v380_camera_stream *st,
     }
     st->failures = 0;
     st->backoff_until_ms = 0u;
-    st->stats.stream_ups++;
-    st->state = V380_CAM_STREAMING;
     v380_frame_parser_reset(&st->parser);
     st->frame_error_logged = false;
     st->h265_detected = false;
@@ -1237,6 +1235,11 @@ static void enter_streaming(v380_camera *cam, v380_camera_stream *st,
         return;
     }
     rearm_timer(cam, st, loop, stream_timeout_ms(st, now));
+    if (st->state != V380_CAM_STREAM_TX) {
+        return; /* rearm_timer failed and entered the backoff */
+    }
+    st->stats.stream_ups++;
+    st->state = V380_CAM_STREAMING;
     v380_log(V380_LOG_INFO, V380_CAM_COMPONENT, "stream_up",
              "camera=%s stream=%s width=%u height=%u fps=%u max_packet=%u "
              "audio=%u/%u/%u",
@@ -1885,12 +1888,12 @@ v380_ptz_err v380_camera_ptz_move(v380_camera *cam, v380_loop *loop,
         !V380_ASSERT((cmd >= V380_PTZ_STOP) && (cmd < V380_PTZ_CMD_COUNT))) {
         return V380_PTZ_E_PARAM;
     }
-    if (!cam->ptz_cap) {
-        return V380_PTZ_E_UNSUPPORTED;
-    }
     int qi = find_streaming_quality(cam);
     if (qi < 0) {
         return V380_PTZ_E_NO_STREAM;
+    }
+    if (!cam->ptz_cap) {
+        return V380_PTZ_E_UNSUPPORTED;
     }
     uint32_t hold = (stop_ms == 0u) ? V380_PTZ_STOP_DEFAULT_MS : stop_ms;
     if (hold < V380_PTZ_STOP_MIN_MS) {

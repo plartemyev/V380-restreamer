@@ -111,6 +111,7 @@ static int device_and_capabilities(void)
     CHECK(call_soap("<tds:GetServices/>") == 200u);
     CHECK(strstr(g_out, "ver20/ptz/wsdl") != NULL);
     CHECK(call_soap("<tds:GetSystemDateAndTime/>") == 200u);
+    CHECK(strstr(g_out, "<tt:DateTimeType>Manual</tt:DateTimeType>") != NULL);
     CHECK(strstr(g_out, "<tt:UTCDateTime>") != NULL);
 
     /* Without PTZ capability, PTZ endpoint is NOT advertised. */
@@ -221,10 +222,60 @@ static int ptz_dispatch_and_faults(void)
     return 0;
 }
 
+/* The largest documented profile set (16 cameras x SD+HD, audio and PTZ,
+ * 64-character names) must still fit the HTTP response buffer. */
+static int max_profiles_fit(void)
+{
+    static v380_camera_config cfgs[V380_CONFIG_MAX_CAMERAS];
+    static v380_camera cams[V380_CONFIG_MAX_CAMERAS];
+    static char out[(128u * 1024u) - 512u];
+    (void)memset(cfgs, 0, sizeof(cfgs));
+    (void)memset(cams, 0, sizeof(cams));
+    for (size_t i = 0u; i < V380_CONFIG_MAX_CAMERAS; i++) {
+        int n = snprintf(cfgs[i].name, sizeof(cfgs[i].name), "cam%02zu", i);
+        CHECK((n > 0) && ((size_t)n < (size_t)V380_CONFIG_NAME_MAX));
+        (void)memset(cfgs[i].name + (size_t)n, 'x',
+                     (size_t)V380_CONFIG_NAME_MAX - (size_t)n);
+        cfgs[i].name[V380_CONFIG_NAME_MAX] = '\0';
+        cfgs[i].id = (uint32_t)(1000u + i);
+        cfgs[i].has_stream[V380_STREAM_SD] = true;
+        cfgs[i].has_stream[V380_STREAM_HD] = true;
+        cfgs[i].audio = true;
+        cams[i].cfg = &cfgs[i];
+        cams[i].ptz_cap = true;
+        for (size_t q = 0u; q < (size_t)V380_STREAM_COUNT; q++) {
+            cams[i].streams[q].configured = true;
+            cams[i].streams[q].audio_enabled = true;
+            cams[i].streams[q].stats.stream_ups = 1u;
+        }
+    }
+    v380_onvif_ctx ctx = {
+        .cams = cams,
+        .cam_count = V380_CONFIG_MAX_CAMERAS,
+        .host = "192.0.2.1",
+        .http_port = 8080u,
+        .rtsp_port = 8554u,
+        .version = "1.0.0",
+    };
+    static const char req[] =
+        "<?xml version=\"1.0\"?><s:Envelope "
+        "xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\"><s:Body>"
+        "<trt:GetProfiles/></s:Body></s:Envelope>";
+    size_t len = 0u;
+    unsigned status = 0u;
+    CHECK(v380_onvif_handle(&ctx, req, strlen(req), out, sizeof(out), &len,
+                            &status));
+    CHECK((status == 200u) &&
+          (strstr(out, "</trt:GetProfilesResponse>") != NULL));
+    CHECK(len > 65024u);
+    return 0;
+}
+
 int main(void)
 {
     RUN(device_and_capabilities);
     RUN(media_profiles_audio_and_uri);
     RUN(ptz_dispatch_and_faults);
+    RUN(max_profiles_fit);
     return test_report();
 }

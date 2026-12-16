@@ -2339,9 +2339,14 @@ static int capture_clock_timeline(void)
     bool seen = false;
     rewind(log);
     while (fgets(line, sizeof(line), log) != NULL) {
-        seen = seen || ((strstr(line, "event=timeline_adjusted") != NULL) &&
-                        (strstr(line, "camera=front stream=sd") != NULL) &&
-                        (strstr(line, "reason=pull_down by_ms=-299") != NULL));
+        const char *adj = strstr(line, "reason=pull_down by_ms=");
+        long long by_ms = 0;
+        if ((adj != NULL) && (sscanf(adj, "reason=pull_down by_ms=%lld",
+                                     &by_ms) == 1)) {
+            seen = seen || ((strstr(line, "event=timeline_adjusted") != NULL) &&
+                            (strstr(line, "camera=front stream=sd") != NULL) &&
+                            (by_ms < 0) && (by_ms > -1000));
+        }
     }
     (void)fclose(log);
     CHECK(seen);

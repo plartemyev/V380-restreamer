@@ -452,12 +452,16 @@ static void handle_metrics(v380_http_server *hs, v380_http_client *c)
         "# TYPE v380_rtsp_slow_disconnects_total counter\n"
         "v380_rtsp_slow_disconnects_total %llu\n"
         "# TYPE v380_http_requests_total counter\n"
-        "v380_http_requests_total %llu\n",
+        "v380_http_requests_total %llu\n"
+        "v380_http_connections_rejected_total{reason=\"full\"} %llu\n"
+        "v380_http_connections_rejected_total{reason=\"per_ip\"} %llu\n",
         clients, (unsigned long long)((rs != NULL) ? rs->connections : 0u),
         (unsigned long long)((rs != NULL) ? rs->requests : 0u),
         (unsigned long long)((rs != NULL) ? rs->bad_requests : 0u),
         (unsigned long long)((rs != NULL) ? rs->slow_clients : 0u),
-        (unsigned long long)hs->stats.requests);
+        (unsigned long long)hs->stats.requests,
+        (unsigned long long)hs->stats.rejected_full,
+        (unsigned long long)hs->stats.rejected_ip);
     for (size_t i = 0u; ok && (i < hs->cam_count); i++) {
         const v380_camera *cam = &hs->cams[i];
         ok = tx_printf(
@@ -589,6 +593,7 @@ static void client_reset(v380_http_client *c)
     c->rx_len = 0u;
     c->tx_off = 0u;
     c->tx_len = 0u;
+    (void)memset(&c->peer, 0, sizeof(c->peer));
     c->peer_ip[0] = '\0';
     c->local_ip[0] = '\0';
 }
@@ -767,6 +772,43 @@ static bool set_socket_flags(int fd)
            (fcntl(fd, F_SETFD, (int)dflags) == 0);
 }
 
+/* Finds a free client slot while enforcing the per-IP cap. Returns false and
+ * updates the rejection counters when no slot can be granted. */
+static bool pick_client_slot(v380_http_server *hs,
+                             const struct sockaddr_in *peer, uint32_t *slot_out)
+{
+    if (!V380_ASSERT((hs != NULL) && (peer != NULL) && (slot_out != NULL)) ||
+        !V380_ASSERT(hs->clients != NULL)) {
+        return false;
+    }
+    uint32_t idx = V380_HTTP_MAX_CLIENTS;
+    uint32_t same_ip = 0u;
+    for (uint32_t i = 0u; i < V380_HTTP_MAX_CLIENTS; i++) {
+        if (!hs->clients[i].active) {
+            if (idx == V380_HTTP_MAX_CLIENTS) {
+                idx = i;
+            }
+        } else if (hs->clients[i].peer.sin_addr.s_addr ==
+                   peer->sin_addr.s_addr) {
+            same_ip++;
+        }
+    }
+    if ((idx == V380_HTTP_MAX_CLIENTS) || (same_ip >= V380_HTTP_MAX_PER_IP)) {
+        if (idx == V380_HTTP_MAX_CLIENTS) {
+            hs->stats.rejected_full++;
+        } else {
+            hs->stats.rejected_ip++;
+        }
+        v380_log(V380_LOG_DEBUG, V380_HTTP_COMPONENT,
+                 (idx == V380_HTTP_MAX_CLIENTS) ? "table_full" : "per_ip_limit",
+                 "clients=%u per_ip=%u", V380_HTTP_MAX_CLIENTS,
+                 V380_HTTP_MAX_PER_IP);
+        return false;
+    }
+    *slot_out = idx;
+    return true;
+}
+
 static void client_add(v380_http_server *hs, v380_loop *loop, int fd,
                        const struct sockaddr_in *peer)
 {
@@ -775,13 +817,8 @@ static void client_add(v380_http_server *hs, v380_loop *loop, int fd,
         return;
     }
     uint32_t idx = V380_HTTP_MAX_CLIENTS;
-    for (uint32_t i = 0u; i < V380_HTTP_MAX_CLIENTS; i++) {
-        if (!hs->clients[i].active) {
-            idx = i;
-            break;
-        }
-    }
-    if (idx == V380_HTTP_MAX_CLIENTS) {
+    if (!pick_client_slot(hs, peer, &idx)) {
+        /* A refused descriptor has no recovery path. */
         (void)v380_net_close(fd);
         return;
     }
@@ -789,6 +826,7 @@ static void client_add(v380_http_server *hs, v380_loop *loop, int fd,
     client_reset(c);
     c->active = true;
     c->fd = fd;
+    c->peer = *peer;
     struct sockaddr_in local;
     socklen_t llen = sizeof(local);
     if ((inet_ntop(AF_INET, &peer->sin_addr, c->peer_ip,

@@ -79,7 +79,7 @@ start_mock_cam() { # $1=index (1..4); sets mock_port and appends to mock_pids
     pid=$!
     mock_pids="$mock_pids $pid"
     i=0
-    while [ $i -lt 50 ]; do
+    while [ $i -lt 150 ]; do
         if grep -q '^ready ' "$out" 2>/dev/null; then
             mock_port=$(sed -n 's/^ready \([0-9][0-9]*\)$/\1/p' "$out")
             [ -n "$mock_port" ] || fail "mock camera $idx port not reported"

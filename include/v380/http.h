@@ -20,8 +20,10 @@
 #include <stdint.h>
 
 #define V380_HTTP_MAX_CLIENTS 32u
-/* Half the client table, mirroring the RTSP per-IP cap. */
-#define V380_HTTP_MAX_PER_IP 16u
+/* HTTP/ONVIF callers are short-lived health, metrics and SOAP clients; a
+ * single peer may hold only a small share of the table so reconnecting
+ * connections cannot pin all slots. */
+#define V380_HTTP_MAX_PER_IP 4u
 #define V380_HTTP_REQ_LINE_MAX 4096u
 #define V380_HTTP_HEAD_MAX 8192u
 #define V380_HTTP_BODY_MAX 65536u

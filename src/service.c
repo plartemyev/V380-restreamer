@@ -42,14 +42,15 @@ static void log_stats(void)
     v380_log(V380_LOG_INFO, "stats", "server_stats",
              "clients=%u pool_free=%zu pool_total=%u connections=%llu "
              "requests=%llu bad_requests=%llu slow_clients=%llu "
-             "rate_limited=%llu",
+             "rate_limited=%llu log_dropped=%llu",
              v380_rtsp_client_count(rs), rs->free_count,
              (unsigned)V380_RTSP_POOL_CHUNKS,
              (unsigned long long)rs->stats.connections,
              (unsigned long long)rs->stats.requests,
              (unsigned long long)rs->stats.bad_requests,
              (unsigned long long)rs->stats.slow_clients,
-             (unsigned long long)rs->stats.rate_limited);
+             (unsigned long long)rs->stats.rate_limited,
+             (unsigned long long)v380_log_dropped_count());
     for (size_t i = 0; i < v380_svc.cfg->camera_count; i++) {
         const v380_camera *cam = &v380_svc.cameras[i];
         for (size_t qi = 0; qi < V380_STREAM_COUNT; qi++) {

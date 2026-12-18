@@ -236,6 +236,20 @@ static int start_codes_and_trailing_zeros(void)
     get_pkt(&off, &p);
     CHECK((p.len == sizeof(second)) && p.marker &&
           (memcmp(p.payload, second, sizeof(second)) == 0));
+    /* Consecutive start codes form an empty NAL unit: the packetizer skips
+     * it and the wire-size estimate must agree instead of asserting. */
+    static const uint8_t gap[] = {0x00, 0x00, 0x01, 0x00, 0x00, 0x01,
+                                  0x65, 0x88};
+    static const uint8_t only[] = {0x65, 0x88};
+    size_t gap_packets = 0;
+    size_t gap_wire = emit_all(gap, sizeof(gap), &s, &gap_packets);
+    CHECK((gap_packets == 1u) && (gap_wire > 0u));
+    CHECK(v380_rtp_au_bytes(gap, sizeof(gap), &need));
+    CHECK(need == gap_wire);
+    off = 0;
+    get_pkt(&off, &p);
+    CHECK((p.len == sizeof(only)) &&
+          (memcmp(p.payload, only, sizeof(only)) == 0));
     return 0;
 }
 

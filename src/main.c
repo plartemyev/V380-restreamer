@@ -217,6 +217,11 @@ static int run_service(const v380_config *cfg)
         !V380_ASSERT(cfg->camera_count <= V380_CONFIG_MAX_CAMERAS)) {
         return 1;
     }
+    int log_rc = v380_log_init();
+    if (log_rc != 0) {
+        v380_log(V380_LOG_WARN, "main", "log_nonblocking_failed",
+                 "errno=%d", -log_rc);
+    }
     v380_loop *loop = v380_loop_new();
     if (loop == NULL) {
         int err = errno;

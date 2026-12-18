@@ -27,7 +27,7 @@ and the 4-camera x SD+HD x 8-client mock soak harness; its unattended
 DTD/entities, ONVIF SOAP 1.2 Device/Media/PTZ endpoints consistent with SDP
 audio and cmd 1168 PTZ capabilities, rate-limited depth-8 PTZ queue with
 500 ms auto-stop, and the libFuzzer XML/HTTP harnesses), and M8 (the
-in-memory `fuzz_config` harness completing all six fuzzers, `scan-build`,
+in-memory `fuzz_config` harness completing the initial six fuzzers, `scan-build`,
 hardened systemd unit verified under `systemd-run`, man page, `SECURITY.md`,
 `docs/DEPLOYMENT.md`, and Meson install rules) are implemented; M9
 (real-camera acceptance) is complete and `v1.0.0` was released (section 19);
@@ -418,11 +418,13 @@ NEW ─> OPTIONS/DESCRIBE ─> SETUP ─> READY ─> PLAY ─> STREAMING ─> TE
   stream.
 - `GET_PARAMETER` and `SET_PARAMETER` are accepted as keepalives in every
   state.
-- Liveness: a session is closed after 60 s without an RTSP request or
-  RTCP packet from the client (interleaved or UDP). A streaming client is
-  sent an RTCP sender report every 5 s. Each client owns one loop timer
-  that is armed for the earliest of: the DESCRIBE wait, the next sender
-  report, and the session timeout.
+- Liveness: a session that has not reached PLAY is closed 10 s after
+  accept, regardless of keepalives; a playing session is closed after 60 s
+  without an RTSP request or RTCP packet from the client (interleaved or
+  UDP). A streaming client is sent an RTCP sender report every 5 s. Each
+  client owns one loop timer that is armed for the earliest of: the
+  DESCRIBE wait, the next sender report, the setup timeout, and the session
+  timeout.
 - A client that stops reading is handled by backpressure (section 10.4).
 - `TEARDOWN` drops the client's queued media, answers 200 best effort (a
   client that closed right after sending it is already gone), and ends
@@ -452,11 +454,12 @@ NEW ─> OPTIONS/DESCRIBE ─> SETUP ─> READY ─> PLAY ─> STREAMING ─> TE
   Accepted sockets are made nonblocking and close-on-exec with `accept()`
   plus `fcntl()`: `accept4()` is a GNU extension and would need
   `_GNU_SOURCE`, which the rule 8 feature-macro allowlist does not admit.
-  At most 32 sessions per client IP (half the client table): an NVR
-  recording every camera of a 16-camera configuration stays under it,
-  while one host can never take all 64 slots. The listen backlog is the
-  client table (64), so such a burst of connections is queued rather than
-  dropped into SYN retries.
+  At most 32 sessions per client IP (half the client table, allowing an
+  NVR recording every camera of a 16-camera configuration), with at most
+  8 non-PLAYING sessions per IP so idle connections from a few hosts cannot
+  hold the whole table. The listen backlog is the client table (64), so
+  such a burst of connections is queued rather than dropped into SYN
+  retries.
 - `TCP_NODELAY` on camera and RTSP sockets; `SO_KEEPALIVE` optional.
 - Level-triggered epoll for clarity; `EPOLLRDHUP` handled.
 - The epoll event cookie is the watcher slot index (an integer), never a pointer.
@@ -671,8 +674,8 @@ rtsp://<host>:8554/cam/<camera-name>/<sd|hd>
 
 Examples: `/cam/front/hd`, `/cam/drive/sd`.
 
-Optional alias `/live` for a single-camera configuration may be added in v1.1;
-v1 keeps the explicit path.
+Optional alias `/live` for a single-camera configuration may be added in a
+later minor release; v1 keeps the explicit path.
 
 ### 11.2 Methods
 
@@ -803,9 +806,10 @@ v1 keeps the explicit path.
 - HTTP/ONVIF uses the same optional Digest credential, a `Host` header guard
   against DNS rebinding (listener literal or `localhost` on loopback), and
   requires `application/soap+xml` for ONVIF POSTs.
-- Limits: 32 sessions per IP, request head 8 KiB, body 64 KiB, at most
-  64 headers, and 200 requests per client per 10 s (the client is
-  dropped); idle sessions are closed after 60 s.
+- Limits: 32 sessions per IP, 8 non-PLAYING per IP, request head 8 KiB,
+  body 64 KiB, at most 64 headers, and 200 requests per client per 10 s
+  (the client is dropped); sessions not reaching PLAY close 10 s after
+  accept, idle playing sessions after 60 s.
 
 ---
 
@@ -814,7 +818,7 @@ v1 keeps the explicit path.
 ### 12.1 HTTP server
 
 - HTTP/1.1, `Content-Length`, connection close; no chunked requests.
-- Max request line 4 KiB, headers 8 KiB, body 64 KiB; 32 clients, 16 per IP.
+- Max request line 4 KiB, headers 8 KiB, body 64 KiB; 32 clients, 4 per IP.
 - Listener bound to `http_bind` (default `bind`); `Host` must match the
   connection's literal local address, or `localhost` on loopback (403
   otherwise), blocking DNS rebinding.
@@ -965,7 +969,7 @@ v380-restreamer --help
 - Max cameras: 16.
 - Max streams per camera: 2 (sd/hd).
 - Max RTSP clients: 64.
-- Max ONVIF/HTTP connections: 32 (16 per IP).
+- Max ONVIF/HTTP connections: 32 (4 per IP).
 - Max queued bytes per client: 9 MiB for video (RTSP media chunks come from a
   shared pool of 1024 x 64 KiB, 64 MiB in total) plus a fixed 20-packet
   (400 ms) audio ring per client. The extra MiB over the frame cap holds the
@@ -987,8 +991,8 @@ v380-restreamer --help
   `ProtectKernelModules`, `ProtectControlGroups`, `RestrictAddressFamilies=AF_INET`,
   `RestrictNamespaces`, `LockPersonality`, `MemoryDenyWriteExecute`,
   `SystemCallFilter=@system-service`, `UMask=0077`.
-- Bind RTSP/HTTP to configured addresses (default all interfaces; recommend a
-  LAN/WireGuard address and a firewall).
+- Bind RTSP/HTTP to configured addresses (default `127.0.0.1`; recommend a
+  LAN/WireGuard address and a firewall when serving other hosts).
 - Credentials via `password_file` or systemd `LoadCredential`; no argv, no
   world-readable files.
 - Zeroize secrets; never log packet bodies or passwords.
@@ -1015,8 +1019,11 @@ ts=... level=info component=rtsp client=... event=play path=/cam/front/hd
   frames, dropped video/audio packets, clients, RTSP requests, PTZ commands,
   malformed packets, unsupported audio variants.
 - `/metrics` exposes Prometheus text; labels are camera names, never IDs.
-- Rate-limit repetitive errors (e.g., one line per state change, summary every
-  30 s).
+- Rate-limit repetitive errors: identical component/event/fields keys emit at
+  most one line per second, and the next emitted line carries
+  `suppressed=N`. The default stderr sink is non-blocking after startup
+  (`v380_log_init`); lines dropped from a full pipe increment `log_dropped`
+  in the periodic server statistics.
 - A camera whose capture clock cannot be used (section 11.4) logs
   `capture_clock_unusable` once per camera session. Every adjustment of a
   stream's timeline is logged as it happens (`timeline_adjusted`,
@@ -1060,14 +1067,17 @@ Checks:
 - `valgrind --leak-check=full` on the unit suite in CI
   (`meson test --setup=valgrind --suite=unit`); integration runs under
   ASan/LSan.
-- `clang -fsanitize=fuzzer,address` for all six parser harnesses (frame,
-  audio, RTSP, XML, HTTP, and config in `tests/fuzz/fuzz_*.c`); each
-  harness compiles the service sources in and runs as the `fuzz` Meson
-  suite (a 15 s smoke run each; `FUZZ_SECONDS` tunes it) with a dedicated
-  CI job of ten minutes per parser. Synthetic seeds live in
-  `tests/fuzz/corpus_{frame,audio,rtsp,xml,http,config}`. The Meson test
-  timeout must exceed `FUZZ_SECONDS` (it is 900 s): a longer run is killed
-  and reported as a timeout, which is how the original 600 s job failed.
+- `clang -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all`
+  for all eight parser/state harnesses (frame, audio, RTSP, XML, HTTP,
+  config, camera responses and camera state machine in
+  `tests/fuzz/fuzz_*.c`); each harness compiles the service sources in with
+  `-DV380_ASSERT_ABORT` and runs as the `fuzz` Meson suite (a 15 s smoke run
+  each; `FUZZ_SECONDS` tunes it) with a dedicated CI job of ten minutes per
+  harness. Synthetic seeds live in
+  `tests/fuzz/corpus_{frame,audio,rtsp,xml,http,config,camera,camera_state}`.
+  The Meson test timeout must exceed `FUZZ_SECONDS` (it is 900 s): a longer
+  run is killed and reported as a timeout, which is how the original 600 s
+  job failed.
 - `gcov`/`lcov` coverage report; target >= 80% for protocol/crypto/RTSP.
   The report is not yet a CI gate: auth/crypto have unit vectors and the
   frame and RTSP parsers have unit tests, a loopback server suite, and
@@ -1115,9 +1125,12 @@ where practical and may use standard `assert()` and callbacks.
    facility (defined in `include/v380/assert.h`): on failure it logs file,
    line, and the condition, and evaluates to false so the enclosing function
    can return an error to its caller, giving every failure an explicit
-   recovery action. Irrecoverable startup invariants abort with a logged
-   message. Service code averages at least two assertions per function
-   (currently 2.06); `NDEBUG` does not disable them, and selective disabling
+   recovery action. A build compiled with `-DV380_ASSERT_ABORT` (the fuzz
+   harnesses, and manually for debug runs) aborts after logging instead;
+   unit-test binaries leave it off because they exercise the parameter-
+   validation recovery paths. Irrecoverable startup invariants abort with a
+   logged message. Service code averages at least two assertions per function
+   (currently 2.05); `NDEBUG` does not disable them, and selective disabling
    on a measured hot path requires review justification. The facility is
    implemented with zero assertions of its own so it cannot re-enter itself
    (rule 1), and pure character classifiers and parameter-free arithmetic
@@ -1174,6 +1187,7 @@ a directive.
 |---|---|---|
 | `#if` | `include/v380/log.h` | `format` checking is a compiler extension (`V380_PRINTF_FMT`) |
 | `#if` | `include/v380/util.h` | checked-arithmetic backend: C23 `<stdckdint.h>` vs compiler builtins for libc portability; landed with M4 |
+| `#ifdef` | `src/assert.c` | `V380_ASSERT_ABORT`: debug/fuzz builds abort after logging an assertion failure |
 
 Heap calls (rule 3). A heap entry point may be called only from a function
 in this table. Every row but the last runs at startup or shutdown.
@@ -1200,6 +1214,7 @@ Mutable file-scope objects (rule 6).
 |---|---|---|
 | `v380_log_cur_level` | `src/log.c` | the logging configuration (level) |
 | `v380_log_sink` | `src/log.c` | the logging configuration (sink) |
+| `v380_log_state` | `src/log.c` | bounded log rate-limit table and stderr drop counter |
 | `v380_svc` | `src/service.c` | the single service instance |
 
 The gate. `tests/rules/check_rules.py` runs as the `coding-rules` test
@@ -1318,7 +1333,8 @@ clean neighbours are not.
 ### Fuzzing
 
 - `fuzz_frame`, `fuzz_audio`, `fuzz_rtsp`, `fuzz_http`, `fuzz_xml`,
-  `fuzz_config` harnesses.
+  `fuzz_config`, `fuzz_camera` (cmd 1168/477/401 response parsers), and
+  `fuzz_camera_state` (camera read paths over a socketpair) harnesses.
 - Corpus in `tests/fuzz/corpus`; run 10 minutes per PR, longer nightly.
 - No crashes, no sanitizer reports, no timeouts.
 

@@ -7,6 +7,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <time.h>
+#include <unistd.h>
 
 static int parse_levels(void)
 {
@@ -109,11 +111,77 @@ static int assert_facility(void)
     return 0;
 }
 
+static int rate_limit(void)
+{
+    char *buf = NULL;
+    size_t buf_len = 0;
+    FILE *ms = open_memstream(&buf, &buf_len);
+    CHECK(ms != NULL);
+    v380_log_set_sink(ms);
+    v380_log_set_level(V380_LOG_INFO);
+    v380_log(V380_LOG_INFO, "rate", "burst", "id=1");
+    v380_log(V380_LOG_INFO, "rate", "burst", "id=1");
+    v380_log(V380_LOG_INFO, "rate", "burst", "id=1");
+    v380_log(V380_LOG_INFO, "rate", "burst", "id=2"); /* distinct fields */
+    struct timespec pause = { .tv_sec = 1, .tv_nsec = 50000000L };
+    CHECK(nanosleep(&pause, NULL) == 0);
+    v380_log(V380_LOG_INFO, "rate", "burst", "id=1");
+    (void)fflush(ms);
+    CHECK(buf != NULL);
+    unsigned lines = 0u;
+    const char *p = buf;
+    while ((p = strstr(p, "event=burst")) != NULL) {
+        lines++;
+        p++;
+    }
+    CHECK(lines == 3u); /* id=1, id=2, and id=1 with the suppressed count */
+    CHECK(strstr(buf, "event=burst id=1 suppressed=2\n") != NULL);
+    CHECK(strstr(buf, "event=burst id=2\n") != NULL);
+    (void)fclose(ms);
+    free(buf);
+    v380_log_set_sink(NULL);
+    return 0;
+}
+
+/* A full stderr pipe drops lines and counts them instead of blocking. */
+static int nonblocking_stderr_drop(void)
+{
+    int saved = dup(STDERR_FILENO);
+    CHECK(saved >= 0);
+    int pfd[2] = { -1, -1 };
+    CHECK(pipe(pfd) == 0);
+    CHECK(dup2(pfd[1], STDERR_FILENO) == STDERR_FILENO);
+    CHECK(v380_log_init() == 0);
+    v380_log_set_sink(NULL);
+    v380_log_set_level(V380_LOG_INFO);
+    uint8_t fill[4096];
+    (void)memset(fill, 'z', sizeof(fill));
+    int chunks = 0;
+    for (int i = 0; i < 1024; i++) {
+        ssize_t w = write(pfd[1], fill, sizeof(fill));
+        if (w <= 0) {
+            break;
+        }
+        chunks++;
+    }
+    CHECK(chunks > 0);
+    uint64_t before = v380_log_dropped_count();
+    v380_log(V380_LOG_INFO, "drop", "full_pipe", "n=1");
+    CHECK(v380_log_dropped_count() == before + 1u);
+    CHECK(dup2(saved, STDERR_FILENO) == STDERR_FILENO);
+    CHECK(close(saved) == 0);
+    CHECK(close(pfd[0]) == 0);
+    CHECK(close(pfd[1]) == 0);
+    return 0;
+}
+
 int main(void)
 {
     RUN(parse_levels);
     RUN(level_names);
     RUN(format_and_filter);
     RUN(assert_facility);
+    RUN(rate_limit);
+    RUN(nonblocking_stderr_drop);
     return test_report();
 }

@@ -1071,14 +1071,52 @@ void v380_camera_on_ctrl_timer(v380_camera *cam, size_t qi, v380_loop *loop)
     ctrl_flush(cam, st, loop);
 }
 
+/* True while the audio-enable command has bytes already on the wire. */
+static bool audio_cmd_in_flight(const v380_camera_stream *st)
+{
+    if (!V380_ASSERT(st != NULL)) {
+        return false;
+    }
+    return (st->audio_cmd_left > 0u) &&
+           (st->audio_cmd_left < (size_t)V380_MEDIA_CMD_SIZE);
+}
+
+/* True while the audio-enable command is due (its timer fired) or partly
+ * written; the media-socket writer must finish it before a PTZ frame. */
+static bool audio_cmd_ready(const v380_camera_stream *st)
+{
+    if (!V380_ASSERT(st != NULL)) {
+        return false;
+    }
+    return (st->audio_cmd_left > 0u) && (st->audio_cmd_timer < 0);
+}
+
+/* True while a PTZ frame has bytes already on the wire on this stream. */
+static bool ptz_frame_in_flight(const v380_camera *cam,
+                                const v380_camera_stream *st)
+{
+    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(st != NULL)) {
+        return false;
+    }
+    return (cam->ptz_stream == (int)st->quality) &&
+           (cam->ptz.tx_off > 0u) && (cam->ptz.tx_off < cam->ptz.tx_len);
+}
+
 /* Writes the queued sound/audio-enable command onto the media connection. A
  * partial write keeps OUT interest until the frame is complete, after which
  * only a peer close is watched again (PTZ frames pending on the same socket
  * keep their own OUT interest); a write error is a lost media connection
- * like any other send failure. */
+ * like any other send failure. A partially written PTZ frame owns the wire
+ * until the next OUT wake resumes it, so this writer waits. */
 static void flush_audio_cmd(v380_camera *cam, v380_camera_stream *st,
                             v380_loop *loop)
 {
+    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(st != NULL)) {
+        return;
+    }
+    if (ptz_frame_in_flight(cam, st)) {
+        return; /* the PTZ writer resumes its frame first */
+    }
     size_t off = (size_t)V380_MEDIA_CMD_SIZE - st->audio_cmd_left;
     size_t remaining = st->audio_cmd_left;
     v380_net_err rc = v380_net_write(st->fd, st->audio_cmd + off, &remaining);
@@ -1824,6 +1862,9 @@ static void flush_ptz(v380_camera *cam, v380_loop *loop)
         return;
     }
     v380_camera_stream *st = &cam->streams[qi];
+    if (audio_cmd_in_flight(st)) {
+        return; /* the audio-enable writer resumes its frame first */
+    }
     for (uint32_t step = 0u; step <= V380_PTZ_QUEUE_DEPTH; step++) {
         if (!v380_ptz_queue_prepare_tx(&cam->ptz)) {
             break;
@@ -1845,8 +1886,8 @@ static void flush_ptz(v380_camera *cam, v380_loop *loop)
             return;
         }
     }
-    if (!v380_ptz_queue_has_pending(&cam->ptz) &&
-        (st->audio_cmd_left == 0u) && (st->watch_slot >= 0)) {
+    if (!v380_ptz_queue_has_pending(&cam->ptz) && !audio_cmd_ready(st) &&
+        (st->watch_slot >= 0)) {
         if (v380_loop_watch_set(loop, st->watch_slot, V380_LO_IN) != 0) {
             enter_backoff(cam, st, loop, "watch_failed");
         }
@@ -1975,14 +2016,26 @@ void v380_camera_on_ptz_timer(v380_camera *cam, v380_loop *loop)
     flush_ptz(cam, loop);
 }
 
-/* Media-socket writability while STREAMING: finish a partial audio-enable
- * command before sending PTZ frames. */
+/* Media-socket writability while STREAMING: finish whichever 16-byte frame
+ * already has bytes on the wire before starting the other writer; a due
+ * audio-enable command precedes new PTZ frames, and a queued PTZ timer frame
+ * is not delayed by an audio command still waiting for its 300 ms delay. */
 static void on_streaming_writable(v380_camera *cam, v380_camera_stream *st,
                                   size_t qi, v380_loop *loop)
 {
-    if (st->audio_cmd_left > 0u) {
+    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(st != NULL) ||
+        !V380_ASSERT(loop != NULL)) {
+        return;
+    }
+    if (ptz_frame_in_flight(cam, st)) {
+        flush_ptz(cam, loop);
+        return;
+    }
+    if (audio_cmd_in_flight(st) || audio_cmd_ready(st)) {
         flush_audio_cmd(cam, st, loop);
-    } else if (cam->ptz_stream == (int)qi) {
+        return;
+    }
+    if (cam->ptz_stream == (int)qi) {
         flush_ptz(cam, loop);
     }
 }

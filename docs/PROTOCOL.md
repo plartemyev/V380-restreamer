@@ -639,6 +639,7 @@ Suggested values; tune with captures and tests:
 | Fragment assembly | 2 s |
 | Idle stream (no data) | 10 s |
 | Connect/backoff cap | 30 s |
+| RTSP accept to PLAY | 10 s |
 | RTSP session | 60 s |
 
 Backoff: 1 s, 2 s, 4 s, ... cap 30 s, +/- 20% jitter. Authentication rejections

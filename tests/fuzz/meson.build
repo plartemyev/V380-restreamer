@@ -5,15 +5,16 @@
 # parser overflows are caught in the instrumented code.
 fuzz_cc = meson.get_compiler('c')
 if fuzz_cc.get_id() == 'clang'
-  fuzz_sanitize = ['-fsanitize=fuzzer,address', '-fno-omit-frame-pointer']
+  fuzz_sanitize = ['-fsanitize=fuzzer,address,undefined',
+                   '-fno-sanitize-recover=all', '-fno-omit-frame-pointer']
   fuzz_runner = find_program('run_fuzz.sh')
 
-  foreach harness : ['frame', 'audio', 'rtsp', 'xml', 'http', 'config']
+  foreach harness : ['frame', 'audio', 'rtsp', 'xml', 'http', 'config', 'camera', 'camera_state']
     fuzz_exe = executable(
       'fuzz_' + harness,
       v380_lib_sources + files('fuzz_' + harness + '.c'),
       include_directories: v380_inc,
-      c_args: fuzz_sanitize + [v380_version_define],
+      c_args: fuzz_sanitize + [v380_version_define, '-DV380_ASSERT_ABORT'],
       link_args: fuzz_sanitize,
       dependencies: [v380_threads, v380_crypto],
     )

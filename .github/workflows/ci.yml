@@ -120,7 +120,7 @@ jobs:
         run: meson test -C build-asan --print-errorlogs
 
   fuzz:
-    name: fuzz (frame, audio, RTSP, XML, HTTP, and config parsers, clang)
+    name: fuzz (frame, audio, RTSP, XML, HTTP, config, and camera parsers/states, clang)
     runs-on: ubuntu-24.04
     container: archlinux:latest
     timeout-minutes: 25
@@ -135,8 +135,8 @@ jobs:
       - name: Setup
         run: meson setup build-fuzz -Dwerror=true
       - name: Compile
-        run: meson compile -C build-fuzz fuzz_frame fuzz_audio fuzz_rtsp fuzz_xml fuzz_http fuzz_config
-      # All six harnesses run in parallel, ten minutes each (FUZZ_SECONDS);
+        run: meson compile -C build-fuzz fuzz_frame fuzz_audio fuzz_rtsp fuzz_xml fuzz_http fuzz_config fuzz_camera fuzz_camera_state
+      # All eight harnesses run in parallel, ten minutes each (FUZZ_SECONDS);
       # the Meson test timeout exceeds that (tests/fuzz/meson.build).
       - name: Fuzz the parsers
         env:

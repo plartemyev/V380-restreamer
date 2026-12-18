@@ -79,10 +79,11 @@ lasts as long as the client asks (press and hold). With `ptz_step = on` for a
 camera, every move is cut to one 300 ms step, about 32 px at 720p on the
 tested camera, so one press is one small nudge.
 
-**Operation.** Strict INI configuration with password files, structured logs
-with counters every 30 s, `stream_mode = on_demand` (a stream runs only while
-an RTSP client wants it) or `always`, up to 16 cameras with two streams each,
-a sandboxed systemd unit and a man page.
+**Operation.** Strict INI configuration with password files, rate-limited
+non-blocking structured logs with counters every 30 s,
+`stream_mode = on_demand` (a stream runs only while an RTSP client wants it)
+or `always`, up to 16 cameras with two streams each, a sandboxed systemd unit
+and a man page.
 
 **Code.** C23 on Linux/POSIX with OpenSSL libcrypto only; no FFmpeg or
 GStreamer. No heap allocation after start-up, no recursion and bounded loops,

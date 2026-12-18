@@ -1028,6 +1028,10 @@ static void client_schedule(v380_rtsp_server *rs, uint32_t idx, v380_loop *loop)
     }
     uint64_t now = now_ms();
     uint64_t deadline = c->last_activity_ms + V380_RTSP_SESSION_TIMEOUT_MS;
+    if ((c->state != V380_RTSP_CS_PLAYING) && (c->setup_deadline_ms != 0u) &&
+        (c->setup_deadline_ms < deadline)) {
+        deadline = c->setup_deadline_ms;
+    }
     if (c->wait_sdp && (c->sdp_deadline_ms < deadline)) {
         deadline = c->sdp_deadline_ms;
     }
@@ -1104,6 +1108,13 @@ void v380_rtsp_on_timer(v380_rtsp_server *rs, uint32_t id, v380_loop *loop)
         if (!rs->clients[id].active) {
             return;
         }
+    }
+    if ((c->state != V380_RTSP_CS_PLAYING) && (c->setup_deadline_ms != 0u) &&
+        (now >= c->setup_deadline_ms)) {
+        v380_log(V380_LOG_INFO, V380_RTSP_COMPONENT, "session_timeout",
+                 "client=%u peer=%s reason=setup", id, c->peer_ip);
+        client_close(rs, id, loop, "session_timeout");
+        return;
     }
     if ((now - c->last_activity_ms) >= V380_RTSP_SESSION_TIMEOUT_MS) {
         v380_log(V380_LOG_INFO, V380_RTSP_COMPONENT, "session_timeout",
@@ -2235,6 +2246,7 @@ static void handle_play(v380_rtsp_server *rs, uint32_t id, v380_loop *loop,
     }
     if (c->state == V380_RTSP_CS_READY) {
         c->state = V380_RTSP_CS_PLAYING;
+        c->setup_deadline_ms = 0u;
         for (size_t track = 0; track < (size_t)V380_RTSP_TRACKS; track++) {
             v380_rtsp_track *t = &c->track[track];
             t->keyed = false; /* video: the first unit must be a keyframe */
@@ -2641,6 +2653,7 @@ static bool pick_client_slot(v380_rtsp_server *rs,
     }
     uint32_t idx = V380_RTSP_MAX_CLIENTS;
     uint32_t same_ip = 0;
+    uint32_t nonplaying = 0;
     for (uint32_t i = 0; i < V380_RTSP_MAX_CLIENTS; i++) {
         if (!rs->clients[i].active) {
             if (idx == V380_RTSP_MAX_CLIENTS) {
@@ -2649,9 +2662,14 @@ static bool pick_client_slot(v380_rtsp_server *rs,
         } else if (rs->clients[i].peer.sin_addr.s_addr ==
                    peer->sin_addr.s_addr) {
             same_ip++;
+            if (rs->clients[i].state != V380_RTSP_CS_PLAYING) {
+                nonplaying++;
+            }
         }
     }
-    if ((idx == V380_RTSP_MAX_CLIENTS) || (same_ip >= V380_RTSP_MAX_PER_IP)) {
+    bool ip_full = (same_ip >= V380_RTSP_MAX_PER_IP) ||
+                   (nonplaying >= V380_RTSP_MAX_NONPLAYING_PER_IP);
+    if ((idx == V380_RTSP_MAX_CLIENTS) || ip_full) {
         if (idx == V380_RTSP_MAX_CLIENTS) {
             rs->stats.rejected_full++;
         } else {
@@ -2659,8 +2677,9 @@ static bool pick_client_slot(v380_rtsp_server *rs,
         }
         v380_log(V380_LOG_DEBUG, V380_RTSP_COMPONENT,
                  (idx == V380_RTSP_MAX_CLIENTS) ? "table_full" : "per_ip_limit",
-                 "clients=%u per_ip=%u", V380_RTSP_MAX_CLIENTS,
-                 V380_RTSP_MAX_PER_IP);
+                 "clients=%u per_ip=%u nonplaying_per_ip=%u",
+                 V380_RTSP_MAX_CLIENTS, V380_RTSP_MAX_PER_IP,
+                 V380_RTSP_MAX_NONPLAYING_PER_IP);
         return false;
     }
     *slot_out = idx;
@@ -2689,7 +2708,9 @@ static void client_add(v380_rtsp_server *rs, v380_loop *loop, int fd,
     c->fd = fd;
     c->state = V380_RTSP_CS_NEW;
     c->peer = *peer;
-    c->last_activity_ms = now_ms();
+    uint64_t now = now_ms();
+    c->last_activity_ms = now;
+    c->setup_deadline_ms = now + V380_RTSP_SETUP_TIMEOUT_MS;
     struct sockaddr_in local;
     socklen_t llen = sizeof(local);
     if (!peer_address(peer, c->peer_ip, sizeof(c->peer_ip)) ||

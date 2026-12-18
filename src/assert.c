@@ -5,6 +5,7 @@
 #include "v380/log.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 
 /* This function deliberately contains no V380_ASSERT calls: an assertion
  * facility that asserts about itself would form a recursive call graph
@@ -21,5 +22,10 @@ bool v380_assert_fail(const char *file, int line, const char *cond)
     (void)snprintf(fields, sizeof(fields), "file=%s line=%d cond=%s", file,
                    line, cond);
     v380_log_emit(V380_LOG_ERROR, "core", "assert_failed", fields);
+#ifdef V380_ASSERT_ABORT
+    /* Debug and fuzz builds fail loudly after logging: an invariant
+     * violation must stop the process, not be recovered from silently. */
+    (void)abort();
+#endif
     return false;
 }

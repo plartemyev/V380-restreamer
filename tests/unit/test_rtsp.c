@@ -1719,6 +1719,19 @@ static int liveness_and_limits(void)
     CHECK(active_slots() == 0u);
     CHECK(tc_at_eof(tc));
     tc_close(tc);
+    /* A session that has not reached PLAY is dropped at the setup timeout
+     * even when keepalives refresh its last activity. */
+    tc_open(tc);
+    slot = wait_active_slot();
+    uint64_t setup_deadline = g_rs->clients[slot].setup_deadline_ms;
+    CHECK(setup_deadline > 0u);
+    CHECK(tc_request(tc, "OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n\r\n") == 200);
+    CHECK(g_rs->clients[slot].setup_deadline_ms == setup_deadline);
+    g_rs->clients[slot].setup_deadline_ms = 1u;
+    fire_timer(slot);
+    CHECK(active_slots() == 0u);
+    CHECK(tc_at_eof(tc));
+    tc_close(tc);
     /* More requests than one window allows: the client is dropped. */
     tc_open(tc);
     for (unsigned i = 0; i <= V380_RTSP_RATE_LIMIT + 4u; i++) {
@@ -1728,34 +1741,62 @@ static int liveness_and_limits(void)
     CHECK(tc_exchange(tc, flood, used) == 200); /* answers come until then */
     wait_active_count(0u); /* ...and then the client is dropped */
     tc_close(tc);
-    /* At most V380_RTSP_MAX_PER_IP sessions from one address. They are
-     * opened in one burst, the way an NVR connects, so the listener's
-     * accept backlog must hold them all. */
+    /* One address can hold at most V380_RTSP_MAX_NONPLAYING_PER_IP sessions
+     * that have not reached PLAY; once they play, the larger overall per-IP
+     * cap, half the client table for a 16-camera NVR, applies. The sockets
+     * are opened in bursts, the way an NVR connects. */
     {
         int fds[V380_RTSP_MAX_PER_IP];
-        int extra = -1;
         struct sockaddr_in sa;
         char byte;
-        for (int i = 0; i < V380_RTSP_MAX_PER_IP; i++) {
-            fds[i] = socket(AF_INET, SOCK_STREAM, 0);
-            CHECK(fds[i] >= 0);
-            (void)memset(&sa, 0, sizeof(sa));
-            sa.sin_family = AF_INET;
-            sa.sin_port = htons(g_rs->port);
-            sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-            CHECK(connect(fds[i], (const struct sockaddr *)&sa, sizeof(sa)) ==
+        (void)memset(&sa, 0, sizeof(sa));
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons(g_rs->port);
+        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        unsigned accepted = 0u;
+        uint64_t rejected_before = g_rs->stats.rejected_ip;
+        while (accepted < (unsigned)V380_RTSP_MAX_PER_IP) {
+            unsigned batch = 0u;
+            for (; (batch < V380_RTSP_MAX_NONPLAYING_PER_IP) &&
+                   (accepted < (unsigned)V380_RTSP_MAX_PER_IP);
+                 batch++, accepted++) {
+                fds[accepted] = socket(AF_INET, SOCK_STREAM, 0);
+                CHECK(fds[accepted] >= 0);
+                CHECK(connect(fds[accepted], (const struct sockaddr *)&sa,
+                              sizeof(sa)) == 0);
+            }
+            wait_active_count(accepted);
+            int extra = socket(AF_INET, SOCK_STREAM, 0);
+            CHECK(extra >= 0);
+            CHECK(connect(extra, (const struct sockaddr *)&sa, sizeof(sa)) ==
                   0);
+            set_timeout(extra);
+            pump(PUMP_MS);
+            CHECK(recv(extra, &byte, 1u, 0) == 0); /* refused and closed */
+            CHECK(close(extra) == 0);
+            CHECK(g_rs->stats.rejected_ip == rejected_before + 1u);
+            rejected_before++;
+            /* The accepted batch reaches PLAY, freeing the non-playing slots
+             * while keeping its playing sessions in the table. */
+            for (uint32_t i = 0u; i < V380_RTSP_MAX_CLIENTS; i++) {
+                if (g_rs->clients[i].active) {
+                    g_rs->clients[i].state = V380_RTSP_CS_PLAYING;
+                }
+            }
         }
-        extra = socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(active_slots() == (unsigned)V380_RTSP_MAX_PER_IP);
+        /* At the overall per-IP cap an extra PLAYING session is refused. */
+        int extra = socket(AF_INET, SOCK_STREAM, 0);
         CHECK(extra >= 0);
         CHECK(connect(extra, (const struct sockaddr *)&sa, sizeof(sa)) == 0);
         set_timeout(extra);
-        wait_active_count(V380_RTSP_MAX_PER_IP);
-        CHECK(recv(extra, &byte, 1u, 0) == 0); /* refused and closed */
+        pump(PUMP_MS);
+        CHECK(recv(extra, &byte, 1u, 0) == 0);
+        CHECK(g_rs->stats.rejected_ip == rejected_before + 1u);
+        CHECK(close(extra) == 0);
         for (int i = 0; i < V380_RTSP_MAX_PER_IP; i++) {
             CHECK(close(fds[i]) == 0);
         }
-        CHECK(close(extra) == 0);
     }
     table_is_idle();
     server_stop();

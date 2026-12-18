@@ -24,10 +24,11 @@
  * and audio, one that cannot drain within 10 s is disconnected, and a slow
  * client never delays the camera or the other clients.
  *
- * Liveness: each client owns one loop timer. A session is closed after
- * 60 s without an RTSP request or RTCP packet from the client; a streaming
- * client also receives an RTCP sender report for every set-up track every
- * 5 s. */
+ * Liveness: each client owns one loop timer. A session that has not reached
+ * PLAY is closed 10 s after accept regardless of keepalives; a playing
+ * session is closed after 60 s without an RTSP request or RTCP packet from
+ * the client; a streaming client also receives an RTCP sender report for
+ * every set-up track every 5 s. */
 
 #ifndef V380_RTSP_H
 #define V380_RTSP_H
@@ -45,8 +46,11 @@
 /* Limits (PLAN.md sections 11.5 and 13.3). */
 #define V380_RTSP_MAX_CLIENTS 64
 /* Half the table: an NVR may record every camera of a 16-camera setup,
- * while one address can never take all the client slots. */
+ * while one address can never take all the client slots. Sessions that have
+ * not reached PLAY are additionally capped far lower per IP so a few hosts
+ * cannot hold the whole table with idle connections. */
 #define V380_RTSP_MAX_PER_IP 32
+#define V380_RTSP_MAX_NONPLAYING_PER_IP 8u
 /* Headroom over the 8 MiB frame cap: the RTP/FU-A headers and the
  * interleaved prefixes make the wire form of a maximum frame ~8.1 MiB,
  * so an 8 MiB queue would reject the largest documented frame. */
@@ -75,7 +79,10 @@
     ((size_t)V380_RTP_INTERLEAVED_HEADER + (size_t)V380_RTP_HEADER_LEN + \
      (size_t)V380_AUDIO_PACKET_BYTES)
 #define V380_RTSP_AUDIO_Q_PACKETS 20u
-/* Timeouts and pacing (PLAN.md sections 6.2, 10.4 and 11.3). */
+/* Timeouts and pacing (PLAN.md sections 6.2, 10.4 and 11.3). A session that
+ * has not reached PLAY within the setup timeout is closed even if it keeps
+ * sending keepalives, so idle connections cannot pin the table. */
+#define V380_RTSP_SETUP_TIMEOUT_MS 10000u
 #define V380_RTSP_SESSION_TIMEOUT_MS 60000u
 #define V380_RTSP_SR_INTERVAL_MS 5000u
 #define V380_RTSP_SDP_WAIT_MS 2000u
@@ -146,6 +153,7 @@ typedef struct {
 typedef struct {
     /* 64-bit counters, clocks, and sizes. */
     uint64_t last_activity_ms; /* last RTSP request or RTCP packet */
+    uint64_t setup_deadline_ms; /* accept + setup timeout until PLAY */
     uint64_t sdp_deadline_ms;  /* end of the DESCRIBE wait */
     uint64_t queued_since_ms;  /* when the video queue went non-empty */
     uint64_t sr_due_ms;        /* when the next sender-report round is due */

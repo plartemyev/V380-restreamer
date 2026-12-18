@@ -5,7 +5,9 @@
  * V380_ASSERT(cond) is side-effect free: on failure it logs file, line and
  * the condition text, and evaluates to false so the enclosing function can
  * return an error to its caller. Never use it in expressions whose value is
- * needed for anything but the recovery decision. */
+ * needed for anything but the recovery decision. A build compiled with
+ * -DV380_ASSERT_ABORT (debug/fuzz) aborts after logging instead of returning
+ * false. */
 
 #ifndef V380_ASSERT_H
 #define V380_ASSERT_H

@@ -425,6 +425,126 @@ static int audio_cmd_written_on_timer(void)
     return 0;
 }
 
+/* Reads the bytes currently buffered on the peer socket (empty if none). */
+static size_t read_peer(int fd, uint8_t *buf, size_t cap)
+{
+    size_t len = 0u;
+    v380_net_err rc = v380_net_read(fd, buf, cap, &len);
+    if ((rc != V380_NET_OK) && (rc != V380_NET_WOULD_BLOCK)) {
+        fprintf(stderr, "  read_peer: unexpected net error %d\n", (int)rc);
+        t_failed++;
+        return 0u;
+    }
+    return len;
+}
+
+/* A partially written audio-enable command owns the media socket: a PTZ
+ * command queued meanwhile waits for it to finish instead of splicing its
+ * bytes into the middle of the 16-byte frame. */
+static int audio_partial_defers_ptz(void)
+{
+    v380_loop *l = v380_loop_new();
+    CHECK(l != NULL);
+    v380_camera_config cfg;
+    fill_camera_config(&cfg);
+    v380_camera cam;
+    CHECK(v380_camera_init(&cam, &cfg, 0u, false) == 0);
+    v380_camera_stream *st = &cam.streams[0];
+    int sv[2] = { -1, -1 };
+    CHECK(open_pair(sv) == 0);
+    st->fd = sv[0];
+    st->state = V380_CAM_STREAMING;
+    st->audio_enabled = true;
+    st->watch_slot = v380_loop_watch(l, st->fd, V380_LK_CAMERA, 0u, V380_LO_IN);
+    CHECK(st->watch_slot >= 0);
+    cam.ptz_cap = true;
+
+    uint8_t audio[V380_MEDIA_CMD_SIZE];
+    v380_media_build_audio_enable(true, audio);
+    (void)memcpy(st->audio_cmd, audio, sizeof(audio));
+    /* Simulate 5 of the 16 bytes already written. */
+    st->audio_cmd_left = V380_MEDIA_CMD_SIZE - 5u;
+    st->audio_cmd_timer = -1;
+
+    CHECK(v380_camera_ptz_move(&cam, l, V380_PTZ_RIGHT, 1000u) ==
+          V380_PTZ_OK);
+    uint8_t got[64];
+    CHECK(read_peer(sv[1], got, sizeof(got)) == 0u);
+
+    /* The next writable wake finishes the audio command first. */
+    v380_camera_on_event(&cam, V380_STREAM_SD, l, V380_LO_OUT);
+    size_t n = read_peer(sv[1], got, sizeof(got));
+    CHECK(n == 11u);
+    CHECK(memcmp(got, audio + 5u, 11u) == 0);
+
+    /* Then the queued PTZ frame goes out whole. */
+    v380_camera_on_event(&cam, V380_STREAM_SD, l, V380_LO_OUT);
+    uint8_t ptz[V380_PTZ_FRAME_SIZE];
+    CHECK(v380_ptz_build_frame(V380_PTZ_RIGHT, ptz));
+    n = read_peer(sv[1], got, sizeof(got));
+    CHECK(n == sizeof(ptz));
+    CHECK(memcmp(got, ptz, sizeof(ptz)) == 0);
+
+    v380_camera_shutdown(&cam, l);
+    CHECK(v380_net_close(sv[1]) == V380_NET_OK);
+    v380_loop_free(l);
+    return 0;
+}
+
+/* The mirror case: a partially written PTZ frame owns the media socket, so
+ * the audio-enable command due meanwhile waits for it to finish. */
+static int ptz_partial_defers_audio_cmd(void)
+{
+    v380_loop *l = v380_loop_new();
+    CHECK(l != NULL);
+    v380_camera_config cfg;
+    fill_camera_config(&cfg);
+    v380_camera cam;
+    CHECK(v380_camera_init(&cam, &cfg, 0u, false) == 0);
+    v380_camera_stream *st = &cam.streams[0];
+    int sv[2] = { -1, -1 };
+    CHECK(open_pair(sv) == 0);
+    st->fd = sv[0];
+    st->state = V380_CAM_STREAMING;
+    st->audio_enabled = true;
+    st->watch_slot = v380_loop_watch(l, st->fd, V380_LK_CAMERA, 0u, V380_LO_IN);
+    CHECK(st->watch_slot >= 0);
+
+    uint8_t ptz[V380_PTZ_FRAME_SIZE];
+    CHECK(v380_ptz_build_frame(V380_PTZ_LEFT, ptz));
+    (void)memcpy(cam.ptz.tx_buf, ptz, sizeof(ptz));
+    cam.ptz.tx_off = 5u; /* 5 of 16 bytes already on the wire */
+    cam.ptz.tx_len = sizeof(ptz);
+    cam.ptz_stream = (int)V380_STREAM_SD;
+
+    uint8_t audio[V380_MEDIA_CMD_SIZE];
+    v380_media_build_audio_enable(true, audio);
+    (void)memcpy(st->audio_cmd, audio, sizeof(audio));
+    st->audio_cmd_left = V380_MEDIA_CMD_SIZE;
+    v380_camera_on_audio_cmd_timer(&cam, V380_STREAM_SD, l);
+    uint8_t got[64];
+    CHECK(read_peer(sv[1], got, sizeof(got)) == 0u);
+    CHECK(st->audio_cmd_left == V380_MEDIA_CMD_SIZE);
+
+    /* The next writable wake finishes the PTZ frame first. */
+    v380_camera_on_event(&cam, V380_STREAM_SD, l, V380_LO_OUT);
+    size_t n = read_peer(sv[1], got, sizeof(got));
+    CHECK(n == 11u);
+    CHECK(memcmp(got, ptz + 5u, 11u) == 0);
+
+    /* Then the deferred audio-enable command goes out whole. */
+    v380_camera_on_event(&cam, V380_STREAM_SD, l, V380_LO_OUT);
+    n = read_peer(sv[1], got, sizeof(got));
+    CHECK(n == sizeof(audio));
+    CHECK(memcmp(got, audio, sizeof(audio)) == 0);
+    CHECK(st->audio_cmd_left == 0u);
+
+    v380_camera_shutdown(&cam, l);
+    CHECK(v380_net_close(sv[1]) == V380_NET_OK);
+    v380_loop_free(l);
+    return 0;
+}
+
 /* ptz_step = on: a move lasts one V380_PTZ_STEP_MS however long the client
  * asked to hold; the default keeps the requested hold. */
 static int ptz_step_caps_hold(void)
@@ -479,6 +599,8 @@ int main(void)
     RUN(ctrl_error_enters_backoff);
     RUN(ptz_without_timer_stays_stopped);
     RUN(audio_cmd_written_on_timer);
+    RUN(audio_partial_defers_ptz);
+    RUN(ptz_partial_defers_audio_cmd);
     RUN(ptz_step_caps_hold);
     return test_report();
 }

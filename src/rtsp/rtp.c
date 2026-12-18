@@ -362,7 +362,13 @@ bool v380_rtp_au_bytes(const uint8_t *au, size_t len, size_t *out)
         }
         v380_nal nal;
         size_t bytes = 0;
-        if (!next_nal(au, len, &pos, &nal) || !nal_bytes(nal.len, &bytes) ||
+        if (!next_nal(au, len, &pos, &nal)) {
+            return false;
+        }
+        if (nal.len == 0u) {
+            continue; /* empty NAL between start codes: not a packet */
+        }
+        if (!nal_bytes(nal.len, &bytes) ||
             !v380_util_size_add(total, bytes, &total)) {
             return false;
         }

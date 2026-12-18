@@ -79,8 +79,9 @@ void v380_ptz_queue_init(v380_ptz_queue *q);
 void v380_ptz_queue_clear(v380_ptz_queue *q);
 
 /* Enqueues a client-initiated command subject to the 5 commands/s rate limit
- * and 8-entry depth cap. STOP cancels pending queued moves first so an
- * explicit stop takes effect immediately. */
+ * and 8-entry depth cap. STOP bypasses the rate limit, does not consume a rate
+ * slot, and cancels pending queued moves first so an explicit stop takes
+ * effect immediately. */
 [[nodiscard]] v380_ptz_err v380_ptz_queue_push(v380_ptz_queue *q,
                                                v380_ptz_cmd cmd,
                                                uint64_t now_ms);

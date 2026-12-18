@@ -113,22 +113,25 @@ v380_ptz_err v380_ptz_queue_push(v380_ptz_queue *q, v380_ptz_cmd cmd,
         !V380_ASSERT(q->count <= V380_PTZ_QUEUE_DEPTH)) {
         return V380_PTZ_E_PARAM;
     }
-    prune_rate(q, now_ms);
-    if (q->rate_count >= V380_PTZ_RATE_LIMIT) {
-        q->dropped_total++;
-        return V380_PTZ_E_RATE_LIMIT;
-    }
     if (cmd == V380_PTZ_STOP) {
-        /* An explicit STOP supersedes any unstarted move commands in queue. */
+        /* An explicit STOP supersedes any unstarted move commands in queue
+         * and bypasses the rate limit so a release always stops the motor. */
         q->head = 0u;
         q->count = 0u;
-    } else if (q->count >= V380_PTZ_QUEUE_DEPTH) {
-        q->dropped_total++;
-        return V380_PTZ_E_QUEUE_FULL;
+    } else {
+        prune_rate(q, now_ms);
+        if (q->rate_count >= V380_PTZ_RATE_LIMIT) {
+            q->dropped_total++;
+            return V380_PTZ_E_RATE_LIMIT;
+        }
+        if (q->count >= V380_PTZ_QUEUE_DEPTH) {
+            q->dropped_total++;
+            return V380_PTZ_E_QUEUE_FULL;
+        }
+        uint32_t rslot = (q->rate_head + q->rate_count) % V380_PTZ_RATE_LIMIT;
+        q->rate_ts[rslot] = now_ms;
+        q->rate_count++;
     }
-    uint32_t rslot = (q->rate_head + q->rate_count) % V380_PTZ_RATE_LIMIT;
-    q->rate_ts[rslot] = now_ms;
-    q->rate_count++;
     uint32_t slot = (q->head + q->count) % V380_PTZ_QUEUE_DEPTH;
     q->cmds[slot] = cmd;
     q->count++;

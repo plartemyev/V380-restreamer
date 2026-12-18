@@ -53,6 +53,31 @@ static int velocity_mapping(void)
     return 0;
 }
 
+static int stop_bypasses_rate_limit(void)
+{
+    v380_ptz_queue q;
+    v380_ptz_queue_init(&q);
+    for (uint64_t i = 0u; i < V380_PTZ_RATE_LIMIT; i++) {
+        CHECK(v380_ptz_queue_push(&q, V380_PTZ_RIGHT, 1000u + (i * 100u)) ==
+              V380_PTZ_OK);
+    }
+    /* The window is full: a move is limited, but STOP is always accepted,
+     * clears the queued moves, and leaves the rate history untouched. */
+    CHECK(v380_ptz_queue_push(&q, V380_PTZ_LEFT, 1450u) ==
+          V380_PTZ_E_RATE_LIMIT);
+    CHECK(q.dropped_total == 1u);
+    CHECK(v380_ptz_queue_push(&q, V380_PTZ_STOP, 1500u) == V380_PTZ_OK);
+    CHECK(!q.moving);
+    CHECK(q.count == 1u);
+    CHECK(q.rate_count == V380_PTZ_RATE_LIMIT);
+    CHECK(q.dropped_total == 1u);
+    /* STOP did not free a rate slot: another move is still limited. */
+    CHECK(v380_ptz_queue_push(&q, V380_PTZ_RIGHT, 1510u) ==
+          V380_PTZ_E_RATE_LIMIT);
+    CHECK(q.dropped_total == 2u);
+    return 0;
+}
+
 static int rate_limit_and_queue(void)
 {
     v380_ptz_queue q;
@@ -106,6 +131,7 @@ int main(void)
 {
     RUN(wire_frames_exact);
     RUN(velocity_mapping);
+    RUN(stop_bypasses_rate_limit);
     RUN(rate_limit_and_queue);
     return test_report();
 }

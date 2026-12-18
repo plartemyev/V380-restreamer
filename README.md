@@ -83,7 +83,7 @@ tested camera, so one press is one small nudge.
 non-blocking structured logs with counters every 30 s,
 `stream_mode = on_demand` (a stream runs only while an RTSP client wants it)
 or `always`, up to 16 cameras with two streams each, a sandboxed systemd unit
-and a man page.
+with a `sysusers.d` entry and a man page.
 
 **Code.** C23 on Linux/POSIX with OpenSSL libcrypto only; no FFmpeg or
 GStreamer. No heap allocation after start-up, no recursion and bounded loops,
@@ -149,8 +149,9 @@ event loop), integration tests that play the mock stream through the in-tree
 client `tests/integration/rtsp_probe.c` over TCP and UDP, extra runs with
 FFmpeg and VLC when they are installed, and the `rules` suite, which checks
 the Power-of-Ten rules of `PLAN.md` section 16.1. CI runs the same suite with
-`-Werror` in an `archlinux:latest` container, plus a job that fuzzes each
-parser for ten minutes.
+`-Werror` in digest-pinned Arch Linux containers, a portable matrix on
+Debian stable and Ubuntu 24.04 (x86_64 and arm64), and a job that fuzzes
+each parser and state-machine harness for ten minutes.
 
 The other gates:
 
@@ -168,9 +169,10 @@ non-login shell set `DEBUGINFOD_URLS=https://debuginfod.archlinux.org` (or the
 contents of `/etc/debuginfod/archlinux.urls`) before running the suite.
 
 The fuzzers exist only in the clang build: `fuzz_frame`, `fuzz_audio`,
-`fuzz_rtsp`, `fuzz_xml`, `fuzz_http` and `fuzz_config` cover the frame, audio,
-RTSP, XML, HTTP and config parsers. They run for 15 seconds each;
-`FUZZ_SECONDS` lengthens a run.
+`fuzz_rtsp`, `fuzz_rtsp_server`, `fuzz_xml`, `fuzz_http`, `fuzz_config`,
+`fuzz_camera` and `fuzz_camera_state` cover the frame, audio, RTSP parser
+and server state machine, XML, HTTP, config and camera parsers/states. They
+run for 15 seconds each; `FUZZ_SECONDS` lengthens a run.
 
 ## Troubleshooting
 

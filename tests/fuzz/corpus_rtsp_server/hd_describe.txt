@@ -1,0 +1,13 @@
+DESCRIBE rtsp://127.0.0.1:8554/cam/front/hd RTSP/1.0
+CSeq: 1
+
+GET_PARAMETER * RTSP/1.0
+CSeq: 2
+
+SETUP rtsp://127.0.0.1:8554/cam/front/sd/trackID=0 RTSP/1.0
+CSeq: 3
+Transport: RTP/AVP/TCP;unicast;interleaved=0-1
+
+PLAY rtsp://127.0.0.1:8554/cam/front/sd RTSP/1.0
+CSeq: 4
+

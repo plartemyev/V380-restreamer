@@ -59,16 +59,28 @@ install_data(
   'packaging/v380-restreamer.conf.example',
   install_dir: get_option('datadir') / 'doc' / 'v380-restreamer',
 )
+systemd_dep = dependency('systemd', required: false)
 systemd_unit_dir = get_option('systemd_unit_dir')
 if systemd_unit_dir == ''
-  systemd_dep = dependency('systemd', required: false)
   if systemd_dep.found()
     systemd_unit_dir = systemd_dep.get_variable(pkgconfig: 'systemdsystemunitdir')
   else
     systemd_unit_dir = get_option('prefix') / 'lib' / 'systemd' / 'system'
   endif
 endif
+sysusers_dir = ''
+if systemd_dep.found()
+  sysusers_dir = systemd_dep.get_variable(pkgconfig: 'sysusersdir',
+                                          default_value: '')
+endif
+if sysusers_dir == ''
+  sysusers_dir = get_option('prefix') / 'lib' / 'sysusers.d'
+endif
 install_data(
   'packaging/systemd/v380-restreamer.service',
   install_dir: systemd_unit_dir,
+)
+install_data(
+  'packaging/sysusers/v380-restreamer.conf',
+  install_dir: sysusers_dir,
 )

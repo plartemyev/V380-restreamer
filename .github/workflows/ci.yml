@@ -1,8 +1,14 @@
 name: ci
 
-# GitHub-hosted runners are Ubuntu-only. Every job therefore executes inside
-# an Arch Linux container: the VM host is unavoidable, but the compiler,
-# libc, Meson and analyzers are Arch's.
+# GitHub-hosted runners are Ubuntu-only. The analyzer, fuzz, valgrind, and
+# sanitizer jobs execute inside an Arch Linux container: the VM host is
+# unavoidable, but the compiler, libc, Meson, and analyzers are Arch's. A
+# portable job builds and tests the same tree in Debian stable and Ubuntu
+# 24.04 containers, including the arm64 runner.
+#
+# Container images are pinned by digest so runs are reproducible; bump them
+# deliberately: `docker buildx imagetools inspect <image>` reports the digest.
+# Last bumped 2026-12-19.
 on: [push, pull_request]
 
 permissions:
@@ -12,7 +18,7 @@ jobs:
   build:
     name: build (${{ matrix.cc }})
     runs-on: ubuntu-24.04
-    container: archlinux:latest
+    container: archlinux:latest@sha256:41533ff3bb032b592d715e3b9cb77853bb2135778af096eb618cec6e80eac08c
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -43,10 +49,67 @@ jobs:
       - name: Staged install check
         run: DESTDIR="$PWD/tmp/stage" meson install -C build --no-rebuild
 
+  portable:
+    name: portable (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.image }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: debian-stable-gcc
+            runner: ubuntu-24.04
+            image: debian:stable@sha256:a32b8984739287d78c4783b0825bdaaad187d157b16a98e0c0c5e5f2675d81fa
+            cc: gcc
+            meson_source: apt
+          - name: ubuntu-24.04-clang
+            runner: ubuntu-24.04
+            image: ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18
+            cc: clang
+            meson_source: pip
+          - name: ubuntu-24.04-arm64-clang
+            runner: ubuntu-24.04-arm
+            image: ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18
+            cc: clang
+            meson_source: pip
+    env:
+      CC: ${{ matrix.cc }}
+    steps:
+      - name: Bootstrap container
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install toolchain (GCC)
+        if: matrix.cc == 'gcc'
+        run: >
+          apt-get install -y --no-install-recommends build-essential
+          libssl-dev ninja-build pkg-config
+      - name: Install toolchain (Clang)
+        if: matrix.cc == 'clang'
+        run: >
+          apt-get install -y --no-install-recommends clang libclang-rt-18-dev
+          libc6-dev libssl-dev ninja-build pkg-config python3-pip
+      - name: Install Meson (Distribution package)
+        if: matrix.meson_source == 'apt'
+        run: apt-get install -y --no-install-recommends meson
+      - name: Install Meson (pinned pip package)
+        if: matrix.meson_source == 'pip'
+        run: python3 -m pip install --break-system-packages meson==1.7.0
+      - name: Setup
+        run: meson setup build -Dwerror=true
+      - name: Compile
+        run: meson compile -C build
+      - name: Test
+        run: meson test -C build --print-errorlogs
+      - name: Staged install check
+        run: DESTDIR="$PWD/tmp/stage" meson install -C build --no-rebuild
+
   valgrind:
     name: valgrind (unit)
     runs-on: ubuntu-24.04
-    container: archlinux:latest
+    container: archlinux:latest@sha256:41533ff3bb032b592d715e3b9cb77853bb2135778af096eb618cec6e80eac08c
     timeout-minutes: 20
     env:
       CC: gcc
@@ -70,7 +133,7 @@ jobs:
   analyze:
     name: static analysis (cppcheck + clang-tidy)
     runs-on: ubuntu-24.04
-    container: archlinux:latest
+    container: archlinux:latest@sha256:41533ff3bb032b592d715e3b9cb77853bb2135778af096eb618cec6e80eac08c
     timeout-minutes: 20
     steps:
       - name: Bootstrap container
@@ -100,7 +163,7 @@ jobs:
   sanitize:
     name: sanitize (asan + ubsan)
     runs-on: ubuntu-24.04
-    container: archlinux:latest
+    container: archlinux:latest@sha256:41533ff3bb032b592d715e3b9cb77853bb2135778af096eb618cec6e80eac08c
     timeout-minutes: 20
     env:
       CC: gcc
@@ -120,9 +183,9 @@ jobs:
         run: meson test -C build-asan --print-errorlogs
 
   fuzz:
-    name: fuzz (frame, audio, RTSP, XML, HTTP, config, and camera parsers/states, clang)
+    name: fuzz (frame, audio, RTSP parser/server, XML, HTTP, config, and camera parsers/states, clang)
     runs-on: ubuntu-24.04
-    container: archlinux:latest
+    container: archlinux:latest@sha256:41533ff3bb032b592d715e3b9cb77853bb2135778af096eb618cec6e80eac08c
     timeout-minutes: 25
     env:
       CC: clang
@@ -135,8 +198,8 @@ jobs:
       - name: Setup
         run: meson setup build-fuzz -Dwerror=true
       - name: Compile
-        run: meson compile -C build-fuzz fuzz_frame fuzz_audio fuzz_rtsp fuzz_xml fuzz_http fuzz_config fuzz_camera fuzz_camera_state
-      # All eight harnesses run in parallel, ten minutes each (FUZZ_SECONDS);
+        run: meson compile -C build-fuzz fuzz_frame fuzz_audio fuzz_rtsp fuzz_rtsp_server fuzz_xml fuzz_http fuzz_config fuzz_camera fuzz_camera_state
+      # All nine harnesses run in parallel, ten minutes each (FUZZ_SECONDS);
       # the Meson test timeout exceeds that (tests/fuzz/meson.build).
       - name: Fuzz the parsers
         env:

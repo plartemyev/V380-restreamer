@@ -1,0 +1,17 @@
+DESCRIBE rtsp://127.0.0.1:8554/cam/front/sd RTSP/1.0
+CSeq: 1
+
+SETUP rtsp://127.0.0.1:8554/cam/front/sd/trackID=0 RTSP/1.0
+CSeq: 2
+Transport: RTP/AVP;unicast;client_port=40000-40001
+
+SETUP rtsp://127.0.0.1:8554/cam/front/sd/trackID=1 RTSP/1.0
+CSeq: 3
+Transport: RTP/AVP;unicast;client_port=40002-40003
+
+PLAY rtsp://127.0.0.1:8554/cam/front/sd RTSP/1.0
+CSeq: 4
+
+TEARDOWN * RTSP/1.0
+CSeq: 5
+

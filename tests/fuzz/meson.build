@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # libFuzzer harnesses (PLAN.md sections 16 and 17): one per text/byte
-# parser, each with its own seed corpus. clang-only: the service sources
-# are compiled into the harness with fuzzer+ASan instrumentation so
-# parser overflows are caught in the instrumented code.
+# parser or state machine, each with its own seed corpus. clang-only: the
+# service sources are compiled into the harness with fuzzer+ASan
+# instrumentation so parser overflows are caught in the instrumented code.
 fuzz_cc = meson.get_compiler('c')
 if fuzz_cc.get_id() == 'clang'
   fuzz_sanitize = ['-fsanitize=fuzzer,address,undefined',
                    '-fno-sanitize-recover=all', '-fno-omit-frame-pointer']
   fuzz_runner = find_program('run_fuzz.sh')
 
-  foreach harness : ['frame', 'audio', 'rtsp', 'xml', 'http', 'config', 'camera', 'camera_state']
+  foreach harness : ['frame', 'audio', 'rtsp', 'rtsp_server', 'xml', 'http', 'config', 'camera', 'camera_state']
     fuzz_exe = executable(
       'fuzz_' + harness,
       v380_lib_sources + files('fuzz_' + harness + '.c'),

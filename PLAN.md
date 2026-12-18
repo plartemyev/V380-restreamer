@@ -224,7 +224,8 @@ machine lives in `src/camera.c` (with PTZ framing/queueing in `src/ptz.c` and
 no `src/stream.c`), the shared helpers are `src/util.c` with
 `include/v380/endian.h` (no `src/util/` directory), the RTSP code is in
 `src/rtsp/`, the HTTP/ONVIF/XML code is in `src/http/`, and packaging/docs
-include `packaging/systemd/v380-restreamer.service`, `man/v380-restreamer.1`,
+include `packaging/systemd/v380-restreamer.service`,
+`packaging/sysusers/v380-restreamer.conf`, `man/v380-restreamer.1`,
 `docs/DEPLOYMENT.md`, and `SECURITY.md`.
 
 ---
@@ -984,12 +985,15 @@ v380-restreamer --help
 
 ## 14. Security model
 
-- Run as an unprivileged system user `v380`; no root, no capabilities needed for
-  port 8554/8080.
-- systemd hardening: `NoNewPrivileges`, `PrivateTmp`, `PrivateDevices`,
-  `ProtectSystem=strict`, `ProtectHome=true`, `ProtectKernelTunables`,
-  `ProtectKernelModules`, `ProtectControlGroups`, `RestrictAddressFamilies=AF_INET`,
-  `RestrictNamespaces`, `LockPersonality`, `MemoryDenyWriteExecute`,
+- Run as an unprivileged system user `v380` created by the installed
+  `sysusers.d` entry; no root, no capabilities needed for port 8554/8080.
+- systemd hardening: `CapabilityBoundingSet=`, `NoNewPrivileges`, `PrivateTmp`,
+  `PrivateDevices`, `PrivateUsers`, `ProtectSystem=strict`, `ProtectHome=true`,
+  `ProtectKernelTunables`, `ProtectKernelModules`, `ProtectKernelLogs`,
+  `ProtectControlGroups`, `ProtectClock`, `ProtectHostname`,
+  `ProtectProc=invisible`, `RestrictAddressFamilies=AF_INET`,
+  `RestrictNamespaces`, `RestrictRealtime`, `RestrictSUIDSGID`,
+  `LockPersonality`, `MemoryDenyWriteExecute`, `SystemCallArchitectures=native`,
   `SystemCallFilter=@system-service`, `UMask=0077`.
 - Bind RTSP/HTTP to configured addresses (default `127.0.0.1`; recommend a
   LAN/WireGuard address and a firewall when serving other hosts).
@@ -1068,13 +1072,13 @@ Checks:
   (`meson test --setup=valgrind --suite=unit`); integration runs under
   ASan/LSan.
 - `clang -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all`
-  for all eight parser/state harnesses (frame, audio, RTSP, XML, HTTP,
-  config, camera responses and camera state machine in
-  `tests/fuzz/fuzz_*.c`); each harness compiles the service sources in with
-  `-DV380_ASSERT_ABORT` and runs as the `fuzz` Meson suite (a 15 s smoke run
-  each; `FUZZ_SECONDS` tunes it) with a dedicated CI job of ten minutes per
-  harness. Synthetic seeds live in
-  `tests/fuzz/corpus_{frame,audio,rtsp,xml,http,config,camera,camera_state}`.
+  for all nine parser/state harnesses (frame, audio, RTSP parser, RTSP server
+  state machine, XML, HTTP, config, camera responses and camera state machine
+  in `tests/fuzz/fuzz_*.c`); each harness compiles the service sources in
+  with `-DV380_ASSERT_ABORT` and runs as the `fuzz` Meson suite (a 15 s smoke
+  run each; `FUZZ_SECONDS` tunes it) with a dedicated CI job of ten minutes
+  per harness. Synthetic seeds live in
+  `tests/fuzz/corpus_{frame,audio,rtsp,rtsp_server,xml,http,config,camera,camera_state}`.
   The Meson test timeout must exceed `FUZZ_SECONDS` (it is 900 s): a longer
   run is killed and reported as a timeout, which is how the original 600 s
   job failed.
@@ -1082,12 +1086,15 @@ Checks:
   The report is not yet a CI gate: auth/crypto have unit vectors and the
   frame and RTSP parsers have unit tests, a loopback server suite, and
   fuzz harnesses, while the HTTP/XML parsers land in M7.
-- CI runs inside `archlinux:latest` containers on GitHub-hosted runners
-  (GitHub only provides Ubuntu VMs, so the host is not the build
-  environment). The matrix is current Arch GCC and Clang; GCC 14/Clang 18
-  remain documented minimums but are not CI-gated. clang-tidy covers
-  `src/*.c` and `src/*/*.c` (the RTSP sources live in a subdirectory). An
-  aarch64 cross-build (and QEMU tests, if practical) is still pending.
+- CI runs in containers on GitHub-hosted runners (GitHub only provides
+  Ubuntu VMs, so the host is not the build environment); every container
+  image is pinned by digest and bumped deliberately. The Arch matrix runs
+  current GCC and Clang with valgrind, clang-tidy/cppcheck, sanitizers, and
+  the fuzz job. A portable matrix runs the pinned build and test suite on
+  Debian stable (GCC 14, distro Meson) and Ubuntu 24.04 (Clang 18, x86_64 and
+  arm64 runners; a pinned Meson from PyPI because the distro package predates
+  1.6). clang-tidy covers `src/*.c` and `src/*/*.c` (the RTSP sources live in
+  a subdirectory).
 - SPDX license headers are checked in CI. Markdown lint for docs is pending
   (no Markdown linter is packaged for the CI container yet).
 
@@ -1332,7 +1339,8 @@ clean neighbours are not.
 
 ### Fuzzing
 
-- `fuzz_frame`, `fuzz_audio`, `fuzz_rtsp`, `fuzz_http`, `fuzz_xml`,
+- `fuzz_frame`, `fuzz_audio`, `fuzz_rtsp`, `fuzz_rtsp_server` (RTSP server
+  state machine over a loopback connection), `fuzz_http`, `fuzz_xml`,
   `fuzz_config`, `fuzz_camera` (cmd 1168/477/401 response parsers), and
   `fuzz_camera_state` (camera read paths over a socketpair) harnesses.
 - Corpus in `tests/fuzz/corpus`; run 10 minutes per PR, longer nightly.
@@ -1645,18 +1653,27 @@ Restart=always
 RestartSec=5
 TimeoutStopSec=10
 KillSignal=SIGTERM
+CapabilityBoundingSet=
 NoNewPrivileges=true
 PrivateTmp=true
 PrivateDevices=true
+PrivateUsers=true
 ProtectSystem=strict
 ProtectHome=true
 ProtectKernelTunables=true
 ProtectKernelModules=true
+ProtectKernelLogs=true
 ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
 RestrictAddressFamilies=AF_INET
 RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
 LockPersonality=true
 MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
 SystemCallFilter=@system-service
 UMask=0077
 # Optional credential delivery:
@@ -1666,6 +1683,8 @@ UMask=0077
 WantedBy=multi-user.target
 ```
 
+- The installed `/usr/lib/sysusers.d/v380-restreamer.conf` creates the `v380`
+  user and group (no login, no home).
 - Config `/etc/v380-restreamer/v380.conf` mode 0640 root:v380.
 - Password files mode 0600 v380:v380 (or systemd credentials under
   `/run/credentials/...`).

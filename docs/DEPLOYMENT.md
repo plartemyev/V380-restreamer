@@ -25,18 +25,33 @@ DESTDIR="$PWD/tmp/stage" meson install -C build --no-rebuild
 Installed files (with `--prefix=/usr`):
 
 - `/usr/bin/v380-restreamer`
-- `/usr/lib/systemd/system/v380-restreamer.service` (override with
-  `-Dsystemd_unit_dir=...`)
+- `/usr/lib/systemd/system/v380-restreamer.service` (override the directory
+  with `-Dsystemd_unit_dir=...`)
+- `/usr/lib/sysusers.d/v380-restreamer.conf`
 - `/usr/share/man/man1/v380-restreamer.1`
 - `/usr/share/doc/v380-restreamer/v380-restreamer.conf.example`
 
 ## 2. Service user and credentials
 
-Create a dedicated unprivileged system user and group (no login shell, no home
-directory):
+With systemd, the installed `sysusers.d` entry creates the dedicated
+unprivileged system user and group `v380` (no login shell, no home directory).
+`systemd-sysusers` applies it at boot or package installation; to apply it
+immediately after installing:
+
+```bash
+sudo systemd-sysusers
+```
+
+Without `systemd-sysusers` (for example on an existing installation), create
+the user and group manually:
 
 ```bash
 sudo useradd --system --no-create-home --shell /usr/bin/nologin v380
+```
+
+Create the configuration directory:
+
+```bash
 sudo install -d -o root -g v380 -m 0750 /etc/v380-restreamer
 ```
 
@@ -89,11 +104,14 @@ in `v380.conf`.
 ## 3. systemd service and sandboxing
 
 The installed unit (`/usr/lib/systemd/system/v380-restreamer.service`) runs as
-`v380:v380` with `NoNewPrivileges`, `PrivateTmp`, `PrivateDevices`,
-`ProtectSystem=strict`, `ProtectHome`, `ProtectKernelTunables`,
-`ProtectKernelModules`, `ProtectControlGroups`,
-`RestrictAddressFamilies=AF_INET`, `RestrictNamespaces`, `LockPersonality`,
-`MemoryDenyWriteExecute`, `SystemCallFilter=@system-service`, and `UMask=0077`.
+`v380:v380` with `CapabilityBoundingSet=`, `NoNewPrivileges`, `PrivateTmp`,
+`PrivateDevices`, `PrivateUsers`, `ProtectSystem=strict`, `ProtectHome`,
+`ProtectKernelTunables`, `ProtectKernelModules`, `ProtectKernelLogs`,
+`ProtectControlGroups`, `ProtectClock`, `ProtectHostname`,
+`ProtectProc=invisible`, `RestrictAddressFamilies=AF_INET`,
+`RestrictNamespaces`, `RestrictRealtime`, `RestrictSUIDSGID`,
+`LockPersonality`, `MemoryDenyWriteExecute`, `SystemCallArchitectures=native`,
+`SystemCallFilter=@system-service`, and `UMask=0077`.
 
 Enable and start it:
 

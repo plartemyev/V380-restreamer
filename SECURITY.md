@@ -79,4 +79,6 @@ between the camera subnet and an NVR (Frigate, Home Assistant, VLC, ffmpeg):
   periodic server statistics.
 - **Privilege separation.** Run as an unprivileged `v380` user with no root
   privileges and no Linux capabilities, under the hardened systemd unit
-  (`packaging/systemd/v380-restreamer.service`). See `docs/DEPLOYMENT.md`.
+  (`packaging/systemd/v380-restreamer.service`); the installed
+  `sysusers.d` entry (`packaging/sysusers/v380-restreamer.conf`) creates the
+  user and group. See `docs/DEPLOYMENT.md`.

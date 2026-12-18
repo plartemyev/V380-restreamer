@@ -29,6 +29,11 @@
 #define V380_HTTP_MAX_READS_PER_WAKE 8
 #define V380_HTTP_MAX_WRITES_PER_WAKE 16
 #define V380_HTTP_LISTEN_BACKLOG 32
+/* Graceful close: after a response, half-close the write side and discard
+ * unread request input for a bounded time and byte count so the kernel does
+ * not reset the connection before the client reads the response. */
+#define V380_HTTP_DRAIN_MS 1000u
+#define V380_HTTP_DRAIN_MAX (1024u * 1024u)
 
 typedef struct {
     char *buf;
@@ -547,6 +552,12 @@ static void handle_onvif(v380_http_server *hs, v380_http_client *c,
         return;
     }
     hs->stats.onvif_requests++;
+    v380_onvif_service service = V380_ONVIF_DEVICE;
+    if (strcmp(req->path, "/onvif/media_service") == 0) {
+        service = V380_ONVIF_MEDIA;
+    } else if (strcmp(req->path, "/onvif/ptz_service") == 0) {
+        service = V380_ONVIF_PTZ;
+    }
     v380_onvif_ctx ctx = {
         .cams = hs->cams,
         .cam_count = hs->cam_count,
@@ -554,6 +565,7 @@ static void handle_onvif(v380_http_server *hs, v380_http_client *c,
         .http_port = hs->port,
         .rtsp_port = hs->rtsp_port,
         .version = V380_VERSION,
+        .service = service,
     };
     size_t soap_len = 0u;
     unsigned status = 500u;
@@ -703,10 +715,12 @@ static void client_reset(v380_http_client *c)
     }
     c->active = false;
     c->sending = false;
+    c->draining = false;
     c->fd = -1;
     c->watch = -1;
     c->timer = -1;
     c->rx_len = 0u;
+    c->drain_bytes = 0u;
     c->tx_off = 0u;
     c->tx_len = 0u;
     (void)memset(&c->peer, 0, sizeof(c->peer));
@@ -738,6 +752,74 @@ static void client_close(v380_http_server *hs, uint32_t id, v380_loop *loop)
     client_reset(c);
 }
 
+/* The response is on the wire: send FIN, then discard unread input briefly
+ * so close() does not turn the response into a TCP reset. */
+static void begin_drain(v380_http_server *hs, uint32_t id, v380_loop *loop)
+{
+    if (!V380_ASSERT((hs != NULL) && (loop != NULL)) ||
+        !V380_ASSERT(id < V380_HTTP_MAX_CLIENTS)) {
+        return;
+    }
+    v380_http_client *c = &hs->clients[id];
+    if (!c->active) {
+        return;
+    }
+    if (shutdown(c->fd, SHUT_WR) != 0) {
+        client_close(hs, id, loop);
+        return;
+    }
+    c->sending = false;
+    c->draining = true;
+    c->rx_len = 0u;
+    c->drain_bytes = 0u;
+    if (c->timer >= 0) {
+        v380_loop_timer_cancel(loop, c->timer);
+        c->timer = -1;
+    }
+    c->timer =
+        v380_loop_timer(loop, V380_HTTP_DRAIN_MS, V380_LK_HTTP_TIMER, id, 0u);
+    if ((c->timer < 0) ||
+        (v380_loop_watch_set(loop, c->watch, V380_LO_IN) != 0)) {
+        client_close(hs, id, loop);
+    }
+}
+
+/* Discards unread input of a half-closed connection until EOF, the byte
+ * cap, or the drain timer. */
+static void drain_input(v380_http_server *hs, uint32_t id, v380_loop *loop)
+{
+    if (!V380_ASSERT((hs != NULL) && (loop != NULL)) ||
+        !V380_ASSERT(id < V380_HTTP_MAX_CLIENTS)) {
+        return;
+    }
+    v380_http_client *c = &hs->clients[id];
+    for (int i = 0; (i < V380_HTTP_MAX_READS_PER_WAKE) && c->active &&
+                    c->draining;
+         i++) {
+        size_t room = (size_t)V380_HTTP_DRAIN_MAX - c->drain_bytes;
+        if (room == 0u) {
+            client_close(hs, id, loop);
+            return;
+        }
+        size_t cap = (room < sizeof(c->rx)) ? room : sizeof(c->rx);
+        c->rx_len = 0u;
+        v380_net_err rc = v380_net_read(c->fd, c->rx, cap, &c->rx_len);
+        if ((rc == V380_NET_ERROR) || (rc == V380_NET_EOF)) {
+            client_close(hs, id, loop);
+            return;
+        }
+        c->drain_bytes += c->rx_len;
+        c->rx_len = 0u;
+        if (c->drain_bytes >= (size_t)V380_HTTP_DRAIN_MAX) {
+            client_close(hs, id, loop);
+            return;
+        }
+        if (rc == V380_NET_WOULD_BLOCK) {
+            return;
+        }
+    }
+}
+
 static void flush_tx(v380_http_server *hs, uint32_t id, v380_loop *loop)
 {
     if (!V380_ASSERT((hs != NULL) && (loop != NULL)) ||
@@ -763,7 +845,7 @@ static void flush_tx(v380_http_server *hs, uint32_t id, v380_loop *loop)
         }
     }
     if (c->tx_off >= c->tx_len) {
-        client_close(hs, id, loop); /* Connection: close */
+        begin_drain(hs, id, loop); /* Connection: close */
     }
 }
 
@@ -821,6 +903,16 @@ void v380_http_on_event(v380_http_server *hs, uint32_t id, v380_loop *loop,
     if (!c->active) {
         return;
     }
+    if (c->draining) {
+        if ((events & V380_LO_ERROR) != 0u) {
+            client_close(hs, id, loop);
+            return;
+        }
+        if ((events & V380_LO_IN) != 0u) {
+            drain_input(hs, id, loop);
+        }
+        return;
+    }
     if (c->sending) {
         if ((events & V380_LO_ERROR) != 0u) {
             client_close(hs, id, loop);
@@ -833,7 +925,7 @@ void v380_http_on_event(v380_http_server *hs, uint32_t id, v380_loop *loop,
     }
     if ((events & V380_LO_IN) != 0u) {
         for (int i = 0; (i < V380_HTTP_MAX_READS_PER_WAKE) && c->active &&
-                        !c->sending;
+                        !c->sending && !c->draining;
              i++) {
             v380_net_err rc =
                 v380_net_read(c->fd, c->rx, sizeof(c->rx), &c->rx_len);
@@ -842,7 +934,7 @@ void v380_http_on_event(v380_http_server *hs, uint32_t id, v380_loop *loop,
                 return;
             }
             try_process_rx(hs, id, loop);
-            if (!c->active || c->sending) {
+            if (!c->active || c->sending || c->draining) {
                 return;
             }
             if (rc == V380_NET_EOF) {

@@ -49,6 +49,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         .http_port = 8080u,
         .rtsp_port = 8554u,
         .version = "0.1.0",
+        .service = (v380_onvif_service)(size % 3u),
     };
     size_t out_len = 0u;
     unsigned status = 0u;

@@ -830,6 +830,11 @@ static bool handle_ptz_action(const v380_onvif_ctx *ctx, const soap_req *req,
         return write_fault(out, out_cap, out_len, http_status, 400u, "Sender",
                            "NoProfile", "unknown ProfileToken");
     }
+    if (ctx->cams[cam].caps_known && !ctx->cams[cam].ptz_cap) {
+        *faulted = true;
+        return ptz_error_fault(V380_PTZ_E_UNSUPPORTED, out, out_cap, out_len,
+                               http_status);
+    }
     if (strcmp(req->action, "GetStatus") == 0) {
         const char *st = ctx->cams[cam].ptz.moving ? "MOVING" : "IDLE";
         return xbuf_printf(
@@ -869,18 +874,15 @@ static bool handle_ptz_action(const v380_onvif_ctx *ctx, const soap_req *req,
     return xbuf_printf(b, "<tptz:ContinuousMoveResponse/>");
 }
 
-/* Dispatches Device and Media actions; sets *matched=false if not one of them. */
-static bool dispatch_device_media(const v380_onvif_ctx *ctx,
-                                  const soap_req *req, xml_buf *b,
-                                  bool *matched, bool *not_found)
+/* Dispatches Device actions; sets *matched=false if not one of them. */
+static bool dispatch_device(const v380_onvif_ctx *ctx, const soap_req *req,
+                            xml_buf *b, bool *matched)
 {
     if (!V380_ASSERT(ctx != NULL) || !V380_ASSERT(req != NULL) ||
-        !V380_ASSERT(b != NULL) || !V380_ASSERT(matched != NULL) ||
-        !V380_ASSERT(not_found != NULL)) {
+        !V380_ASSERT(b != NULL) || !V380_ASSERT(matched != NULL)) {
         return false;
     }
     *matched = true;
-    *not_found = false;
     if (strcmp(req->action, "GetDeviceInformation") == 0) {
         return do_get_device_info(ctx, b);
     }
@@ -893,6 +895,22 @@ static bool dispatch_device_media(const v380_onvif_ctx *ctx,
     if (strcmp(req->action, "GetSystemDateAndTime") == 0) {
         return do_get_datetime(b);
     }
+    *matched = false;
+    return false;
+}
+
+/* Dispatches Media actions; sets *matched=false if not one of them and
+ * *not_found=true when an action names an unknown token. */
+static bool dispatch_media(const v380_onvif_ctx *ctx, const soap_req *req,
+                           xml_buf *b, bool *matched, bool *not_found)
+{
+    if (!V380_ASSERT(ctx != NULL) || !V380_ASSERT(req != NULL) ||
+        !V380_ASSERT(b != NULL) || !V380_ASSERT(matched != NULL) ||
+        !V380_ASSERT(not_found != NULL)) {
+        return false;
+    }
+    *matched = true;
+    *not_found = false;
     if (strcmp(req->action, "GetProfiles") == 0) {
         return do_get_profiles(ctx, b);
     }
@@ -956,7 +974,10 @@ bool v380_onvif_handle(const v380_onvif_ctx *ctx, const char *xml,
     if (!V380_ASSERT((ctx != NULL) && (out != NULL) && (out_len != NULL) &&
                      (http_status != NULL)) ||
         !V380_ASSERT((xml != NULL) || (xml_len == 0u)) ||
-        !V380_ASSERT(ctx->host != NULL)) {
+        !V380_ASSERT(ctx->host != NULL) ||
+        !V380_ASSERT((ctx->service == V380_ONVIF_DEVICE) ||
+                     (ctx->service == V380_ONVIF_MEDIA) ||
+                     (ctx->service == V380_ONVIF_PTZ))) {
         return false;
     }
     soap_req req;
@@ -974,8 +995,11 @@ bool v380_onvif_handle(const v380_onvif_ctx *ctx, const char *xml,
     bool not_found = false;
     bool faulted = false;
     if (ok) {
-        ok = dispatch_device_media(ctx, &req, &b, &matched, &not_found);
-        if (!matched) {
+        if (ctx->service == V380_ONVIF_DEVICE) {
+            ok = dispatch_device(ctx, &req, &b, &matched);
+        } else if (ctx->service == V380_ONVIF_MEDIA) {
+            ok = dispatch_media(ctx, &req, &b, &matched, &not_found);
+        } else {
             ok = dispatch_ptz(ctx, &req, &b, out, out_cap, out_len, http_status,
                               &matched, &faulted);
         }

@@ -351,10 +351,23 @@ grep -q '<tt:PanTilt>IDLE</tt:PanTilt>' "$base/resp" || fail "GetStatus not IDLE
 # PTZ on non-PTZ camera (drive) rejected with 400 SOAP fault.
 st=$(soap_post /onvif/ptz_service '<tptz:ContinuousMove><tptz:ProfileToken>drive_hd</tptz:ProfileToken><tptz:Velocity><tt:PanTilt x="0.5" y="0"/></tptz:Velocity></tptz:ContinuousMove>')
 [ "$st" = "400" ] || fail "PTZ on non-PTZ camera returned $st"
+st=$(soap_post /onvif/ptz_service '<tptz:GetStatus><tptz:ProfileToken>drive_hd</tptz:ProfileToken></tptz:GetStatus>')
+[ "$st" = "400" ] || fail "GetStatus on non-PTZ camera returned $st"
+grep -q 'ActionNotSupported' "$base/resp" ||
+    fail "GetStatus on non-PTZ camera did not return ActionNotSupported"
+
+# ONVIF actions are bound to their service endpoint.
+st=$(soap_post /onvif/device_service '<tptz:GetNodes/>')
+[ "$st" = "400" ] || fail "PTZ action on device endpoint returned $st"
+grep -q 'ActionNotSupported' "$base/resp" ||
+    fail "PTZ action on device endpoint did not return ActionNotSupported"
+st=$(soap_post /onvif/ptz_service '<tds:GetDeviceInformation/>')
+[ "$st" = "400" ] || fail "Device action on PTZ endpoint returned $st"
 
 # Rate limit: 6 rapid PTZ commands within 1 s must trigger 429 on the 6th.
-# Send all six requests from one process before reading any answer so the
-# burst does not depend on per-request Python startup time.
+# Issue the six requests back-to-back from one process, one connection at a
+# time to stay under the per-IP HTTP client cap, so the burst does not depend
+# on per-request Python startup time.
 sleep 1.1
 burst=$(python3 -I - "$http_port" <<'PY'
 import socket, sys
@@ -369,13 +382,10 @@ body = ('<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" '
 head = (f"POST /onvif/ptz_service HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
         "Content-Type: application/soap+xml; charset=utf-8\r\n"
         f"Content-Length: {len(body)}\r\n\r\n").encode()
-socks = []
+statuses = []
 for _ in range(6):
     s = socket.create_connection(("127.0.0.1", port), timeout=5)
     s.sendall(head + body)
-    socks.append(s)
-statuses = []
-for s in socks:
     data = b""
     while b"\r\n" not in data:
         chunk = s.recv(4096)

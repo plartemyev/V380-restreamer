@@ -8,6 +8,7 @@
 #include "v380/service.h"
 
 #include <arpa/inet.h>
+#include <errno.h>
 #include <netinet/in.h>
 #include <openssl/evp.h>
 #include <stdio.h>
@@ -320,6 +321,43 @@ static int loopback_endpoints(void)
     CHECK(http_exchange(post, resp, sizeof(resp)) == 200);
     CHECK((g_ptz_calls == 1u) && (g_last_ptz_cmd == V380_PTZ_DOWN));
 
+    /* ONVIF actions are bound to their service endpoint. */
+    (void)snprintf(
+        post, sizeof(post),
+        "POST /onvif/device_service HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+        "Content-Type: application/soap+xml; charset=utf-8\r\n"
+        "Content-Length: %zu\r\n\r\n%s",
+        strlen(soap), soap);
+    CHECK(http_exchange(post, resp, sizeof(resp)) == 400);
+    CHECK(strstr(resp, "ActionNotSupported") != NULL);
+    CHECK(g_ptz_calls == 1u);
+    static const char device_soap[] =
+        "<?xml version=\"1.0\"?><s:Envelope "
+        "xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\"><s:Body>"
+        "<tds:GetDeviceInformation/></s:Body></s:Envelope>";
+    (void)snprintf(
+        post, sizeof(post),
+        "POST /onvif/ptz_service HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+        "Content-Type: application/soap+xml; charset=utf-8\r\n"
+        "Content-Length: %zu\r\n\r\n%s",
+        strlen(device_soap), device_soap);
+    CHECK(http_exchange(post, resp, sizeof(resp)) == 400);
+    CHECK(strstr(resp, "ActionNotSupported") != NULL);
+
+    /* The media endpoint still accepts its own actions. */
+    static const char media_soap[] =
+        "<?xml version=\"1.0\"?><s:Envelope "
+        "xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\"><s:Body>"
+        "<trt:GetProfiles/></s:Body></s:Envelope>";
+    (void)snprintf(
+        post, sizeof(post),
+        "POST /onvif/media_service HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+        "Content-Type: application/soap+xml; charset=utf-8\r\n"
+        "Content-Length: %zu\r\n\r\n%s",
+        strlen(media_soap), media_soap);
+    CHECK(http_exchange(post, resp, sizeof(resp)) == 200);
+    CHECK(strstr(resp, "GetProfilesResponse") != NULL);
+
     /* Unknown path -> 404; wrong method -> 405; chunked -> 501. */
     CHECK(http_exchange("GET /nope HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
                         resp, sizeof(resp)) == 404);
@@ -440,10 +478,102 @@ static int http_digest_auth(void)
     return 0;
 }
 
+/* An early parse-error response must not be lost to a TCP reset caused by
+ * closing the socket while a large unread request body is still queued. */
+static int early_error_drains_input(void)
+{
+    v380_server_config scfg;
+    (void)memset(&scfg, 0, sizeof(scfg));
+    scfg.bind_net = htonl(INADDR_LOOPBACK);
+    scfg.http_bind_net = htonl(INADDR_LOOPBACK);
+    scfg.http_port = 0u;
+    scfg.rtsp_port = 8554u;
+    (void)snprintf(scfg.bind, sizeof(scfg.bind), "127.0.0.1");
+    (void)snprintf(scfg.http_bind, sizeof(scfg.http_bind), "127.0.0.1");
+
+    (void)memset(&g_cfg, 0, sizeof(g_cfg));
+    (void)memset(&g_cam, 0, sizeof(g_cam));
+    (void)snprintf(g_cfg.name, sizeof(g_cfg.name), "front");
+    g_cfg.has_stream[V380_STREAM_SD] = true;
+    g_cam.cfg = &g_cfg;
+    g_cam.streams[V380_STREAM_SD].configured = true;
+
+    g_loop = v380_loop_new();
+    CHECK(g_loop != NULL);
+    CHECK(v380_http_init(&g_hs, g_loop, &scfg, &g_cam, 1u, NULL) == 0);
+    int big = 1 << 20;
+    CHECK(setsockopt(g_hs.lfd, SOL_SOCKET, SO_RCVBUF, &big, sizeof(big)) == 0);
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(fd >= 0);
+    CHECK(setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &big, sizeof(big)) == 0);
+    struct sockaddr_in sa;
+    (void)memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(g_hs.port);
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(connect(fd, (const struct sockaddr *)&sa, sizeof(sa)) == 0);
+    pump(20u);
+
+    static const char head[] =
+        "POST /onvif/device_service HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+        "Transfer-Encoding: chunked\r\n\r\n";
+    static char body[200000];
+    (void)memset(body, 'x', sizeof(body));
+    size_t sent = 0u;
+    size_t head_len = sizeof(head) - 1u;
+    for (size_t i = 0u; (i < 2000u) && (sent < head_len); i++) {
+        ssize_t n = send(fd, head + sent, head_len - sent, MSG_NOSIGNAL);
+        CHECK(n > 0);
+        sent += (size_t)n;
+    }
+    sent = 0u;
+    for (size_t i = 0u; (i < 2000u) && (sent < sizeof(body)); i++) {
+        ssize_t n = send(fd, body + sent, sizeof(body) - sent, MSG_NOSIGNAL);
+        CHECK(n > 0);
+        sent += (size_t)n;
+    }
+
+    char resp[1024];
+    size_t got = 0u;
+    bool eof = false;
+    for (int i = 0; (i < 200) && !eof; i++) {
+        pump(15u);
+        for (;;) {
+            if (got >= sizeof(resp) - 1u) {
+                break;
+            }
+            ssize_t n = recv(fd, resp + got, sizeof(resp) - 1u - got,
+                             MSG_DONTWAIT);
+            if (n > 0) {
+                got += (size_t)n;
+                continue;
+            }
+            if (n == 0) {
+                eof = true;
+                break;
+            }
+            CHECK(errno != ECONNRESET);
+            CHECK((errno == EAGAIN) || (errno == EWOULDBLOCK));
+            break;
+        }
+    }
+    resp[got] = '\0';
+    CHECK(eof);
+    CHECK((got >= 12u) && (atoi(resp + 9) == 501));
+    CHECK(shutdown(fd, SHUT_WR) == 0);
+    pump(20u);
+    CHECK(close(fd) == 0);
+    v380_http_shutdown(&g_hs, g_loop);
+    v380_loop_free(g_loop);
+    return 0;
+}
+
 int main(void)
 {
     RUN(head_parser_cases);
     RUN(loopback_endpoints);
     RUN(http_digest_auth);
+    RUN(early_error_drains_input);
     return test_report();
 }

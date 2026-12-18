@@ -15,6 +15,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
+typedef enum {
+    V380_ONVIF_DEVICE = 0, /* /onvif/device_service */
+    V380_ONVIF_MEDIA,      /* /onvif/media_service */
+    V380_ONVIF_PTZ         /* /onvif/ptz_service */
+} v380_onvif_service;
+
 typedef struct {
     const v380_camera *cams;
     size_t cam_count;
@@ -22,6 +28,7 @@ typedef struct {
     uint16_t http_port;  /* port for ONVIF XAddr URLs */
     uint16_t rtsp_port;  /* port for GetStreamUri RTSP URLs */
     const char *version; /* firmware version string */
+    v380_onvif_service service; /* service bound to the request path */
 } v380_onvif_ctx;
 
 /* Processes one SOAP 1.2 POST body, writing a SOAP 1.2 XML response (or SOAP

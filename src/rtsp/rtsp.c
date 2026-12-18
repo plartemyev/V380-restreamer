@@ -431,6 +431,21 @@ static void audio_drop(v380_rtsp_client *c)
     c->audio_count = 0u;
 }
 
+/* Drops every queued audio slot behind an in-flight TCP interleaved frame,
+ * keeping only that slot's unsent tail so TCP framing stays intact. */
+static void audio_drop_keep_inflight(v380_rtsp_client *c)
+{
+    if (!V380_ASSERT(c != NULL)) {
+        return;
+    }
+    if ((c->transport == V380_RTSP_TR_TCP) && (c->audio_count > 0u) &&
+        (c->audio_q[c->audio_head].sent > 0u)) {
+        c->audio_count = 1u;
+        return;
+    }
+    audio_drop(c);
+}
+
 /* Sends the remaining bytes of the head audio slot over TCP; returns OK once
  * complete or would-block, popping the slot on completion. */
 static flush_err audio_send_head_tcp(v380_rtsp_client *c)
@@ -973,10 +988,16 @@ static void client_close(v380_rtsp_server *rs, uint32_t idx, v380_loop *loop,
                 send_bye(rs, c, track);
             }
         }
-        /* Best effort only: the flush results have no recovery path. */
-        (void)ctrl_flush(c);
-        for (size_t track = 0; track < (size_t)V380_RTSP_TRACKS; track++) {
-            (void)track_flush(rs, c, track);
+        /* Best effort only: the flush results have no recovery path. A
+         * partly written TCP interleaved frame finishes before any queued
+         * control response enters the same stream. */
+        if (c->transport == V380_RTSP_TR_TCP) {
+            (void)flush_tcp(rs, c);
+        } else {
+            (void)ctrl_flush(c);
+            for (size_t track = 0; track < (size_t)V380_RTSP_TRACKS; track++) {
+                (void)track_flush(rs, c, track);
+            }
         }
     }
     if (c->timer >= 0) {
@@ -1519,12 +1540,7 @@ void v380_rtsp_stream_down(v380_rtsp_server *rs, v380_loop *loop,
          * keyframe of the reconnected stream restarts the video track. */
         c->track[V380_RTSP_TRACK_VIDEO].keyed = false;
         media_drop_keep_inflight(rs, c);
-        if (tcp && (c->audio_count > 0u) &&
-            (c->audio_q[c->audio_head].sent > 0u)) {
-            c->audio_count = 1u; /* finish the half-written TCP audio frame */
-        } else {
-            audio_drop(c);
-        }
+        audio_drop_keep_inflight(c);
         bool want = (c->ctrl_len > 0u) ||
                     (tcp && ((c->q_bytes > 0u) || (c->audio_count > 0u)));
         if ((c->want_out != want) && (c->watch >= 0)) {
@@ -2288,15 +2304,21 @@ static void handle_teardown(v380_rtsp_server *rs, uint32_t id, v380_loop *loop,
         (c->state == V380_RTSP_CS_PLAYING) ? V380_LOG_INFO : V380_LOG_DEBUG,
         V380_RTSP_COMPONENT, "teardown", "client=%u peer=%s", id, c->peer_ip);
     /* The client is leaving: queued media is of no use to it, and the
-     * answer must not wait behind it on a backed-up connection. */
-    media_drop(rs, c);
-    audio_drop(c);
+     * answer must not wait behind it on a backed-up connection. A partly
+     * written TCP interleaved frame still finishes first so the answer
+     * lands on a frame boundary. */
+    media_drop_keep_inflight(rs, c);
+    audio_drop_keep_inflight(c);
     /* The answer is best effort. A client that closed right after sending
      * TEARDOWN (VLC stopped by a run-time limit does) is already gone;
      * the write results have no recovery because the session ends next. */
-    if (msg_simple(&m, 200, "OK", c, req)) {
-        (void)ctrl_append(c, (const uint8_t *)m.buf, m.len);
-        (void)ctrl_flush(c);
+    if (msg_simple(&m, 200, "OK", c, req) &&
+        ctrl_append(c, (const uint8_t *)m.buf, m.len)) {
+        if (c->transport == V380_RTSP_TR_TCP) {
+            (void)flush_tcp(rs, c);
+        } else {
+            (void)ctrl_flush(c);
+        }
     }
     client_close(rs, id, loop, "teardown");
 }

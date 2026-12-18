@@ -64,7 +64,8 @@ typedef struct {
 
 typedef struct {
     bool active;
-    bool sending; /* response buffered in tx; close once drained */
+    bool sending;  /* response buffered in tx; close once drained */
+    bool draining; /* write half closed; discard unread input before close */
     int fd;
     int watch;
     int timer;
@@ -72,6 +73,7 @@ typedef struct {
     char peer_ip[INET_ADDRSTRLEN];
     char local_ip[INET_ADDRSTRLEN];
     size_t rx_len;
+    size_t drain_bytes;
     size_t tx_off;
     size_t tx_len;
     uint8_t rx[V380_HTTP_RX_SIZE];

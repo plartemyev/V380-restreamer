@@ -2395,6 +2395,130 @@ static int stream_down_drops_media(void)
     return 0;
 }
 
+/* Parses every byte collected in tc->buf as whole "$" frames or whole RTSP
+ * responses, proving that no response was spliced into an interleaved frame. */
+static void check_wire_framing(const tclient *tc, unsigned *frames,
+                               unsigned *responses)
+{
+    size_t off = 0u;
+    unsigned nf = 0u;
+    unsigned nr = 0u;
+    while (off < tc->len) {
+        if (tc->buf[off] == V380_RTP_MAGIC) {
+            CHECKV((tc->len - off) >= V380_RTP_INTERLEAVED_HEADER);
+            size_t total = V380_RTP_INTERLEAVED_HEADER +
+                           (size_t)v380_rtp_frame_len(tc->buf + off);
+            CHECKV(total <= (tc->len - off));
+            off += total;
+            nf++;
+        } else {
+            const uint8_t *end =
+                find_bytes(tc->buf + off, tc->len - off, "\r\n\r\n");
+            CHECKV(end != NULL);
+            size_t rlen = (size_t)(end - (tc->buf + off)) + 4u;
+            CHECKV((rlen >= 15u) &&
+                   (memcmp(tc->buf + off, "RTSP/1.0 ", 9u) == 0));
+            off += rlen;
+            nr++;
+        }
+    }
+    *frames = nf;
+    *responses = nr;
+}
+
+/* TEARDOWN discards queued media but finishes a partly written interleaved
+ * frame before writing its 200 OK, so the response never lands inside it. */
+static int teardown_finishes_inflight_frame(void)
+{
+    tclient *tc = &g_tc[0];
+    uint32_t slot;
+    int sndbuf = 4096;
+    int bigbuf = 1 << 20;
+    unsigned frames = 0u;
+    unsigned responses = 0u;
+    server_start(true, false);
+    tc_open_with_rcvbuf(tc, 4096);
+    (void)play_tcp(tc, 0u, 1u);
+    slot = active_slot();
+    CHECK(setsockopt(g_rs->clients[slot].fd, SOL_SOCKET, SO_SNDBUF, &sndbuf,
+                     sizeof(sndbuf)) == 0);
+    build_au(true, true, 120000u);
+    publish();
+    CHECK((g_rs->clients[slot].q_count > 0u) &&
+          (g_rs->clients[slot].q_frame_end >
+           g_rs->clients[slot].q_first));
+    CHECK(setsockopt(g_rs->clients[slot].fd, SOL_SOCKET, SO_SNDBUF, &bigbuf,
+                     sizeof(bigbuf)) == 0);
+    char req[512];
+    (void)snprintf(
+        req, sizeof(req),
+        "TEARDOWN rtsp://127.0.0.1:%u/cam/front/sd RTSP/1.0\r\nCSeq: 4\r\n"
+        "Session: %s\r\n\r\n",
+        (unsigned)g_rs->port, tc->session);
+    tc_send(tc, req, strlen(req));
+    for (int i = 0; (i < 100) && (g_rs->clients[slot].active); i++) {
+        pump(PUMP_MS);
+    }
+    CHECK(active_slots() == 0u);
+    tc_collect(tc);
+    check_wire_framing(tc, &frames, &responses);
+    CHECK((responses == 1u) && (frames >= 1u));
+    CHECK(find_bytes(tc->buf, tc->len, "RTSP/1.0 200 OK") != NULL);
+    tc_close(tc);
+    table_is_idle();
+    server_stop();
+    return 0;
+}
+
+/* A client closed with a control response still queued finishes the
+ * in-flight interleaved frame before flushing that response. */
+static int close_finishes_inflight_frame(void)
+{
+    tclient *tc = &g_tc[0];
+    uint32_t slot;
+    int sndbuf = 4096;
+    int bigbuf = 1 << 20;
+    char req[512];
+    unsigned frames = 0u;
+    unsigned responses = 0u;
+    server_start(true, false);
+    tc_open_with_rcvbuf(tc, 4096);
+    (void)play_tcp(tc, 0u, 1u);
+    slot = active_slot();
+    CHECK(setsockopt(g_rs->clients[slot].fd, SOL_SOCKET, SO_SNDBUF, &sndbuf,
+                     sizeof(sndbuf)) == 0);
+    build_au(true, true, 120000u);
+    publish();
+    CHECK(g_rs->clients[slot].q_frame_end > g_rs->clients[slot].q_first);
+    (void)snprintf(
+        req, sizeof(req),
+        "GET_PARAMETER * RTSP/1.0\r\nCSeq: 9\r\nSession: %s\r\n\r\n",
+        tc->session);
+    tc_send(tc, req, strlen(req));
+    /* Refill any socket space freed by ACKs so the request finds the
+     * connection blocked mid-frame when its response is queued. */
+    build_au(false, false, 30u);
+    publish();
+    for (int i = 0; (i < 20) && (g_rs->clients[slot].ctrl_len == 0u); i++) {
+        pump(PUMP_MS);
+    }
+    CHECK(g_rs->clients[slot].ctrl_len > 0u);
+    CHECK(g_rs->clients[slot].q_frame_end > g_rs->clients[slot].q_first);
+    CHECK(setsockopt(g_rs->clients[slot].fd, SOL_SOCKET, SO_SNDBUF, &bigbuf,
+                     sizeof(bigbuf)) == 0);
+    g_rs->clients[slot].last_activity_ms -= V380_RTSP_SESSION_TIMEOUT_MS;
+    fire_timer(slot);
+    CHECK(active_slots() == 0u);
+    tc_collect(tc);
+    check_wire_framing(tc, &frames, &responses);
+    CHECK((responses == 1u) && (frames >= 1u));
+    CHECK(find_bytes(tc->buf, tc->len, "CSeq: 9\r\n") != NULL);
+    tc_close(tc);
+    table_is_idle();
+    server_stop();
+    return 0;
+}
+
 /* After a camera restart the playing subscriber resumes only from the new
  * session's keyframe; a P-frame before it is not forwarded. */
 static int stream_down_rekeys(void)
@@ -2834,6 +2958,8 @@ int main(void)
     RUN(audio_timeline);
     RUN(capture_clock_timeline);
     RUN(stream_down_drops_media);
+    RUN(teardown_finishes_inflight_frame);
+    RUN(close_finishes_inflight_frame);
     RUN(stream_down_rekeys);
     RUN(demand_and_touch);
     RUN(tcp_framing_under_backlog);

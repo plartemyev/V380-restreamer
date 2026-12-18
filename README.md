@@ -60,12 +60,18 @@ without disturbing video. H.265 is detected and reported as unsupported.
 
 **RTSP server.** Each stream is published at
 `rtsp://<host>:<rtsp_port>/cam/<camera>/<sd|hd>` for TCP-interleaved and
-unicast UDP clients, several clients per stream. There is no RTSP
-authentication: bind to a trusted interface, a VPN, or a firewall.
+unicast UDP clients, several clients per stream. Optional RTSP Digest
+authentication is enabled by setting `auth_password_file` (and optionally
+`auth_user`); without it, bind to a trusted interface, a VPN, or a firewall.
+`bind` defaults to `127.0.0.1`; set it to a LAN/VPN address to serve other
+hosts.
 
 **HTTP and ONVIF.** `http_port` serves `/healthz`, `/readyz`, Prometheus
 `/metrics` (camera names only, never device IDs) and ONVIF SOAP 1.2 Device,
 Media and PTZ endpoints. PTZ is offered only for cameras that advertise it.
+The HTTP listener is bound by `http_bind` (default `bind`), rejects foreign
+`Host` headers, requires `application/soap+xml` for ONVIF, and supports
+optional HTTP Digest authentication with the same credentials as RTSP.
 
 **PTZ.** A move repeats the camera's direction frame at 10 Hz, as the official
 app does, until the client stops it or its timeout expires. By default a move
@@ -93,7 +99,7 @@ Later:
 - White light, starlight/IR and image-orientation commands (captured in
   `docs/PROTOCOL.md`, not exposed yet).
 - PTZ zoom and diagonal moves, where the camera supports them.
-- H.265, multi-lens cameras and RTSP authentication.
+- H.265 and multi-lens cameras.
 
 Not planned: vendor cloud or P2P, transcoding, recording, snapshots or MJPEG,
 a web UI, full ONVIF conformance.

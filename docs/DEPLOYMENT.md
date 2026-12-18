@@ -59,6 +59,19 @@ starting the service:
 sudo -u v380 v380-restreamer --config /etc/v380-restreamer/v380.conf --check
 ```
 
+The example `bind` is loopback `127.0.0.1`. For viewers on other hosts, set
+`bind` to the RTSP LAN/VPN address and optionally `http_bind` to a different
+HTTP/ONVIF address; both must be IPv4 literals.
+
+To require authentication for RTSP and HTTP/ONVIF, create a shared auth
+password file and add `auth_user` (optional, default `v380`) and
+`auth_password_file` under `[server]`:
+
+```bash
+sudo install -o v380 -g v380 -m 0600 /dev/null /etc/v380-restreamer/auth.password
+# Write the single-line Digest password into auth.password (1..48 bytes)
+```
+
 ### Optional: systemd `LoadCredential=`
 
 Instead of storing password files owned by `v380:v380`, you can keep them
@@ -107,9 +120,15 @@ run `--check` before restarting.
 
 ## 4. Network and firewall
 
-Version 1 has **no TLS and no RTSP/HTTP authentication**. Bind `bind` in
-`[server]` to your LAN or WireGuard IPv4 address rather than `0.0.0.0` when
-possible, and restrict access with your firewall:
+Version 1 has **no TLS**; authentication is optional RFC 2617 MD5 Digest
+(shared `auth_user`/`auth_password_file` credentials for RTSP and HTTP/ONVIF).
+Without `auth_password_file` both services are unauthenticated. The default
+`bind` is `127.0.0.1`; set `bind` (RTSP) and optionally `http_bind`
+(HTTP/ONVIF, default `bind`) to your LAN or WireGuard IPv4 address, enable
+Digest auth when clients support it, and restrict access with your firewall.
+HTTP requests must use the listener's literal IPv4 address (or `localhost`
+on loopback) in the `Host` header; DNS names are not accepted by the
+DNS-rebinding guard.
 
 - **Outbound (service -> cameras)**: TCP `8800` (or per-camera `port`) to the
   configured camera IPv4 addresses only. Cameras should be on an isolated VLAN
@@ -119,12 +138,19 @@ possible, and restrict access with your firewall:
     interleaved RTSP (`-rtsp_transport tcp`) needs no additional ports.
   - If clients use unicast UDP RTSP, allow ephemeral UDP port pairs negotiated
     at `SETUP` between the service and trusted clients.
-  - TCP `http_port` (default `8080`) from trusted NVR/monitoring hosts for
-    `/healthz`, `/readyz`, `/metrics`, and ONVIF SOAP endpoints.
+  - TCP `http_port` (default `8080`) on `http_bind` from trusted
+    NVR/monitoring hosts for `/healthz`, `/readyz`, `/metrics`, and ONVIF
+    SOAP endpoints.
 
 ## 5. NVR, monitoring, and health checks
 
-- **RTSP URLs**: `rtsp://<host>:<rtsp_port>/cam/<camera-name>/<sd|hd>`
+When `auth_password_file` is set, every HTTP endpoint below (including
+`/healthz`, `/readyz` and `/metrics`) also requires Digest credentials.
+
+- **RTSP URLs**: `rtsp://<host>:<rtsp_port>/cam/<camera-name>/<sd|hd>`;
+  when Digest auth is enabled use `rtsp://<user>:<password>@<host>:...` or
+  the player's RTSP user/password options (`cvlc` needs
+  `--rtsp-user`/`--rtsp-pwd`).
   - Prefer `stream_mode = always` for 24/7 NVRs (Frigate, ZoneMinder) so the
     stream stays warm and `/readyz` stays `200`; use `stream_mode = on_demand`
     for occasional viewing (streams disconnect 5 s after the last client
@@ -135,9 +161,12 @@ possible, and restrict access with your firewall:
     not appear on a camera whose clock the service can use; `-c:v copy` or
     `-fps_mode vfr` avoid it in any case.
 - **ONVIF**: point your NVR at `http://<host>:<http_port>/onvif/device_service`
-  (no auth in v1). `GetProfiles` and `GetStreamUri` advertise one profile per
-  configured camera quality (`<name>_sd`, `<name>_hd`), matching SDP audio
-  availability and gating PTZ on the camera's cmd 1168 capability byte.
+  using the configured IPv4 literal (or `localhost` locally); when
+  `auth_password_file` is set supply the Digest credentials configured as
+  `auth_user`/`auth_password_file`. `GetProfiles` and `GetStreamUri` advertise
+  one profile per configured camera quality (`<name>_sd`, `<name>_hd`),
+  matching SDP audio availability and gating PTZ on the camera's cmd 1168
+  capability byte.
 - **Health & readiness**:
   - `GET /healthz`: `200 OK` while the process is alive.
   - `GET /readyz`: `200 OK` when at least one configured stream is `STREAMING`,

@@ -322,6 +322,15 @@ static bool parse_header(const char *line, size_t len, v380_rtsp_request *out)
             return false;
         }
         out->has_content_length = true;
+    } else if (span_icase(name, "authorization")) {
+        if (out->has_authorization || (value.n > V380_DIGEST_HEADER_MAX)) {
+            return false;
+        }
+        if (value.n > 0u) {
+            (void)memcpy(out->authorization, value.s, value.n);
+        }
+        out->authorization[value.n] = '\0';
+        out->has_authorization = true;
     }
     return true;
 }

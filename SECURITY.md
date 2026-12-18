@@ -30,12 +30,18 @@ disclosure.
 V380 Restreamer is designed for a **trusted LAN or VPN** (such as WireGuard)
 between the camera subnet and an NVR (Frigate, Home Assistant, VLC, ffmpeg):
 
-- **No TLS, no RTSP auth, and no HTTP/ONVIF auth in v1.** Never expose
-  `rtsp_port` or `http_port` to the public Internet or an untrusted network.
-  Bind `[server] bind` to a LAN/VPN interface and enforce firewall rules.
-  ONVIF POSTs require `Content-Type: application/soap+xml` (415 otherwise),
-  which blocks browser simple-request CSRF but is not authentication. The
-  default `bind` remains `0.0.0.0`; set it explicitly on trusted hosts.
+- **No TLS; optional Digest auth.** Never expose `rtsp_port` or `http_port`
+  to the public Internet or an untrusted network. The default `bind` is
+  `127.0.0.1`; set `bind` (RTSP) and `http_bind` (HTTP/ONVIF, default `bind`)
+  explicitly to a LAN/VPN interface and enforce firewall rules. Setting
+  `auth_password_file` (with optional `auth_user`) enables RFC 2617 MD5
+  Digest authentication for both RTSP and HTTP/ONVIF with one shared
+  credential; without it both services are unauthenticated. SOAP
+  WS-Security UsernameToken is not implemented. HTTP requests must carry a
+  `Host` matching the listener's literal address (or `localhost` on
+  loopback), blocking DNS rebinding, and ONVIF POSTs require
+  `Content-Type: application/soap+xml` (415 otherwise), blocking browser
+  simple-request CSRF. These checks are not authentication.
 - **Legacy camera transport.** V380 cameras on TCP 8800 use an unauthenticated
   plaintext/AES-128-ECB protocol dictated by the camera firmware. Keep camera
   traffic on an isolated VLAN or trusted LAN.
@@ -43,11 +49,12 @@ between the camera subnet and an NVR (Frigate, Home Assistant, VLC, ffmpeg):
   literals only; the service makes no outbound Internet or vendor-cloud
   connections.
 - **Credentials.** Passwords are never accepted on the command line or inline
-  in `v380.conf`. Each `password_file` must be a regular file (FIFOs and device
-  nodes are rejected without blocking) with no group or other permission bits
-  (e.g. `0600` or `0400`), 1..48 bytes, single line, no NUL bytes. Password
-  buffers, random keys, tickets, and session values are zeroized with
-  OpenSSL `OPENSSL_cleanse` after use and are never logged.
+  in `v380.conf`. Each `password_file` and `auth_password_file` must be a
+  regular file (FIFOs and device nodes are rejected without blocking) with no
+  group or other permission bits (e.g. `0600` or `0400`), 1..48 bytes, single
+  line, no NUL bytes. Password buffers, random keys, tickets, and session
+  values are zeroized with OpenSSL `OPENSSL_cleanse` after use and are never
+  logged. Digest credentials are held in fixed buffers and wiped on shutdown.
 - **Bounded parsers and queues.** Every network parser enforces explicit size
   and iteration bounds (no VLAs, no `alloca`, no recursion, no dynamic memory
   allocation after startup initialization):

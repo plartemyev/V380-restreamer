@@ -68,9 +68,13 @@ typedef struct {
     bool ptz_step;
 } v380_camera_config;
 
+#define V380_CONFIG_DEFAULT_BIND "127.0.0.1"
+
 typedef struct {
-    char bind[16];   /* INET_ADDRSTRLEN */
-    uint32_t bind_net; /* network byte order */
+    char bind[16]; /* INET_ADDRSTRLEN; RTSP and default HTTP listen address */
+    uint32_t bind_net;  /* network byte order */
+    char http_bind[16]; /* HTTP/ONVIF listen address; defaults to bind */
+    uint32_t http_bind_net;
     uint16_t rtsp_port;
     uint16_t http_port;
     v380_log_level log_level;
@@ -78,6 +82,12 @@ typedef struct {
      * while RTSP clients want it; always (true) connects every configured
      * stream at startup and keeps it running. */
     bool always_on; /* on_demand (false) | always (true) */
+    /* Optional HTTP/ONVIF and RTSP Digest authentication. Enabled when
+     * auth_password_file is set; auth_user defaults to "v380". */
+    char auth_user[V380_CONFIG_USERNAME_MAX + 1];
+    char auth_password_file[V380_CONFIG_PATH_MAX];
+    char auth_password[V380_CONFIG_PASSWORD_MAX + 1]; /* secret; zeroize */
+    size_t auth_password_len;
 } v380_server_config;
 
 typedef struct {
@@ -94,9 +104,9 @@ typedef struct {
                                                size_t errlen);
 
 /* Parses and validates a configuration directly from a memory buffer without
- * touching the filesystem: password_file syntax and bounds are validated and
- * pw_buf[0..pw_len) is decoded through the same password-file rules. Used by
- * unit tests and fuzz_config so fuzzing never opens arbitrary paths. */
+ * touching the filesystem: password_file/auth_password_file syntax and bounds
+ * are validated and pw_buf[0..pw_len) is decoded through the same rules. Used
+ * by unit tests and fuzz_config so fuzzing never opens arbitrary paths. */
 [[nodiscard]] v380_config_err v380_config_parse_mem(
     const char *buf, size_t len, const char *pw_buf, size_t pw_len,
     v380_config *cfg, char *err, size_t errlen);

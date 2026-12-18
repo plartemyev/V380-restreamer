@@ -445,7 +445,9 @@ NEW ─> OPTIONS/DESCRIBE ─> SETUP ─> READY ─> PLAY ─> STREAMING ─> TE
 
 ## 7. Networking and event loop
 
-- IPv4 only in v1; `bind` is an IPv4 literal (default `0.0.0.0`).
+- IPv4 only in v1; `bind` is an IPv4 literal for RTSP (default
+  `127.0.0.1`); `http_bind` optionally selects a separate HTTP/ONVIF address
+  (default: `bind`).
 - `socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)`.
   Accepted sockets are made nonblocking and close-on-exec with `accept()`
   plus `fcntl()`: `accept4()` is a GNU extension and would need
@@ -793,9 +795,14 @@ v1 keeps the explicit path.
 
 ### 11.5 Security
 
-- v1 has no RTSP authentication. Bind to a trusted interface/firewall/WireGuard.
-- Optional Basic/Digest auth is a v1.1 item; the parser and config schema leave
-  room for it.
+- Without `auth_password_file`, RTSP is unauthenticated: bind to a trusted
+  interface/firewall/WireGuard. When it is set, RFC 2617 MD5 Digest
+  authentication is required for every RTSP request with the shared
+  `auth_user`/`auth_password_file` credential; 401 responses carry
+  `WWW-Authenticate` and live555's Content-Base Digest URI form is accepted.
+- HTTP/ONVIF uses the same optional Digest credential, a `Host` header guard
+  against DNS rebinding (listener literal or `localhost` on loopback), and
+  requires `application/soap+xml` for ONVIF POSTs.
 - Limits: 32 sessions per IP, request head 8 KiB, body 64 KiB, at most
   64 headers, and 200 requests per client per 10 s (the client is
   dropped); idle sessions are closed after 60 s.
@@ -808,6 +815,11 @@ v1 keeps the explicit path.
 
 - HTTP/1.1, `Content-Length`, connection close; no chunked requests.
 - Max request line 4 KiB, headers 8 KiB, body 64 KiB; 32 clients, 16 per IP.
+- Listener bound to `http_bind` (default `bind`); `Host` must match the
+  connection's literal local address, or `localhost` on loopback (403
+  otherwise), blocking DNS rebinding.
+- When `auth_password_file` is set, every endpoint requires HTTP Digest
+  authentication (401 with a `WWW-Authenticate` challenge otherwise).
 - `POST /onvif/*` requires `Content-Type: application/soap+xml` (415
   otherwise) to reject browser simple-request CSRF.
 - Endpoints:
@@ -834,7 +846,9 @@ v1 keeps the explicit path.
   discover the second track. When audio is disabled, omit both. Keep the ONVIF
   profile and the SDP audio track consistent; advertising audio that SDP omits
   (or the reverse) confuses NVRs.
-- No WS-Security in v1; bind to a trusted network. Optional HTTP Digest later.
+- Optional HTTP Digest authentication is provided by the shared
+  `auth_password_file` credential. SOAP WS-Security UsernameToken is not
+  implemented; without auth, bind to a trusted network.
 - XML tokenizer limits: depth 32, element length 128, attribute count 16,
   text 4 KiB; reject DTD/entity declarations; no external entities.
 
@@ -879,11 +893,14 @@ Strict INI subset, no includes, no environment expansion, no multiline values:
 
 ```ini
 [server]
-bind = 0.0.0.0
+bind = 127.0.0.1
+# http_bind = 127.0.0.1     # optional; defaults to bind
 rtsp_port = 8554
 http_port = 8080
 log_level = info
 stream_mode = on_demand   # on_demand | always
+# auth_user = v380          # optional; enables HTTP/RTSP Digest with the file
+# auth_password_file = /etc/v380-restreamer/auth.password
 
 [camera front]
 id = <device-id>
@@ -904,6 +921,13 @@ audio = off
 
 - Unknown keys/sections are errors with file/line.
 - Duplicate camera names or IDs are errors.
+- Server keys: `bind` (RTSP address, default `127.0.0.1`), `http_bind`
+  (HTTP/ONVIF address, default `bind`), `rtsp_port` (default 8554),
+  `http_port` (default 8080), `log_level`, `stream_mode`, optional
+  `auth_user` (default `v380`, `[A-Za-z0-9._@-]`, 1..32 bytes) and
+  `auth_password_file` (enables HTTP/ONVIF and RTSP Digest with the same
+  password-file rules as camera credentials; `auth_user` without the file is
+  an error).
 - `id` is decimal, 1..2^32-1; `ip` is an IPv4 literal; `port` is the camera
   LAN command port (1..65535, default 8800); `streams` is a unique
   subset of `sd,hd`; `audio` is `on` or `off` (default `on`, M5). With
@@ -1082,9 +1106,10 @@ where practical and may use standard `assert()` and callbacks.
    no unbounded stack buffers for network data. Every allocation has an
    owner and a cleanup path; tests run under ASan/LSan. One reviewed
    exception: libcrypto allocates its EVP context internally per call; this
-   is acceptable for the one-shot password envelope, while the M3 media path
-   must own and reuse a context per stream (section 9). The gate lists every
-   function that calls a heap entry point in the allocation table below.
+   is acceptable for the one-shot password envelope and the one-shot Digest
+   MD5 calculation, while the M3 media path must own and reuse a context per
+   stream (section 9). The gate lists every function that calls a heap entry
+   point in the allocation table below.
 4. **Function length.** No function exceeds 60 lines (one printed page).
 5. **Assertions.** Service code uses the side-effect-free `V380_ASSERT(cond)`
    facility (defined in `include/v380/assert.h`): on failure it logs file,
@@ -1092,7 +1117,7 @@ where practical and may use standard `assert()` and callbacks.
    can return an error to its caller, giving every failure an explicit
    recovery action. Irrecoverable startup invariants abort with a logged
    message. Service code averages at least two assertions per function
-   (currently 2.07); `NDEBUG` does not disable them, and selective disabling
+   (currently 2.06); `NDEBUG` does not disable them, and selective disabling
    on a measured hot path requires review justification. The facility is
    implemented with zero assertions of its own so it cannot re-enter itself
    (rule 1), and pure character classifiers and parameter-free arithmetic
@@ -1543,7 +1568,7 @@ clean neighbours are not.
 | RTSP client quirks | No playback | Test ffmpeg/VLC/Frigate; TCP interleaved and UDP; standard SDP |
 | C23 toolchain availability | Build friction | Require GCC 14+/Clang 18+; CI matrix; document packages |
 | libcrypto API changes | Build/runtime | Pin OpenSSL 3.x; use stable EVP APIs |
-| No RTSP auth in v1 | LAN exposure | Bind/firewall/WireGuard; auth in v1.1 |
+| No TLS; optional Digest auth off by default | LAN exposure | Loopback default bind, HTTP Host guard, firewall/WireGuard; enable `auth_password_file` |
 | Clean-room provenance | Legal | Protocol-only inputs, review, attestations, no copied code |
 
 Open questions to resolve before M9 (real-camera acceptance):

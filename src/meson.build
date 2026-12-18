@@ -4,6 +4,7 @@ v380_lib_sources = files(
   'auth.c',
   'config.c',
   'crypto.c',
+  'digest.c',
   'frame.c',
   'log.c',
   'loop.c',

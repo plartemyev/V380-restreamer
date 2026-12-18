@@ -213,6 +213,13 @@ static v380_http_parse_err parse_header_line(const char *line, size_t n,
     }
     if (ci_eq(line, klen, "Content-Type")) {
         out->soap_content_type = is_soap_xml_content_type(v, vlen);
+    } else if (ci_eq(line, klen, "Authorization")) {
+        if (out->has_authorization || (vlen > V380_DIGEST_HEADER_MAX)) {
+            return V380_HTTP_PARSE_BAD;
+        }
+        (void)memcpy(out->authorization, v, vlen);
+        out->authorization[vlen] = '\0';
+        out->has_authorization = true;
     } else if (ci_eq(line, klen, "Host")) {
         parse_host_header(v, vlen, out->host, sizeof(out->host));
     }
@@ -318,6 +325,10 @@ static const char *status_text(unsigned code)
         return "OK";
     case 400u:
         return "Bad Request";
+    case 401u:
+        return "Unauthorized";
+    case 403u:
+        return "Forbidden";
     case 404u:
         return "Not Found";
     case 405u:
@@ -572,6 +583,67 @@ static void handle_readyz(const v380_http_server *hs, v380_http_client *c)
                    strlen(msg));
 }
 
+/* Host-header guard against DNS rebinding: the request must name the
+ * literal address it reached on this connection, or localhost on loopback. */
+static bool http_host_allowed(const v380_http_client *c,
+                              const v380_http_req *req)
+{
+    if (!V380_ASSERT(c != NULL) || !V380_ASSERT(req != NULL)) {
+        return false;
+    }
+    if (req->host[0] == '\0') {
+        return false;
+    }
+    if (strcmp(req->host, c->local_ip) == 0) {
+        return true;
+    }
+    return (strncmp(c->local_ip, "127.", 4u) == 0) &&
+           ci_eq(req->host, strlen(req->host), "localhost");
+}
+
+static bool http_request_authorized(const v380_http_server *hs,
+                                    const v380_http_req *req)
+{
+    if (!V380_ASSERT(hs != NULL) || !V380_ASSERT(req != NULL)) {
+        return false;
+    }
+    if (!hs->auth.enabled) {
+        return true;
+    }
+    if (!req->has_authorization) {
+        return false;
+    }
+    const char *method = (req->method == V380_HTTP_M_GET)    ? "GET"
+                         : (req->method == V380_HTTP_M_POST) ? "POST"
+                                                             : "OTHER";
+    return v380_digest_verify(&hs->auth, req->authorization, method,
+                              req->path) == V380_DIGEST_OK;
+}
+
+static void respond_http_unauthorized(v380_http_server *hs, v380_http_client *c)
+{
+    if (!V380_ASSERT(hs != NULL) || !V380_ASSERT(c != NULL)) {
+        return;
+    }
+    char challenge[V380_DIGEST_HEADER_MAX];
+    size_t clen = 0u;
+    if (!v380_digest_challenge(&hs->auth, true, challenge, sizeof(challenge),
+                               &clen)) {
+        build_response(c, 500u, "text/plain; charset=utf-8", NULL,
+                       "challenge failed\n", 17u);
+        return;
+    }
+    char extra[V380_DIGEST_HEADER_MAX + 32u];
+    int n =
+        snprintf(extra, sizeof(extra), "WWW-Authenticate: %s\r\n", challenge);
+    if (!V380_ASSERT((n >= 0) && ((size_t)n < sizeof(extra)))) {
+        return;
+    }
+    static const char body[] = "authentication required\n";
+    build_response(c, 401u, "text/plain; charset=utf-8", extra, body,
+                   sizeof(body) - 1u);
+}
+
 static void dispatch_request(v380_http_server *hs, v380_http_client *c,
                              const v380_http_req *req)
 {
@@ -580,6 +652,22 @@ static void dispatch_request(v380_http_server *hs, v380_http_client *c,
         return;
     }
     hs->stats.requests++;
+    if (req->host[0] == '\0') {
+        static const char msg[] = "missing Host header\n";
+        build_response(c, 400u, "text/plain; charset=utf-8", NULL, msg,
+                       sizeof(msg) - 1u);
+        return;
+    }
+    if (!http_host_allowed(c, req)) {
+        static const char msg[] = "host not allowed\n";
+        build_response(c, 403u, "text/plain; charset=utf-8", NULL, msg,
+                       sizeof(msg) - 1u);
+        return;
+    }
+    if (!http_request_authorized(hs, req)) {
+        respond_http_unauthorized(hs, c);
+        return;
+    }
     if (is_onvif_path(req->path)) {
         handle_onvif(hs, c, req);
         return;
@@ -918,7 +1006,7 @@ static int open_listener(v380_http_server *hs, const v380_server_config *cfg)
     (void)memset(&sa, 0, sizeof(sa));
     sa.sin_family = AF_INET;
     sa.sin_port = htons(cfg->http_port);
-    sa.sin_addr.s_addr = cfg->bind_net;
+    sa.sin_addr.s_addr = cfg->http_bind_net;
     if ((bind(fd, (const struct sockaddr *)&sa, sizeof(sa)) != 0) ||
         (listen(fd, V380_HTTP_LISTEN_BACKLOG) != 0)) {
         int err = errno;
@@ -954,9 +1042,16 @@ int v380_http_init(v380_http_server *hs, v380_loop *loop,
         ((rtsp != NULL) && (rtsp->port > 0u)) ? rtsp->port : cfg->rtsp_port;
     hs->lfd = -1;
     hs->lwatch = -1;
+    v380_digest_err drc =
+        v380_digest_auth_init(&hs->auth, cfg->auth_password_len > 0u,
+                              cfg->auth_user, cfg->auth_password);
+    if (drc != V380_DIGEST_OK) {
+        return -EIO;
+    }
     /* Startup-only allocation (rule 3): fixed 32-slot client table. */
     hs->clients = calloc(V380_HTTP_MAX_CLIENTS, sizeof(*hs->clients));
     if (hs->clients == NULL) {
+        v380_digest_auth_zero(&hs->auth);
         return -ENOMEM;
     }
     for (uint32_t i = 0u; i < V380_HTTP_MAX_CLIENTS; i++) {
@@ -978,13 +1073,14 @@ int v380_http_init(v380_http_server *hs, v380_loop *loop,
         }
         free(hs->clients);
         hs->clients = NULL;
+        v380_digest_auth_zero(&hs->auth);
         v380_log(V380_LOG_ERROR, V380_HTTP_COMPONENT, "listen_failed",
-                 "bind=%s port=%u errno=%d", cfg->bind,
+                 "bind=%s port=%u errno=%d", cfg->http_bind,
                  (unsigned)cfg->http_port, -rc);
         return rc;
     }
-    v380_log(V380_LOG_INFO, V380_HTTP_COMPONENT, "listening",
-             "bind=%s port=%u", cfg->bind, (unsigned)hs->port);
+    v380_log(V380_LOG_INFO, V380_HTTP_COMPONENT, "listening", "bind=%s port=%u",
+             cfg->http_bind, (unsigned)hs->port);
     return 0;
 }
 
@@ -1010,5 +1106,6 @@ void v380_http_shutdown(v380_http_server *hs, v380_loop *loop)
         free(hs->clients);
         hs->clients = NULL;
     }
+    v380_digest_auth_zero(&hs->auth);
     v380_log(V380_LOG_INFO, V380_HTTP_COMPONENT, "stopped", NULL);
 }

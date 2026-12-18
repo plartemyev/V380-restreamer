@@ -53,6 +53,7 @@ static int setup_request_fields(void)
         "Session: abc123;timeout=60\r\n"
         "Transport: RTP/AVP/TCP;unicast;interleaved=2-3\r\n"
         "User-Agent: test\r\n"
+        "Authorization: Digest username=\"v380\", response=\"abc\"\r\n"
         "content-length: 0\r\n"
         "\r\n";
     v380_rtsp_request out;
@@ -64,6 +65,9 @@ static int setup_request_fields(void)
     CHECK((out.transport.rtp_channel == 2u) &&
           (out.transport.rtcp_channel == 3u));
     CHECK(out.has_content_length && (out.content_length == 0u));
+    CHECK(out.has_authorization);
+    CHECK(strcmp(out.authorization,
+                 "Digest username=\"v380\", response=\"abc\"") == 0);
     CHECK(out.head_len == sizeof(req) - 1u);
     return 0;
 }
@@ -122,6 +126,8 @@ static int malformed_requests(void)
         "OPTIONS * RTSP/1.0\r\nX-Broken\r\nCSeq: 1\r\n\r\n",
         "OPTIONS * RTSP/1.0\r\nContent-Length: 65537\r\nCSeq: 1\r\n\r\n",
         "OPTIONS * RTSP/1.0\r\nContent-Length: -1\r\nCSeq: 1\r\n\r\n",
+        ("OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nAuthorization: Digest x\r\n"
+         "Authorization: Digest y\r\n\r\n"),
         "OPTIONS\001 * RTSP/1.0\r\nCSeq: 1\r\n\r\n", /* control char */
     };
     static const char nul[] = "OPTIONS * RTSP/1.0\r\nCSeq: \0\r\n\r\n";

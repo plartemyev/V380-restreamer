@@ -88,9 +88,15 @@ than 1024 bytes, and files exceeding 4096 lines are rejected.
 Optional global section:
 .TP
 .B bind
-IPv4 literal address to bind the RTSP and HTTP listeners (default
-.BR 0.0.0.0 ).
+IPv4 literal address for the RTSP listener and, unless
+.B http_bind
+is set, the HTTP/ONVIF listener (default
+.BR 127.0.0.1 ).
 No DNS resolution is performed.
+.TP
+.B http_bind
+Optional IPv4 literal address for the HTTP/ONVIF listener (default:
+.BR bind ).
 .TP
 .B rtsp_port
 RTSP TCP listening port in 1..65535 (default
@@ -120,6 +126,18 @@ Either
 from the camera 5 seconds after the last client leaves) or
 .B always
 (every configured stream connects at startup and stays connected).
+.TP
+.B auth_user
+Optional Digest username, 1..32 characters of
+.BR [A-Za-z0-9._@-]
+(default
+.BR v380 ).
+.TP
+.B auth_password_file
+Optional path (1..1023 bytes) to a regular password file with no group/other
+permissions; setting it enables RFC 2617 MD5 Digest authentication for both
+RTSP and HTTP/ONVIF using the shared credential. Without it both services are
+unauthenticated.
 .SS "[camera <name>]"
 At least one camera section is required (at most 16).
 Camera names are 1..64 characters of
@@ -197,7 +215,19 @@ packets) is published on
 .BR trackID=1 .
 .SS HTTP and ONVIF
 Served on
-.BI http:// host : http_port \fR:
+.BI http:// host : http_port \fR.
+HTTP requests must carry a
+.B Host
+header matching the listener's literal address (or
+.B localhost
+on loopback); other hosts are rejected with 403 to block DNS rebinding.
+ONVIF POSTs require
+.BR "Content-Type: application/soap+xml" ;
+when
+.B auth_password_file
+is set every HTTP endpoint requires HTTP Digest authentication (401 with a
+.B WWW-Authenticate
+challenge otherwise).
 .TP
 .B GET /healthz
 Returns HTTP 200 when the service process is alive.
@@ -251,8 +281,12 @@ on a valid configuration, or graceful signal shutdown.
 Invalid command-line usage, configuration or password-file validation error,
 listener bind failure, or fatal event-loop error.
 .SH SECURITY
-Version 1 provides no TLS and no RTSP or HTTP/ONVIF authentication.
-Bind to a trusted LAN interface or VPN address and restrict access to
+Version 1 provides no TLS. Authentication is optional RFC 2617 MD5 Digest
+shared by RTSP and HTTP/ONVIF when
+.B auth_password_file
+is set; without it both services are unauthenticated. The default bind is
+loopback; bind to a trusted LAN interface or VPN address and restrict access
+to
 .B rtsp_port
 and
 .B http_port

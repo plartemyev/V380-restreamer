@@ -9,11 +9,14 @@ multiline values.
 
 ```ini
 [server]
-bind = 0.0.0.0
+bind = 127.0.0.1          # set to the LAN/VPN IPv4 to serve other hosts
+# http_bind = 127.0.0.1
 rtsp_port = 8554
 http_port = 8080
 log_level = info
 stream_mode = on_demand
+# auth_user = v380
+# auth_password_file = /etc/v380-restreamer/auth.password
 
 [camera front]
 id = <device-id>
@@ -31,11 +34,25 @@ audio = on
 
 | Key | Values | Default |
 |---|---|---|
-| `bind` | IPv4 literal | `0.0.0.0` |
+| `bind` | IPv4 literal (RTSP listener) | `127.0.0.1` |
+| `http_bind` | IPv4 literal (HTTP/ONVIF listener) | `bind` |
 | `rtsp_port` | 1..65535 | `8554` |
 | `http_port` | 1..65535 | `8080` |
 | `log_level` | `debug`, `info`, `warn`, `error` | `info` |
 | `stream_mode` | `on_demand`, `always` | `on_demand` |
+| `auth_user` | `[A-Za-z0-9._@-]`, 1..32 bytes | `v380` when auth is enabled |
+| `auth_password_file` | path, 1..1023 bytes | unset (authentication disabled) |
+
+`bind` selects the RTSP listen address and defaults to loopback `127.0.0.1`.
+Set it to the LAN or WireGuard IPv4 address to serve other hosts. `http_bind`
+optionally listens for HTTP/ONVIF on a different address; when omitted it
+equals `bind`.
+
+Setting `auth_password_file` enables optional RFC 2617 MD5 Digest
+authentication for both RTSP and HTTP/ONVIF using the shared `auth_user`
+credential (default `v380`). The file follows the same password-file rules
+as camera passwords below. `auth_user` without `auth_password_file` is an
+error; omitting `auth_password_file` leaves both services unauthenticated.
 
 `stream_mode = on_demand` (default) leaves every configured camera stream
 `IDLE` until an RTSP client requests it (`DESCRIBE` or `SETUP`), keeping
@@ -84,15 +101,24 @@ PCMA audio track when `audio = on`):
 rtsp://<bind>:<rtsp_port>/cam/<camera-name>/<sd|hd>
 ```
 
-For the example above: `rtsp://192.0.2.1:8554/cam/front/sd` and
-`rtsp://192.0.2.1:8554/cam/front/hd`. Both TCP interleaved and unicast UDP
-transport are accepted. There is no RTSP authentication in v1: bind to a
-trusted interface, a VPN, or a firewall, and allow `rtsp_port`/tcp (and,
-for UDP clients, the ephemeral server port pair they negotiate) only from
-trusted hosts. `http_port` serves `/healthz`, `/readyz`, Prometheus `/metrics`,
-and ONVIF SOAP 1.2 POST endpoints (`/onvif/device_service`,
-`/onvif/media_service`, `/onvif/ptz_service`) with no authentication in v1;
-allow `http_port`/tcp only from trusted hosts as well.
+For a `bind` of `192.0.2.1`: `rtsp://192.0.2.1:8554/cam/front/sd` and
+`rtsp://192.0.2.1:8554/cam/front/hd` (or with
+`username:password@` when Digest authentication is enabled). Both TCP
+interleaved and unicast UDP transport are accepted. Without
+`auth_password_file`, bind to a trusted interface, a VPN, or a firewall and
+allow `rtsp_port`/tcp (and, for UDP clients, the ephemeral server port pair
+they negotiate) only from trusted hosts.
+
+The `http_bind` address on `http_port` serves `/healthz`, `/readyz`,
+Prometheus `/metrics`, and ONVIF SOAP 1.2 POST endpoints
+(`/onvif/device_service`, `/onvif/media_service`, `/onvif/ptz_service`).
+HTTP requests must carry a `Host` header naming the connection's literal
+IPv4 address (or `localhost` when connected over loopback); other Host
+values get `403 Forbidden`, blocking DNS rebinding. ONVIF POSTs require
+`Content-Type: application/soap+xml` (415 otherwise). When
+`auth_password_file` is set, every HTTP endpoint requires HTTP Digest
+authentication (401 with a `WWW-Authenticate` challenge otherwise). Without
+it, allow `http_port`/tcp only from trusted hosts as well.
 
 ## Syntax rules
 
@@ -111,6 +137,9 @@ allow `http_port`/tcp only from trusted hosts as well.
 
 ## Password files
 
+The same rules apply to every camera `password_file` and to the optional
+`auth_password_file`:
+
 - The file must be a regular file with no permissions for group or other
   (for example modes `0600` or `0400`). FIFOs and other non-regular files are
   rejected immediately, so validation never blocks.
@@ -122,7 +151,7 @@ allow `http_port`/tcp only from trusted hosts as well.
 - Passwords never appear on the command line or in the config file, and they
   are zeroized when the configuration is released.
 - systemd deployments may alternatively use `LoadCredential=`; point
-  `password_file` at the credential path.
+  `password_file` or `auth_password_file` at the credential path.
 
 ## Command line
 

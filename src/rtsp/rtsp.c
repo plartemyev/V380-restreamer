@@ -2340,6 +2340,81 @@ static void dispatch_method(v380_rtsp_server *rs, uint32_t id, v380_loop *loop,
     }
 }
 
+static const char *rtsp_method_name(v380_rtsp_method method)
+{
+    switch (method) {
+    case V380_RTSP_M_OPTIONS:
+        return "OPTIONS";
+    case V380_RTSP_M_DESCRIBE:
+        return "DESCRIBE";
+    case V380_RTSP_M_SETUP:
+        return "SETUP";
+    case V380_RTSP_M_PLAY:
+        return "PLAY";
+    case V380_RTSP_M_TEARDOWN:
+        return "TEARDOWN";
+    case V380_RTSP_M_GET_PARAMETER:
+        return "GET_PARAMETER";
+    case V380_RTSP_M_SET_PARAMETER:
+        return "SET_PARAMETER";
+    default:
+        return "UNSUPPORTED";
+    }
+}
+
+static bool rtsp_request_authorized(const v380_rtsp_server *rs,
+                                    const v380_rtsp_client *c,
+                                    const v380_rtsp_request *req)
+{
+    if (!V380_ASSERT(rs != NULL) || !V380_ASSERT(c != NULL) ||
+        !V380_ASSERT(req != NULL)) {
+        return false;
+    }
+    if (!rs->auth.enabled) {
+        return true;
+    }
+    if (!req->has_authorization || (req->url.n > V380_DIGEST_URI_MAX) ||
+        !V380_ASSERT((req->url.s != NULL) || (req->url.n == 0u))) {
+        return false;
+    }
+    char uri[V380_DIGEST_URI_MAX + 1u];
+    if (req->url.n > 0u) {
+        (void)memcpy(uri, req->url.s, req->url.n);
+    }
+    uri[req->url.n] = '\0';
+    const char *method = rtsp_method_name(req->method);
+    if (v380_digest_verify(&rs->auth, req->authorization, method, uri) ==
+        V380_DIGEST_OK) {
+        return true;
+    }
+    /* live555/VLC signs SETUP/PLAY with the DESCRIBE Content-Base instead
+     * of the track URL it puts on the request line. */
+    if ((c->sdp_base[0] != '\0') && (strcmp(c->sdp_base, uri) != 0)) {
+        return v380_digest_verify(&rs->auth, req->authorization, method,
+                                  c->sdp_base) == V380_DIGEST_OK;
+    }
+    return false;
+}
+
+static void respond_rtsp_unauthorized(v380_rtsp_server *rs, uint32_t id,
+                                      v380_loop *loop,
+                                      const v380_rtsp_request *req)
+{
+    if (!V380_ASSERT(rs != NULL) || !V380_ASSERT(loop != NULL) ||
+        !V380_ASSERT(req != NULL) || !V380_ASSERT(id < V380_RTSP_MAX_CLIENTS)) {
+        return;
+    }
+    char challenge[V380_DIGEST_HEADER_MAX];
+    size_t clen = 0u;
+    if (!v380_digest_challenge(&rs->auth, false, challenge, sizeof(challenge),
+                               &clen)) {
+        respond_simple(rs, id, loop, req, 500, "Internal Server Error");
+        return;
+    }
+    respond_header(rs, id, loop, req, 401, "Unauthorized", "WWW-Authenticate",
+                   challenge);
+}
+
 static void handle_request(v380_rtsp_server *rs, uint32_t id, v380_loop *loop,
                            const v380_rtsp_request *req)
 {
@@ -2358,6 +2433,10 @@ static void handle_request(v380_rtsp_server *rs, uint32_t id, v380_loop *loop,
         v380_log(V380_LOG_WARN, V380_RTSP_COMPONENT, "rate_limited",
                  "client=%u peer=%s", id, c->peer_ip);
         client_close(rs, id, loop, "rate_limited");
+        return;
+    }
+    if (!rtsp_request_authorized(rs, c, req)) {
+        respond_rtsp_unauthorized(rs, id, loop, req);
         return;
     }
     c->last_activity_ms = now_ms();
@@ -2746,11 +2825,17 @@ int v380_rtsp_init(v380_rtsp_server *rs, v380_loop *loop,
     for (uint32_t i = 0; i < V380_RTSP_MAX_CLIENTS; i++) {
         slot_reset(&rs->clients[i]);
     }
+    if (v380_digest_auth_init(&rs->auth, cfg->auth_password_len > 0u,
+                              cfg->auth_user,
+                              cfg->auth_password) != V380_DIGEST_OK) {
+        return -EIO;
+    }
     /* Startup-only allocation (rule 3): the chunk pool behind the client
      * media queues; pages are committed only as data reaches them. */
     rs->pool =
         calloc((size_t)V380_RTSP_POOL_CHUNKS, (size_t)V380_RTSP_CHUNK_SIZE);
     if (rs->pool == NULL) {
+        v380_digest_auth_zero(&rs->auth);
         v380_log(V380_LOG_ERROR, V380_RTSP_COMPONENT, "pool_alloc_failed",
                  NULL);
         return -ENOMEM;
@@ -2773,6 +2858,7 @@ int v380_rtsp_init(v380_rtsp_server *rs, v380_loop *loop,
         rs->lfd = -1;
         free(rs->pool);
         rs->pool = NULL;
+        v380_digest_auth_zero(&rs->auth);
         v380_log(V380_LOG_ERROR, V380_RTSP_COMPONENT, "listen_failed",
                  "bind=%s port=%u errno=%d", cfg->bind,
                  (unsigned)cfg->rtsp_port, -rc);
@@ -2799,6 +2885,7 @@ void v380_rtsp_shutdown(v380_rtsp_server *rs, v380_loop *loop)
         }
     }
     free(rs->pool);
+    v380_digest_auth_zero(&rs->auth);
     (void)memset(rs, 0, sizeof(*rs));
     rs->lfd = -1;
     rs->lwatch = -1;

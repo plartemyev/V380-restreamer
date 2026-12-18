@@ -117,6 +117,9 @@ static int ok_full(void)
     char err[V380_CONFIG_ERROR_MAX];
     CHECK(load_str(text, &cfg, err, sizeof(err)) == V380_CONFIG_OK);
     CHECK(strcmp(cfg.server.bind, "192.0.2.1") == 0);
+    CHECK(strcmp(cfg.server.http_bind, "192.0.2.1") == 0);
+    CHECK(cfg.server.http_bind_net == cfg.server.bind_net);
+    CHECK(cfg.server.auth_password_len == 0u);
     CHECK(cfg.server.rtsp_port == 9554);
     CHECK(cfg.server.http_port == 9080);
     CHECK(cfg.server.log_level == V380_LOG_DEBUG);
@@ -176,13 +179,81 @@ static int ok_defaults(void)
     v380_config cfg;
     char err[V380_CONFIG_ERROR_MAX];
     CHECK(load_cam(full_body, &cfg, err, sizeof(err)) == V380_CONFIG_OK);
-    CHECK(strcmp(cfg.server.bind, "0.0.0.0") == 0);
-    CHECK(cfg.server.bind_net == 0);
+    CHECK(strcmp(cfg.server.bind, "127.0.0.1") == 0);
+    CHECK(strcmp(cfg.server.http_bind, "127.0.0.1") == 0);
+    CHECK(cfg.server.http_bind_net == cfg.server.bind_net);
     CHECK(cfg.server.rtsp_port == 8554);
     CHECK(cfg.server.http_port == 8080);
     CHECK(cfg.server.log_level == V380_LOG_INFO);
     CHECK(!cfg.server.always_on);
+    CHECK(cfg.server.auth_user[0] == '\0');
+    CHECK(cfg.server.auth_password_file[0] == '\0');
+    CHECK(cfg.server.auth_password_len == 0u);
     CHECK(strcmp(cfg.cameras[0].username, "12345") == 0);
+    v380_config_zero(&cfg);
+    return 0;
+}
+
+/* Separate HTTP listen address and the optional Digest credential block. */
+static int server_http_bind_and_auth(void)
+{
+    CHECK(write_pw("auth-secret", 0600) == 0);
+    char text[1024];
+    (void)snprintf(text, sizeof(text),
+                   "[server]\nbind = 192.0.2.1\nhttp_bind = 127.0.0.1\n"
+                   "auth_user = operator\nauth_password_file = " PW_PATH "\n"
+                   "[camera front]\n%s",
+                   full_body);
+    v380_config cfg;
+    char err[V380_CONFIG_ERROR_MAX];
+    CHECK(load_str(text, &cfg, err, sizeof(err)) == V380_CONFIG_OK);
+    CHECK(strcmp(cfg.server.bind, "192.0.2.1") == 0);
+    CHECK(strcmp(cfg.server.http_bind, "127.0.0.1") == 0);
+    CHECK(cfg.server.http_bind_net != cfg.server.bind_net);
+    CHECK(strcmp(cfg.server.auth_user, "operator") == 0);
+    CHECK(strcmp(cfg.server.auth_password_file, PW_PATH) == 0);
+    CHECK(cfg.server.auth_password_len == 11u);
+    CHECK(strcmp(cfg.server.auth_password, "auth-secret") == 0);
+    v380_config_zero(&cfg);
+    CHECK(cfg.server.auth_password[0] == '\0'); /* zeroized with the config */
+
+    /* auth_password_file alone enables auth with the default username. */
+    (void)snprintf(text, sizeof(text),
+                   "[server]\nauth_password_file = " PW_PATH "\n"
+                   "[camera front]\n%s",
+                   full_body);
+    CHECK(load_str(text, &cfg, err, sizeof(err)) == V380_CONFIG_OK);
+    CHECK(strcmp(cfg.server.auth_user, "v380") == 0);
+    CHECK(cfg.server.auth_password_len == 11u);
+    v380_config_zero(&cfg);
+
+    /* auth_user without a password file, bad values, and duplicates fail. */
+    (void)snprintf(text, sizeof(text),
+                   "[server]\nauth_user = operator\n[camera front]\n%s",
+                   full_body);
+    CHECK(load_str(text, &cfg, err, sizeof(err)) == V380_CONFIG_E_MISSING);
+    CHECK(strstr(err, "requires auth_password_file") != NULL);
+    v380_config_zero(&cfg);
+
+    (void)snprintf(text, sizeof(text),
+                   "[server]\nauth_password_file = " PW_PATH
+                   "\nauth_user = bad name\n[camera front]\n%s",
+                   full_body);
+    CHECK(load_str(text, &cfg, err, sizeof(err)) == V380_CONFIG_E_VALUE);
+    v380_config_zero(&cfg);
+
+    (void)snprintf(text, sizeof(text),
+                   "[server]\nhttp_bind = 192.0.2\n[camera front]\n%s",
+                   full_body);
+    CHECK(load_str(text, &cfg, err, sizeof(err)) == V380_CONFIG_E_VALUE);
+    CHECK(strstr(err, "http_bind must be an IPv4 literal") != NULL);
+    v380_config_zero(&cfg);
+
+    (void)snprintf(text, sizeof(text),
+                   "[server]\nhttp_bind = 127.0.0.1\nhttp_bind = 127.0.0.2\n"
+                   "[camera front]\n%s",
+                   full_body);
+    CHECK(load_str(text, &cfg, err, sizeof(err)) == V380_CONFIG_E_DUPLICATE);
     v380_config_zero(&cfg);
     return 0;
 }
@@ -858,6 +929,7 @@ int main(void)
     RUN(ok_full);
     RUN(stream_mode_quiet);
     RUN(ok_defaults);
+    RUN(server_http_bind_and_auth);
     RUN(ok_comments_and_crlf);
     RUN(ok_pw_variants);
     RUN(err_unknown_keys);

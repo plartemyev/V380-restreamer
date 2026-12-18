@@ -224,11 +224,12 @@ static int run_service(const v380_config *cfg)
         return 1;
     }
     v380_log(V380_LOG_INFO, "main", "started",
-             "version=%s bind=%s rtsp_port=%u http_port=%u cameras=%zu "
-             "mode=%s",
-             V380_VERSION, cfg->server.bind, (unsigned)cfg->server.rtsp_port,
-             (unsigned)cfg->server.http_port, cfg->camera_count,
-             cfg->server.always_on ? "always" : "on_demand");
+             "version=%s bind=%s http_bind=%s rtsp_port=%u http_port=%u "
+             "cameras=%zu mode=%s auth=%s",
+             V380_VERSION, cfg->server.bind, cfg->server.http_bind,
+             (unsigned)cfg->server.rtsp_port, (unsigned)cfg->server.http_port,
+             cfg->camera_count, cfg->server.always_on ? "always" : "on_demand",
+             (cfg->server.auth_password_len > 0u) ? "digest" : "off");
 
     if (v380_service_init(loop, cfg) != 0) {
         v380_log(V380_LOG_ERROR, "main", "service_init_failed", NULL);

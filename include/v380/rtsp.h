@@ -33,6 +33,7 @@
 #define V380_RTSP_H
 
 #include "v380/camera.h"
+#include "v380/digest.h"
 #include "v380/loop.h"
 #include "v380/rtp.h"
 
@@ -240,6 +241,7 @@ typedef struct {
     v380_rtsp_stats stats;
     v380_rtsp_stream_stats stream_stats[V380_CONFIG_MAX_CAMERAS]
                                        [V380_STREAM_COUNT];
+    v380_digest_auth auth; /* optional RTSP Digest credentials */
     v380_rtsp_client clients[V380_RTSP_MAX_CLIENTS];
 } v380_rtsp_server;
 
@@ -282,8 +284,10 @@ typedef struct {
     uint32_t cseq;
     v380_rtsp_span session; /* Session token; n is 0 when absent */
     v380_rtsp_transport_req transport;
+    char authorization[V380_DIGEST_HEADER_MAX + 1u];
     bool has_content_length;
     uint32_t content_length;
+    bool has_authorization;
     size_t head_len; /* bytes of the head including the final CRLFCRLF */
 } v380_rtsp_request;
 

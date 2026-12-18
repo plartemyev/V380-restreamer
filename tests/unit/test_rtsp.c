@@ -18,6 +18,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
+#include <openssl/evp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -107,8 +108,10 @@ static void pump(uint32_t ms)
 
 /* One camera whose SD stream is live; with_params decides whether its
  * SPS/PPS cache is already valid, and audio whether the stream offers the
- * audio track (audio = on and a media login that succeeded). */
-static void server_start(bool with_params, bool audio)
+ * audio track (audio = on and a media login that succeeded). When auth_pass
+ * is non-NULL, RTSP Digest authentication is enabled for the test server. */
+static void server_start_full(bool with_params, bool audio,
+                              const char *auth_user, const char *auth_pass)
 {
     v380_server_config srv;
     v380_camera_stream *st = NULL;
@@ -118,6 +121,12 @@ static void server_start(bool with_params, bool audio)
     (void)memset(&srv, 0, sizeof(srv));
     srv.bind_net = htonl(INADDR_LOOPBACK);
     srv.rtsp_port = 0u; /* ephemeral listener port */
+    if (auth_pass != NULL) {
+        (void)snprintf(srv.auth_user, sizeof(srv.auth_user), "%s", auth_user);
+        (void)snprintf(srv.auth_password, sizeof(srv.auth_password), "%s",
+                       auth_pass);
+        srv.auth_password_len = strlen(srv.auth_password);
+    }
     (void)memset(&g_cam_cfg, 0, sizeof(g_cam_cfg));
     (void)memcpy(g_cam_cfg.name, "front", sizeof("front"));
     (void)memset(&g_cam, 0, sizeof(g_cam));
@@ -134,6 +143,11 @@ static void server_start(bool with_params, bool audio)
     st->h264.profile_level_id = 0x42c00cu;
     CHECKV(v380_rtsp_init(g_rs, g_loop, &srv, &g_cam, 1u) == 0);
     CHECKV(g_rs->port != 0u);
+}
+
+static void server_start(bool with_params, bool audio)
+{
+    server_start_full(with_params, audio, NULL, NULL);
 }
 
 static void server_stop(void)
@@ -1283,6 +1297,108 @@ static int udp_resetup_failure_clears_track(void)
     CHECK(!g_rs->clients[slot].track[V380_RTSP_TRACK_VIDEO].set_up);
     CHECK(g_rs->clients[slot].track[V380_RTSP_TRACK_VIDEO].rtp_fd == -1);
     teardown(tc, 5u);
+    tc_close(tc);
+    table_is_idle();
+    server_stop();
+    return 0;
+}
+
+static void md5_hex(const char *data, char out[33])
+{
+    static const char digits[] = "0123456789abcdef";
+    unsigned char md[EVP_MAX_MD_SIZE];
+    unsigned int mdlen = 0u;
+    CHECKV(EVP_Digest(data, strlen(data), md, &mdlen, EVP_md5(), NULL) == 1);
+    CHECKV(mdlen == 16u);
+    for (size_t i = 0u; i < 16u; i++) {
+        out[2u * i] = digits[md[i] >> 4u];
+        out[(2u * i) + 1u] = digits[md[i] & 0x0fu];
+    }
+    out[32] = '\0';
+}
+
+static void rtsp_digest_header(const char *method, const char *uri,
+                               const char *nonce, const char *password,
+                               char *out, size_t cap)
+{
+    char buf[320];
+    char ha1[33];
+    char ha2[33];
+    char resp[33];
+    (void)snprintf(buf, sizeof(buf), "v380:%s:%s", V380_DIGEST_REALM, password);
+    md5_hex(buf, ha1);
+    (void)snprintf(buf, sizeof(buf), "%s:%s", method, uri);
+    md5_hex(buf, ha2);
+    (void)snprintf(buf, sizeof(buf), "%s:%s:%s", ha1, nonce, ha2);
+    md5_hex(buf, resp);
+    (void)snprintf(out, cap,
+                   "Digest username=\"v380\", realm=\"%s\", nonce=\"%s\", "
+                   "uri=\"%s\", response=\"%s\"",
+                   V380_DIGEST_REALM, nonce, uri, resp);
+}
+
+static void extract_nonce(const char *resp, char nonce[33])
+{
+    const char *p = strstr(resp, "nonce=\"");
+    CHECKV(p != NULL);
+    p += strlen("nonce=\"");
+    for (size_t i = 0u; i < 32u; i++) {
+        CHECKV((p[i] >= '0') &&
+               ((p[i] <= '9') || ((p[i] >= 'a') && (p[i] <= 'f'))));
+        nonce[i] = p[i];
+    }
+    nonce[32] = '\0';
+}
+
+/* Optional RTSP Digest authentication: unauthenticated and wrong-password
+ * requests get 401 with a challenge; a valid Digest retry is served. */
+static int rtsp_digest_auth(void)
+{
+    tclient *tc = &g_tc[0];
+    char nonce[33];
+    char auth[V380_DIGEST_HEADER_MAX];
+    char req[2048];
+    char url[128];
+    server_start_full(true, false, "v380", "secret");
+    tc_open(tc);
+    CHECK(tc_request(tc, "OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n\r\n") == 401);
+    CHECK(strstr(tc->resp,
+                 "WWW-Authenticate: Digest realm=\"v380-restreamer\"") != NULL);
+    CHECK(strstr(tc->resp, "nonce=\"") != NULL);
+    extract_nonce(tc->resp, nonce);
+    rtsp_digest_header("OPTIONS", "*", nonce, "secret", auth, sizeof(auth));
+    (void)snprintf(req, sizeof(req),
+                   "OPTIONS * RTSP/1.0\r\nCSeq: 2\r\nAuthorization: %s\r\n\r\n",
+                   auth);
+    CHECK(tc_request(tc, req) == 200);
+    rtsp_digest_header("OPTIONS", "*", nonce, "wrong", auth, sizeof(auth));
+    (void)snprintf(req, sizeof(req),
+                   "OPTIONS * RTSP/1.0\r\nCSeq: 3\r\nAuthorization: %s\r\n\r\n",
+                   auth);
+    CHECK(tc_request(tc, req) == 401);
+    (void)snprintf(url, sizeof(url), "rtsp://127.0.0.1:%u/cam/front/sd",
+                   (unsigned)g_rs->port);
+    (void)snprintf(req, sizeof(req), "DESCRIBE %s RTSP/1.0\r\nCSeq: 4\r\n\r\n",
+                   url);
+    CHECK(tc_request(tc, req) == 401);
+    rtsp_digest_header("DESCRIBE", url, nonce, "secret", auth, sizeof(auth));
+    (void)snprintf(
+        req, sizeof(req),
+        "DESCRIBE %s RTSP/1.0\r\nCSeq: 5\r\nAuthorization: %s\r\n\r\n", url,
+        auth);
+    CHECK(tc_request(tc, req) == 200);
+    CHECK(strstr(tc->resp, "sprop-parameter-sets=") != NULL);
+    /* live555 signs SETUP with the Content-Base URL, not the track URL. */
+    char base[160];
+    char setup_url[192];
+    (void)snprintf(base, sizeof(base), "%s/", url);
+    (void)snprintf(setup_url, sizeof(setup_url), "%strackID=0", base);
+    rtsp_digest_header("SETUP", base, nonce, "secret", auth, sizeof(auth));
+    (void)snprintf(req, sizeof(req),
+                   "SETUP %s RTSP/1.0\r\nCSeq: 6\r\nAuthorization: %s\r\n"
+                   "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n",
+                   setup_url, auth);
+    CHECK(tc_request(tc, req) == 200);
     tc_close(tc);
     table_is_idle();
     server_stop();
@@ -2656,6 +2772,7 @@ int main(void)
     RUN(keyframe_gets_cached_params);
     RUN(two_clients);
     RUN(udp_transport);
+    RUN(rtsp_digest_auth);
     RUN(describe_waits_for_params);
     RUN(udp_resetup_failure_clears_track);
     RUN(describe_pending_second_request);

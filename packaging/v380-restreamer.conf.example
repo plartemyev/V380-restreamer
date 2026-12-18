@@ -5,11 +5,16 @@
 # docs/CONFIGURATION.md and PLAN.md section 13.1 for the normative format.
 
 [server]
-bind = 0.0.0.0
+# Loopback by default; change to the LAN/WireGuard IPv4 address to serve others.
+bind = 127.0.0.1
+# http_bind = 127.0.0.1   # optional HTTP/ONVIF address; defaults to bind
 rtsp_port = 8554
 http_port = 8080
 log_level = info
 stream_mode = on_demand
+# Optional HTTP/ONVIF and RTSP Digest auth (shared credential):
+# auth_user = v380
+# auth_password_file = /etc/v380-restreamer/auth.password
 
 [camera front]
 # Synthetic device ID used by the documentation examples.

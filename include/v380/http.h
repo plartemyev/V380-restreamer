@@ -10,6 +10,7 @@
 
 #include "v380/camera.h"
 #include "v380/config.h"
+#include "v380/digest.h"
 #include "v380/loop.h"
 #include "v380/rtsp.h"
 
@@ -51,10 +52,12 @@ typedef struct {
     v380_http_method method;
     char path[V380_HTTP_PATH_MAX];
     char host[V380_HTTP_HOST_MAX]; /* plain host without port, or empty */
+    char authorization[V380_DIGEST_HEADER_MAX + 1u];
     size_t head_len;
     size_t content_length;
     bool has_content_length;
     bool soap_content_type; /* Content-Type is application/soap+xml */
+    bool has_authorization;
 } v380_http_req;
 
 typedef struct {
@@ -91,6 +94,7 @@ typedef struct {
     uint16_t port;      /* actual bound HTTP port (supports port 0 in tests) */
     uint16_t rtsp_port; /* RTSP port advertised in ONVIF GetStreamUri */
     v380_http_stats stats;
+    v380_digest_auth auth; /* optional HTTP/ONVIF Digest credentials */
     /* Shared response assembly scratch buffer (single-threaded reactor). */
     char scratch[V380_HTTP_TX_SIZE];
     v380_http_client *clients; /* V380_HTTP_MAX_CLIENTS slots (startup alloc) */
@@ -103,9 +107,9 @@ typedef struct {
                                                        size_t len,
                                                        v380_http_req *out);
 
-/* Binds the HTTP/1.1 listener on cfg->bind_net:cfg->http_port and allocates
- * the 32-slot client table (startup allocation, rule 3). Returns 0 or a
- * negative errno; leaves nothing allocated on failure. */
+/* Binds the HTTP/1.1 listener on cfg->http_bind_net:cfg->http_port and
+ * allocates the 32-slot client table (startup allocation, rule 3). Returns 0
+ * or a negative errno; leaves nothing allocated on failure. */
 [[nodiscard]] int v380_http_init(v380_http_server *hs, v380_loop *loop,
                                  const v380_server_config *cfg,
                                  const v380_camera *cams, size_t cam_count,

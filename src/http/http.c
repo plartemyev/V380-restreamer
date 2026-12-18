@@ -165,6 +165,21 @@ static v380_http_parse_err parse_request_line(const char *line, size_t n,
     return V380_HTTP_PARSE_OK;
 }
 
+/* True when v is the application/soap+xml media type, optionally followed by
+ * parameters (the type token is compared case-insensitively). */
+static bool is_soap_xml_content_type(const char *v, size_t vlen)
+{
+    if (!V380_ASSERT(v != NULL)) {
+        return false;
+    }
+    const char *semi = memchr(v, ';', vlen);
+    size_t mlen = (semi != NULL) ? (size_t)(semi - v) : vlen;
+    while ((mlen > 0u) && ((v[mlen - 1u] == ' ') || (v[mlen - 1u] == '\t'))) {
+        mlen--;
+    }
+    return ci_eq(v, mlen, "application/soap+xml");
+}
+
 /* Parses one "Name: Value" header line. */
 static v380_http_parse_err parse_header_line(const char *line, size_t n,
                                              v380_http_req *out)
@@ -196,7 +211,9 @@ static v380_http_parse_err parse_header_line(const char *line, size_t n,
         out->has_content_length = true;
         return parse_content_length(v, vlen, &out->content_length);
     }
-    if (ci_eq(line, klen, "Host")) {
+    if (ci_eq(line, klen, "Content-Type")) {
+        out->soap_content_type = is_soap_xml_content_type(v, vlen);
+    } else if (ci_eq(line, klen, "Host")) {
         parse_host_header(v, vlen, out->host, sizeof(out->host));
     }
     return V380_HTTP_PARSE_OK;
@@ -438,11 +455,14 @@ static void handle_metrics(v380_http_server *hs, v380_http_client *c)
     tx_buf b = {hs->scratch, sizeof(hs->scratch) - 512u, 0u, false};
     uint32_t clients =
         (hs->rtsp != NULL) ? v380_rtsp_client_count(hs->rtsp) : 0u;
+    size_t pool_free = (hs->rtsp != NULL) ? hs->rtsp->free_count : 0u;
     const v380_rtsp_stats *rs = (hs->rtsp != NULL) ? &hs->rtsp->stats : NULL;
     bool ok = tx_printf(
         &b,
         "# TYPE v380_rtsp_clients_active gauge\n"
         "v380_rtsp_clients_active %u\n"
+        "# TYPE v380_rtsp_pool_free_chunks gauge\n"
+        "v380_rtsp_pool_free_chunks %zu\n"
         "# TYPE v380_rtsp_connections_total counter\n"
         "v380_rtsp_connections_total %llu\n"
         "# TYPE v380_rtsp_requests_total counter\n"
@@ -455,7 +475,8 @@ static void handle_metrics(v380_http_server *hs, v380_http_client *c)
         "v380_http_requests_total %llu\n"
         "v380_http_connections_rejected_total{reason=\"full\"} %llu\n"
         "v380_http_connections_rejected_total{reason=\"per_ip\"} %llu\n",
-        clients, (unsigned long long)((rs != NULL) ? rs->connections : 0u),
+        clients, pool_free,
+        (unsigned long long)((rs != NULL) ? rs->connections : 0u),
         (unsigned long long)((rs != NULL) ? rs->requests : 0u),
         (unsigned long long)((rs != NULL) ? rs->bad_requests : 0u),
         (unsigned long long)((rs != NULL) ? rs->slow_clients : 0u),
@@ -505,6 +526,13 @@ static void handle_onvif(v380_http_server *hs, v380_http_client *c,
     if (req->method != V380_HTTP_M_POST) {
         build_response(c, 405u, "text/plain; charset=utf-8", "Allow: POST\r\n",
                        "method not allowed\n", 19u);
+        return;
+    }
+    if (!req->soap_content_type) {
+        /* ONVIF SOAP 1.2 requires application/soap+xml; requiring it also
+         * blocks browser simple-request CSRF from a LAN page. */
+        build_response(c, 415u, "text/plain; charset=utf-8", NULL,
+                       "unsupported media type\n", 23u);
         return;
     }
     hs->stats.onvif_requests++;

@@ -404,6 +404,19 @@ grep -q 's:Fault' "$base/resp" || fail "DTD rejection did not return SOAP Fault"
 st=$(http_req POST /onvif/device_service '<broken><xml>')
 [ "$st" = "400" ] || fail "malformed XML returned $st"
 
+# ONVIF rejects browser simple-request CSRF (wrong/missing Content-Type).
+st=$(python3 -I - "$http_port" <<'PY'
+import socket, sys
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=5)
+s.sendall(b"POST /onvif/ptz_service HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+          b"Content-Type: text/plain\r\nContent-Length: 2\r\n\r\n{}")
+data = s.recv(4096).decode("latin1")
+s.close()
+print(data.split(" ")[1] if " " in data else "0")
+PY
+)
+[ "$st" = "415" ] || fail "ONVIF text/plain POST returned $st, expected 415"
+
 # HTTP error handling: 404, 405, and 501 for chunked Transfer-Encoding.
 st=$(http_req GET /unknown)
 [ "$st" = "404" ] || fail "unknown path returned $st"
@@ -507,6 +520,8 @@ st=$(http_req GET /metrics)
 [ "$st" = "200" ] || fail "/metrics overflowed on max config: $st"
 grep -q 'v380_camera_stream_up{camera="cam0' "$base/resp" ||
     fail "/metrics missing max-config camera"
+grep -qE '^v380_rtsp_pool_free_chunks [0-9]+$' "$base/resp" ||
+    fail "/metrics missing v380_rtsp_pool_free_chunks"
 grep -q 'v380_http_connections_rejected_total{reason="per_ip"}' "$base/resp" ||
     fail "/metrics missing HTTP rejection counter"
 

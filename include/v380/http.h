@@ -54,6 +54,7 @@ typedef struct {
     size_t head_len;
     size_t content_length;
     bool has_content_length;
+    bool soap_content_type; /* Content-Type is application/soap+xml */
 } v380_http_req;
 
 typedef struct {

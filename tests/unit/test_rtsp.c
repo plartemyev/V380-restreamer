@@ -1252,6 +1252,43 @@ static int udp_transport(void)
     return 0;
 }
 
+/* A failed UDP re-SETUP (for example when the UDP bind fails) clears set_up:
+ * the track must not claim sockets it no longer has. */
+static int udp_resetup_failure_clears_track(void)
+{
+    tclient *tc = &g_tc[0];
+    unsigned server_port = 0;
+    uint32_t slot;
+    uint32_t saved_bind;
+    struct sockaddr_in ca;
+    socklen_t calen = sizeof(ca);
+    char req[512];
+    server_start(true, false);
+    tc_open(tc);
+    setup_video_udp(tc, &server_port);
+    slot = active_slot();
+    CHECK(g_rs->clients[slot].track[V380_RTSP_TRACK_VIDEO].set_up);
+    CHECK(getsockname(tc->rtp, (struct sockaddr *)&ca, &calen) == 0);
+    /* An address that cannot be bound makes open_udp() fail. */
+    saved_bind = g_rs->bind_net;
+    g_rs->bind_net = htonl(0xc0000201u); /* 192.0.2.1, TEST-NET-1 */
+    (void)snprintf(
+        req, sizeof(req),
+        "SETUP rtsp://127.0.0.1:%u/cam/front/sd RTSP/1.0\r\nCSeq: 4\r\n"
+        "Session: %s\r\nTransport: RTP/AVP;unicast;client_port=%u-%u\r\n\r\n",
+        (unsigned)g_rs->port, tc->session, (unsigned)ntohs(ca.sin_port),
+        (unsigned)ntohs(ca.sin_port) + 1u);
+    CHECK(tc_request(tc, req) == 500);
+    g_rs->bind_net = saved_bind;
+    CHECK(!g_rs->clients[slot].track[V380_RTSP_TRACK_VIDEO].set_up);
+    CHECK(g_rs->clients[slot].track[V380_RTSP_TRACK_VIDEO].rtp_fd == -1);
+    teardown(tc, 5u);
+    tc_close(tc);
+    table_is_idle();
+    server_stop();
+    return 0;
+}
+
 /* PLAN.md section 11.3: a DESCRIBE waits for SPS/PPS, is answered as soon
  * as they arrive, and goes without sprop when the wait runs out. */
 static int describe_waits_for_params(void)
@@ -1519,9 +1556,16 @@ static int backpressure(void)
     build_au(false, false, 30u);
     publish();
     CHECK((c->track[V380_RTSP_TRACK_VIDEO].packets == queued) && (c->track[V380_RTSP_TRACK_VIDEO].dropped == 1u));
+    /* A dropped P-frame unkeys the track: the next keyframe restarts the
+     * stream and carries the cached SPS/PPS again. */
+    CHECK(!c->track[V380_RTSP_TRACK_VIDEO].keyed);
+    build_au(false, false, 30u);
+    publish(); /* gated: no keyframe yet, nothing sent */
+    CHECK(c->track[V380_RTSP_TRACK_VIDEO].packets == queued);
     build_au(false, true, 30u);
     publish();
-    CHECK(c->track[V380_RTSP_TRACK_VIDEO].packets == queued + 1u); /* a keyframe is still queued */
+    CHECK(c->track[V380_RTSP_TRACK_VIDEO].keyed);
+    CHECK(c->track[V380_RTSP_TRACK_VIDEO].packets == queued + 3u); /* SPS, PPS, IDR */
     /* Eleven seconds without draining: the client is disconnected. */
     c->queued_since_ms -= 8000u;
     build_au(false, false, 30u);
@@ -2013,6 +2057,39 @@ static int two_tracks_udp(void)
     CHECK((len == V380_RTCP_BYE_BYTES) && (datagram[1] == V380_RTCP_PT_BYE) &&
           (be32(datagram + 4) == tc->audio_ssrc));
     CHECK(tc_at_eof(tc));
+    tc_close(tc);
+    table_is_idle();
+    server_stop();
+    return 0;
+}
+
+/* A shared-pool shortage drops the frame and unkeys the track, but keeps the
+ * client session alive; the next keyframe after the pool recovers is sent. */
+static int pool_shortage_keeps_client(void)
+{
+    tclient *tc = &g_tc[0];
+    uint32_t slot;
+    size_t saved;
+    server_start(true, false);
+    tc_open(tc);
+    (void)play_tcp(tc, 0u, 1u);
+    slot = active_slot();
+    saved = g_rs->free_count;
+    CHECK(saved == V380_RTSP_POOL_CHUNKS);
+    g_rs->free_count = 0u; /* simulate other clients draining the pool */
+    build_au(true, true, 100u);
+    publish();
+    CHECK(g_rs->clients[slot].active);
+    CHECK(!g_rs->clients[slot].track[V380_RTSP_TRACK_VIDEO].keyed);
+    CHECK(g_rs->clients[slot].track[V380_RTSP_TRACK_VIDEO].dropped == 1u);
+    g_rs->free_count = saved;
+    build_au(true, true, 100u);
+    publish();
+    CHECK(g_rs->clients[slot].active);
+    CHECK(g_rs->clients[slot].track[V380_RTSP_TRACK_VIDEO].keyed);
+    tc_collect(tc);
+    CHECK(tc->len > 0u);
+    teardown(tc, 30u);
     tc_close(tc);
     table_is_idle();
     server_stop();
@@ -2580,8 +2657,10 @@ int main(void)
     RUN(two_clients);
     RUN(udp_transport);
     RUN(describe_waits_for_params);
+    RUN(udp_resetup_failure_clears_track);
     RUN(describe_pending_second_request);
     RUN(backpressure);
+    RUN(pool_shortage_keeps_client);
     RUN(chunk_rollover);
     RUN(chunk_rollover_udp);
     RUN(response_while_backlogged);

@@ -52,9 +52,10 @@ typedef enum {
 } flush_err;
 
 typedef enum {
-    V380_RTSP_ENQ_OK = 0, /* the whole access unit is queued */
-    V380_RTSP_ENQ_FULL,   /* queue or pool cannot hold it */
-    V380_RTSP_ENQ_BAD     /* not Annex-B, or a reservation was wrong */
+    V380_RTSP_ENQ_OK = 0,    /* the whole access unit is queued */
+    V380_RTSP_ENQ_FULL,      /* this client's video queue cannot hold it */
+    V380_RTSP_ENQ_NO_POOL,   /* the shared chunk pool cannot hold it */
+    V380_RTSP_ENQ_BAD        /* not Annex-B, or a reservation was wrong */
 } enq_err;
 
 typedef enum {
@@ -151,21 +152,27 @@ static void pool_give(v380_rtsp_server *rs, uint16_t idx)
     rs->free_count++;
 }
 
-/* True when the media queue can take wire_bytes without failing halfway:
- * enough ring slots and pool chunks for the worst case, in which every
- * chunk is left with less than one frame of slack. */
-static bool media_can_hold(const v380_rtsp_server *rs,
-                           const v380_rtsp_client *c, size_t wire_bytes)
+/* Reports whether the media queue can take wire_bytes without failing
+ * halfway: enough ring slots and pool chunks for the worst case, in which
+ * every chunk is left with less than one frame of slack. A shortage of the
+ * shared pool is reported separately from this client's own queue limit. */
+static enq_err media_can_hold(const v380_rtsp_server *rs,
+                              const v380_rtsp_client *c, size_t wire_bytes)
 {
     if (!V380_ASSERT(rs != NULL) || !V380_ASSERT(c != NULL) ||
         !V380_ASSERT(c->q_count <= V380_RTSP_QUEUE_CHUNKS)) {
-        return false;
+        return V380_RTSP_ENQ_BAD;
     }
     const size_t guaranteed =
         (size_t)V380_RTSP_CHUNK_SIZE - (size_t)V380_RTP_WIRE_MAX + 1u;
     size_t worst = (wire_bytes / guaranteed) + 2u;
-    return (((size_t)c->q_count + worst) <= (size_t)V380_RTSP_QUEUE_CHUNKS) &&
-           (rs->free_count >= worst);
+    if (((size_t)c->q_count + worst) > (size_t)V380_RTSP_QUEUE_CHUNKS) {
+        return V380_RTSP_ENQ_FULL;
+    }
+    if (rs->free_count < worst) {
+        return V380_RTSP_ENQ_NO_POOL;
+    }
+    return V380_RTSP_ENQ_OK;
 }
 
 /* Appends one interleaved frame (never larger than V380_RTP_WIRE_MAX). */
@@ -1192,8 +1199,9 @@ static enq_err enqueue_au(v380_rtsp_server *rs, v380_rtsp_client *c,
           !v380_util_size_add(need, prefix, &need)))) {
         return V380_RTSP_ENQ_BAD;
     }
-    if (!media_can_hold(rs, c, need)) {
-        return V380_RTSP_ENQ_FULL;
+    enq_err hold = media_can_hold(rs, c, need);
+    if (hold != V380_RTSP_ENQ_OK) {
+        return hold;
     }
     uint32_t before = t->seq;
     v380_rtp_stream s = {t->ssrc, t->seq, ts, t->rtp_channel};
@@ -1215,6 +1223,22 @@ static enq_err enqueue_au(v380_rtsp_server *rs, v380_rtsp_client *c,
     return V380_RTSP_ENQ_OK;
 }
 
+/* Drops one video unit for a client: the track restarts at the next
+ * keyframe because the dropped unit broke the decodable sequence. */
+static void drop_video_unit(v380_rtsp_server *rs, v380_rtsp_client *c,
+                            v380_rtsp_track *t)
+{
+    if (!V380_ASSERT(rs != NULL) || !V380_ASSERT(c != NULL) ||
+        !V380_ASSERT(t != NULL) ||
+        !V380_ASSERT(c->camera < V380_CONFIG_MAX_CAMERAS) ||
+        !V380_ASSERT(c->quality < V380_STREAM_COUNT)) {
+        return;
+    }
+    t->keyed = false;
+    t->dropped++;
+    rs->stream_stats[c->camera][c->quality].video_dropped++;
+}
+
 static void send_au(v380_rtsp_server *rs, uint32_t idx, v380_loop *loop,
                     const uint8_t *au, size_t len, const v380_h264_info *info,
                     bool key, uint32_t ts, uint64_t now)
@@ -1232,8 +1256,7 @@ static void send_au(v380_rtsp_server *rs, uint32_t idx, v380_loop *loop,
     uint64_t age = (c->q_bytes > 0u) ? (now - c->queued_since_ms) : 0u;
     v380_rtsp_qdec dec = v380_rtsp_queue_decision(age, key);
     if (dec == V380_RTSP_Q_DROP) {
-        t->dropped++;
-        rs->stream_stats[c->camera][c->quality].video_dropped++;
+        drop_video_unit(rs, c, t);
         return;
     }
     if (dec == V380_RTSP_Q_SLOW) {
@@ -1249,9 +1272,10 @@ static void send_au(v380_rtsp_server *rs, uint32_t idx, v380_loop *loop,
         flush(rs, idx, loop);
         return;
     }
-    if (!key) {
-        t->dropped++; /* no room for a non-keyframe: lose it, not the client */
-        rs->stream_stats[c->camera][c->quality].video_dropped++;
+    if ((rc == V380_RTSP_ENQ_NO_POOL) || !key) {
+        /* Pool pressure or a non-keyframe on a full queue loses the unit,
+         * never the client: its session resumes at the next keyframe. */
+        drop_video_unit(rs, c, t);
         return;
     }
     rs->stats.slow_clients++;
@@ -2017,6 +2041,7 @@ static bool setup_transport(v380_rtsp_server *rs, uint32_t id, v380_loop *loop,
         return true;
     }
     if (!open_udp(rs, id, loop, tr, t)) {
+        t->set_up = false; /* close_track_udp released any previous pair */
         v380_log(V380_LOG_WARN, V380_RTSP_COMPONENT, "udp_setup_failed",
                  "client=%u peer=%s", id, c->peer_ip);
         respond_simple(rs, id, loop, req, 500, "Internal Server Error");

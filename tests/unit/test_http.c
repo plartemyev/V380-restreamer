@@ -111,6 +111,26 @@ static int head_parser_cases(void)
     static const char bad_nul[] = "GET /healthz\0 HTTP/1.1\r\n\r\n";
     CHECK(v380_http_parse_head(bad_nul, sizeof(bad_nul) - 1u, &r) ==
           V380_HTTP_PARSE_BAD);
+
+    static const char soap_post[] =
+        "POST /onvif/ptz_service HTTP/1.1\r\nHost: a\r\n"
+        "Content-Type: Application/SOAP+XML; charset=utf-8\r\n"
+        "Content-Length: 4\r\n\r\n";
+    CHECK(v380_http_parse_head(soap_post, strlen(soap_post), &r) ==
+          V380_HTTP_PARSE_OK);
+    CHECK(r.soap_content_type);
+    static const char plain_post[] =
+        "POST /onvif/ptz_service HTTP/1.1\r\nHost: a\r\n"
+        "Content-Type: text/plain\r\nContent-Length: 4\r\n\r\n";
+    CHECK(v380_http_parse_head(plain_post, strlen(plain_post), &r) ==
+          V380_HTTP_PARSE_OK);
+    CHECK(!r.soap_content_type);
+    static const char xml_post[] =
+        "POST /onvif/device_service HTTP/1.1\r\nHost: a\r\n"
+        "Content-Type: text/xml\r\nContent-Length: 4\r\n\r\n";
+    CHECK(v380_http_parse_head(xml_post, strlen(xml_post), &r) ==
+          V380_HTTP_PARSE_OK);
+    CHECK(!r.soap_content_type);
     return 0;
 }
 
@@ -204,9 +224,21 @@ static int loopback_endpoints(void)
         "<tptz:Velocity><tt:PanTilt x=\"0\" y=\"-0.8\"/></tptz:Velocity>"
         "</tptz:ContinuousMove></s:Body></s:Envelope>";
     char post[1024];
+    /* A browser simple-request CSRF (text/plain or no Content-Type) is
+     * rejected before the SOAP dispatcher runs. */
+    CHECK(http_exchange("POST /onvif/ptz_service HTTP/1.1\r\n"
+                        "Host: 127.0.0.1\r\nContent-Length: 0\r\n\r\n",
+                        resp, sizeof(resp)) == 415);
+    CHECK(g_ptz_calls == 0u);
+    CHECK(http_exchange("POST /onvif/ptz_service HTTP/1.1\r\n"
+                        "Host: 127.0.0.1\r\nContent-Type: text/plain\r\n"
+                        "Content-Length: 0\r\n\r\n",
+                        resp, sizeof(resp)) == 415);
+    CHECK(g_ptz_calls == 0u);
     (void)snprintf(
         post, sizeof(post),
         "POST /onvif/ptz_service HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+        "Content-Type: application/soap+xml; charset=utf-8\r\n"
         "Content-Length: %zu\r\n\r\n%s",
         strlen(soap), soap);
     CHECK(http_exchange(post, resp, sizeof(resp)) == 200);

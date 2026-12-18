@@ -120,8 +120,11 @@ static void v380_loop_restore_mask(v380_loop *l)
 
 /* Drains at most a bounded number of queued signal records per wake so the
  * loop stays statically bounded (rule 2); leftovers are picked up next time
- * the signalfd becomes readable. The first signal is kept as the reason for
- * the shutdown; later records in the same burst do not overwrite it. */
+ * the signalfd becomes readable. The loop stops on every tracked signal:
+ * SIGHUP returns to main for an in-process reload, termination signals end
+ * the service. A termination signal in the same burst wins over SIGHUP, so
+ * shutdown is never mistaken for a reload; the first termination signal is
+ * kept as the reason. */
 static void v380_loop_drain_signals(v380_loop *l)
 {
     if (!V380_ASSERT(l != NULL) || !V380_ASSERT(l->sigfd >= 0)) {
@@ -133,10 +136,18 @@ static void v380_loop_drain_signals(v380_loop *l)
         if (r != (ssize_t)sizeof(si)) {
             return; /* EAGAIN, partial record, or error: stop draining */
         }
-        if (l->last_signal == 0) {
-            l->last_signal = (int)si.ssi_signo;
+        int signo = (int)si.ssi_signo;
+        if (signo == SIGHUP) {
+            if (!l->stop) {
+                l->last_signal = SIGHUP;
+                l->stop = true;
+            }
+        } else {
+            if (!l->stop || (l->last_signal == SIGHUP)) {
+                l->last_signal = signo;
+            }
+            l->stop = true;
         }
-        l->stop = true;
     }
 }
 

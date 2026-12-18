@@ -76,7 +76,8 @@ sudo -u v380 v380-restreamer --config /etc/v380-restreamer/v380.conf --check
 
 The example `bind` is loopback `127.0.0.1`. For viewers on other hosts, set
 `bind` to the RTSP LAN/VPN address and optionally `http_bind` to a different
-HTTP/ONVIF address; both must be IPv4 literals.
+HTTP/ONVIF address; both accept IPv4 or IPv6 literals, and `::` listens
+dual-stack.
 
 To require authentication for RTSP and HTTP/ONVIF, create a shared auth
 password file and add `auth_user` (optional, default `v380`) and
@@ -108,7 +109,7 @@ The installed unit (`/usr/lib/systemd/system/v380-restreamer.service`) runs as
 `PrivateDevices`, `PrivateUsers`, `ProtectSystem=strict`, `ProtectHome`,
 `ProtectKernelTunables`, `ProtectKernelModules`, `ProtectKernelLogs`,
 `ProtectControlGroups`, `ProtectClock`, `ProtectHostname`,
-`ProtectProc=invisible`, `RestrictAddressFamilies=AF_INET`,
+`ProtectProc=invisible`, `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`,
 `RestrictNamespaces`, `RestrictRealtime`, `RestrictSUIDSGID`,
 `LockPersonality`, `MemoryDenyWriteExecute`, `SystemCallArchitectures=native`,
 `SystemCallFilter=@system-service`, and `UMask=0077`.
@@ -129,12 +130,18 @@ systemd-analyze verify /usr/lib/systemd/system/v380-restreamer.service
 systemd-analyze security v380-restreamer.service
 ```
 
+The unit uses `Type=notify` with `WatchdogSec=30s`: the service sends
+`READY=1` once its listeners are up and pings the systemd watchdog from its
+event loop; systemd restarts it if the loop stops responding.
+
 ### Reloading configuration
 
-In v1, `SIGHUP` performs the same graceful shutdown as `SIGTERM` (exit 0).
-Because the systemd unit sets `Restart=always`, `systemctl restart` (or sending
-`SIGHUP`) cleanly restarts the process with the updated configuration. Always
-run `--check` before restarting.
+`systemctl reload v380-restreamer` (or `kill -HUP`) reloads the configuration
+in place. The new file is parsed and validated first; an invalid file is
+logged as `reload_failed` and the running configuration stays active. A valid
+file restarts the listeners and camera sessions with the new settings, so RTSP
+clients see a short interruption; run `--check` before reloading to catch
+mistakes.
 
 ## 4. Network and firewall
 
@@ -142,11 +149,11 @@ Version 1 has **no TLS**; authentication is optional RFC 2617 MD5 Digest
 (shared `auth_user`/`auth_password_file` credentials for RTSP and HTTP/ONVIF).
 Without `auth_password_file` both services are unauthenticated. The default
 `bind` is `127.0.0.1`; set `bind` (RTSP) and optionally `http_bind`
-(HTTP/ONVIF, default `bind`) to your LAN or WireGuard IPv4 address, enable
-Digest auth when clients support it, and restrict access with your firewall.
-HTTP requests must use the listener's literal IPv4 address (or `localhost`
-on loopback) in the `Host` header; DNS names are not accepted by the
-DNS-rebinding guard.
+(HTTP/ONVIF, default `bind`) to your LAN or WireGuard IPv4 or IPv6 address
+(`::` serves both families), enable Digest auth when clients support it, and
+restrict access with your firewall. HTTP requests must use the listener's
+literal address (bracketed for IPv6) or `localhost` on loopback in the `Host`
+header; DNS names are not accepted by the DNS-rebinding guard.
 
 - **Outbound (service -> cameras)**: TCP `8800` (or per-camera `port`) to the
   configured camera IPv4 addresses only. Cameras should be on an isolated VLAN
@@ -179,7 +186,7 @@ When `auth_password_file` is set, every HTTP endpoint below (including
     not appear on a camera whose clock the service can use; `-c:v copy` or
     `-fps_mode vfr` avoid it in any case.
 - **ONVIF**: point your NVR at `http://<host>:<http_port>/onvif/device_service`
-  using the configured IPv4 literal (or `localhost` locally); when
+  using the configured literal address (bracketed for IPv6, or `localhost` locally); when
   `auth_password_file` is set supply the Digest credentials configured as
   `auth_user`/`auth_password_file`. `GetProfiles` and `GetStreamUri` advertise
   one profile per configured camera quality (`<name>_sd`, `<name>_hd`),

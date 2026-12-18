@@ -38,6 +38,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #define V380_CAM_COMPONENT "camera"
 /* Jitter window for every backoff delay: 80%..120% of the base value. */
@@ -238,6 +239,40 @@ static void free_frame_pipeline(v380_camera_stream *st)
     (void)memset(&st->parser, 0, sizeof(st->parser));
 }
 
+/* Seeds the per-camera xorshift state once at startup from the wall clock,
+ * process id and camera index; never zero (the all-zero state is a fixed
+ * point of xorshift). */
+static uint64_t seed_jitter(uint32_t index)
+{
+    struct timespec ts;
+    uint64_t base = 0x9e3779b97f4a7c15ULL;
+    if (clock_gettime(CLOCK_REALTIME, &ts) == 0) {
+        uint64_t sec = (uint64_t)(unsigned int)ts.tv_sec;
+        uint64_t nsec = (uint64_t)(unsigned int)ts.tv_nsec;
+        base ^= (sec << 32u) ^ nsec;
+    }
+    if (!V380_ASSERT(base != 0u)) {
+        return 0x9e3779b97f4a7c15ULL;
+    }
+    uint64_t pid = (uint64_t)(unsigned int)getpid();
+    uint64_t cam_index = (uint64_t)index;
+    uint64_t seed = base ^ (pid << 16u) ^ (cam_index * 0xbf58476d1ce4e5b9ULL);
+    return (seed != 0u) ? seed : 0x9e3779b97f4a7c15ULL;
+}
+
+static uint64_t jitter_next(v380_camera *cam)
+{
+    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(cam->jitter_state != 0u)) {
+        return 0u;
+    }
+    uint64_t x = cam->jitter_state;
+    x ^= x >> 12u;
+    x ^= x << 25u;
+    x ^= x >> 27u;
+    cam->jitter_state = x;
+    return x * 0x2545f4914f6cdd1dULL;
+}
+
 int v380_camera_init(v380_camera *cam, const v380_camera_config *cfg,
                      uint32_t index, bool on_demand)
 {
@@ -250,6 +285,7 @@ int v380_camera_init(v380_camera *cam, const v380_camera_config *cfg,
     cam->index = index;
     cam->ptz_timer = -1;
     cam->ptz_stream = -1;
+    cam->jitter_state = seed_jitter(index);
     v380_ptz_queue_init(&cam->ptz);
     for (size_t qi = 0; qi < V380_STREAM_COUNT; qi++) {
         v380_camera_stream *st = &cam->streams[qi];
@@ -299,16 +335,19 @@ uint32_t v380_camera_backoff_base_ms(uint32_t failures)
     return (base > V380_CAM_BACKOFF_MAX_MS) ? V380_CAM_BACKOFF_MAX_MS : base;
 }
 
-/* Applies +/-20% jitter to a base delay; falls back to the unjittered base
- * when the RNG fails so the backoff stays bounded either way. */
-static uint32_t jitter_delay(uint32_t base_ms)
+/* Applies +/-20% jitter to a base delay from the camera's xorshift PRNG.
+ * The jitter has no security role, so it does not consume the CSPRNG and
+ * has no RNG-failure path; the result stays inside 80..120% of the base. */
+static uint32_t jitter_delay(v380_camera *cam, uint32_t base_ms)
 {
-    uint32_t pct = 100u;
-    if (v380_crypto_rand_below(V380_CAM_JITTER_SPAN, &pct) == V380_CRYPTO_OK) {
-        pct += V380_CAM_JITTER_LO;
+    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(base_ms > 0u)) {
+        return base_ms;
     }
+    uint32_t pct =
+        V380_CAM_JITTER_LO +
+        (uint32_t)(jitter_next(cam) % (uint64_t)V380_CAM_JITTER_SPAN);
     uint32_t delay = (base_ms / 100u) * pct;
-    return (delay > 0) ? delay : base_ms;
+    return (delay > 0u) ? delay : base_ms;
 }
 
 /* Closes the control channel and cancels its heartbeat timer. Every session
@@ -541,7 +580,8 @@ static void enter_backoff(v380_camera *cam, v380_camera_stream *st,
     detach_ptz_stream(cam, st, loop);
     st->failures++;
     st->stats.reconnects++;
-    uint32_t delay = jitter_delay(v380_camera_backoff_base_ms(st->failures));
+    uint32_t delay =
+        jitter_delay(cam, v380_camera_backoff_base_ms(st->failures));
     close_socket(cam, st, loop);
     wipe_session_secrets(st);
     st->state = V380_CAM_BACKOFF;
@@ -575,7 +615,7 @@ static void enter_auth_reject(v380_camera *cam, v380_camera_stream *st,
         st->stats.auth_fail_device++;
     }
     uint64_t now = monotonic_ms();
-    uint32_t delay = jitter_delay(V380_CAM_AUTH_REJECT_BACKOFF_MS);
+    uint32_t delay = jitter_delay(cam, V380_CAM_AUTH_REJECT_BACKOFF_MS);
     close_socket(cam, st, loop);
     wipe_session_secrets(st);
     st->failures = 0;

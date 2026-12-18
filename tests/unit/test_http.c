@@ -146,6 +146,25 @@ static int head_parser_cases(void)
         "Authorization: Digest y\r\n\r\n";
     CHECK(v380_http_parse_head(dup_auth, strlen(dup_auth), &r) ==
           V380_HTTP_PARSE_BAD);
+    static const char v6_host[] =
+        "GET /healthz HTTP/1.1\r\nHost: [2001:db8::1]:8080\r\n\r\n";
+    CHECK(v380_http_parse_head(v6_host, strlen(v6_host), &r) ==
+          V380_HTTP_PARSE_OK);
+    CHECK(strcmp(r.host, "2001:db8::1") == 0);
+    static const char v6_loop[] =
+        "GET /healthz HTTP/1.1\r\nHost: [::1]\r\n\r\n";
+    CHECK(v380_http_parse_head(v6_loop, strlen(v6_loop), &r) ==
+          V380_HTTP_PARSE_OK);
+    CHECK(strcmp(r.host, "::1") == 0);
+    static const char v6_bad[] = "GET /healthz HTTP/1.1\r\nHost: [::1\r\n\r\n";
+    CHECK(v380_http_parse_head(v6_bad, strlen(v6_bad), &r) ==
+          V380_HTTP_PARSE_OK);
+    CHECK(r.host[0] == '\0');
+    static const char v6_junk[] =
+        "GET /healthz HTTP/1.1\r\nHost: [::1]junk\r\n\r\n";
+    CHECK(v380_http_parse_head(v6_junk, strlen(v6_junk), &r) ==
+          V380_HTTP_PARSE_OK);
+    CHECK(r.host[0] == '\0');
     return 0;
 }
 
@@ -237,8 +256,8 @@ static int loopback_endpoints(void)
     v380_server_config scfg;
     (void)memset(&scfg, 0, sizeof(scfg));
     /* The HTTP listener must use http_bind, not the RTSP bind address. */
-    scfg.bind_net = htonl(0xc0000201u); /* 192.0.2.1, unbindable TEST-NET-1 */
-    scfg.http_bind_net = htonl(INADDR_LOOPBACK);
+    CHECK(v380_net_ip_parse("192.0.2.1", 9u, &scfg.bind_addr));
+    CHECK(v380_net_ip_parse("127.0.0.1", 9u, &scfg.http_bind_addr));
     scfg.http_port = 0u;
     scfg.rtsp_port = 8554u;
     (void)snprintf(scfg.bind, sizeof(scfg.bind), "192.0.2.1");
@@ -406,8 +425,8 @@ static int http_digest_auth(void)
 {
     v380_server_config scfg;
     (void)memset(&scfg, 0, sizeof(scfg));
-    scfg.bind_net = htonl(INADDR_LOOPBACK);
-    scfg.http_bind_net = htonl(INADDR_LOOPBACK);
+    CHECK(v380_net_ip_parse("127.0.0.1", 9u, &scfg.bind_addr));
+    CHECK(v380_net_ip_parse("127.0.0.1", 9u, &scfg.http_bind_addr));
     scfg.http_port = 0u;
     scfg.rtsp_port = 8554u;
     (void)snprintf(scfg.bind, sizeof(scfg.bind), "127.0.0.1");
@@ -484,8 +503,8 @@ static int early_error_drains_input(void)
 {
     v380_server_config scfg;
     (void)memset(&scfg, 0, sizeof(scfg));
-    scfg.bind_net = htonl(INADDR_LOOPBACK);
-    scfg.http_bind_net = htonl(INADDR_LOOPBACK);
+    CHECK(v380_net_ip_parse("127.0.0.1", 9u, &scfg.bind_addr));
+    CHECK(v380_net_ip_parse("127.0.0.1", 9u, &scfg.http_bind_addr));
     scfg.http_port = 0u;
     scfg.rtsp_port = 8554u;
     (void)snprintf(scfg.bind, sizeof(scfg.bind), "127.0.0.1");

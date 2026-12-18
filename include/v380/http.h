@@ -69,9 +69,10 @@ typedef struct {
     int fd;
     int watch;
     int timer;
-    struct sockaddr_in peer;
-    char peer_ip[INET_ADDRSTRLEN];
-    char local_ip[INET_ADDRSTRLEN];
+    v380_ip_addr peer_addr;
+    v380_ip_addr local_addr;
+    char peer_ip[V380_IP_STR_MAX];
+    char local_ip[V380_IP_STR_MAX];
     size_t rx_len;
     size_t drain_bytes;
     size_t tx_off;
@@ -111,7 +112,7 @@ typedef struct {
                                                        size_t len,
                                                        v380_http_req *out);
 
-/* Binds the HTTP/1.1 listener on cfg->http_bind_net:cfg->http_port and
+/* Binds the HTTP/1.1 listener on cfg->http_bind_addr:cfg->http_port and
  * allocates the 32-slot client table (startup allocation, rule 3). Returns 0
  * or a negative errno; leaves nothing allocated on failure. */
 [[nodiscard]] int v380_http_init(v380_http_server *hs, v380_loop *loop,

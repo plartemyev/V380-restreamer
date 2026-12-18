@@ -444,7 +444,7 @@ static bool authority_plain(v380_rtsp_span a)
         char c = a.s[i];
         if (((c >= '0') && (c <= '9')) || ((c >= 'A') && (c <= 'Z')) ||
             ((c >= 'a') && (c <= 'z')) || (c == '.') || (c == '-') ||
-            (c == ':')) {
+            (c == ':') || (c == '[') || (c == ']')) {
             continue;
         }
         return false;

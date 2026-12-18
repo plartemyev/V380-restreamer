@@ -22,9 +22,10 @@
 typedef struct {
     const char *name; /* camera name; config limits it to 64 bytes */
     v380_stream_kind quality;
-    const char *address;         /* server IPv4 dotted quad for o= and c= */
+    const char *address;         /* server IPv4 or IPv6 literal for o= and c= */
     const v380_h264_cache *h264; /* NULL or invalid: no sprop */
     bool audio;                  /* append the PCMA track (trackID=1) */
+    bool ipv6;                   /* address is IPv6 (IN IP6) */
 } v380_sdp_input;
 
 /* Writes the NUL-terminated description into out; false when it does not

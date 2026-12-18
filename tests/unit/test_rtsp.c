@@ -119,7 +119,7 @@ static void server_start_full(bool with_params, bool audio,
     CHECKV(g_loop != NULL);
     g_rs = &g_server;
     (void)memset(&srv, 0, sizeof(srv));
-    srv.bind_net = htonl(INADDR_LOOPBACK);
+    CHECKV(v380_net_ip_parse("127.0.0.1", 9u, &srv.bind_addr));
     srv.rtsp_port = 0u; /* ephemeral listener port */
     if (auth_pass != NULL) {
         (void)snprintf(srv.auth_user, sizeof(srv.auth_user), "%s", auth_user);
@@ -1273,7 +1273,7 @@ static int udp_resetup_failure_clears_track(void)
     tclient *tc = &g_tc[0];
     unsigned server_port = 0;
     uint32_t slot;
-    uint32_t saved_bind;
+    v380_ip_addr saved_bind;
     struct sockaddr_in ca;
     socklen_t calen = sizeof(ca);
     char req[512];
@@ -1284,8 +1284,8 @@ static int udp_resetup_failure_clears_track(void)
     CHECK(g_rs->clients[slot].track[V380_RTSP_TRACK_VIDEO].set_up);
     CHECK(getsockname(tc->rtp, (struct sockaddr *)&ca, &calen) == 0);
     /* An address that cannot be bound makes open_udp() fail. */
-    saved_bind = g_rs->bind_net;
-    g_rs->bind_net = htonl(0xc0000201u); /* 192.0.2.1, TEST-NET-1 */
+    saved_bind = g_rs->bind_addr;
+    CHECK(v380_net_ip_parse("192.0.2.1", 9u, &g_rs->bind_addr));
     (void)snprintf(
         req, sizeof(req),
         "SETUP rtsp://127.0.0.1:%u/cam/front/sd RTSP/1.0\r\nCSeq: 4\r\n"
@@ -1293,7 +1293,7 @@ static int udp_resetup_failure_clears_track(void)
         (unsigned)g_rs->port, tc->session, (unsigned)ntohs(ca.sin_port),
         (unsigned)ntohs(ca.sin_port) + 1u);
     CHECK(tc_request(tc, req) == 500);
-    g_rs->bind_net = saved_bind;
+    g_rs->bind_addr = saved_bind;
     CHECK(!g_rs->clients[slot].track[V380_RTSP_TRACK_VIDEO].set_up);
     CHECK(g_rs->clients[slot].track[V380_RTSP_TRACK_VIDEO].rtp_fd == -1);
     teardown(tc, 5u);

@@ -257,6 +257,30 @@ static bool parse_ipv4_span(const char *s, size_t n, uint32_t *net_out,
     return true;
 }
 
+/* Parses an IPv4 or IPv6 literal for a listener address. The original text
+ * is kept (bounded by str_cap) for logs and the startup summary. */
+static bool parse_ip_span(const char *s, size_t n, v380_ip_addr *addr_out,
+                          char *str_out, size_t str_cap)
+{
+    if (!V380_ASSERT(s != NULL) || !V380_ASSERT(addr_out != NULL) ||
+        !V380_ASSERT((str_out == NULL) || (str_cap > 0))) {
+        return false;
+    }
+    if ((str_out != NULL) && (str_cap <= n)) {
+        return false; /* fail closed rather than silently omit the text */
+    }
+    v380_ip_addr addr;
+    if (!v380_net_ip_parse(s, n, &addr)) {
+        return false;
+    }
+    *addr_out = addr;
+    if (str_out != NULL) {
+        (void)memcpy(str_out, s, n);
+        str_out[n] = '\0';
+    }
+    return true;
+}
+
 static bool valid_camera_name(const char *s, size_t n)
 {
     if (!V380_ASSERT(s != NULL) || !V380_ASSERT(n > 0)) {
@@ -547,11 +571,11 @@ static v380_config_err apply_server_addr(parser_ctx *p, v380_server_config *srv,
         return rc;
     }
     char *dst = http ? srv->http_bind : srv->bind;
-    uint32_t *net = http ? &srv->http_bind_net : &srv->bind_net;
+    v380_ip_addr *addr = http ? &srv->http_bind_addr : &srv->bind_addr;
     size_t cap = http ? sizeof(srv->http_bind) : sizeof(srv->bind);
-    if (!parse_ipv4_span(val, vlen, net, dst, cap)) {
+    if (!parse_ip_span(val, vlen, addr, dst, cap)) {
         char msg[V380_CONFIG_MSG_MAX];
-        (void)snprintf(msg, sizeof(msg), "%.*s must be an IPv4 literal",
+        (void)snprintf(msg, sizeof(msg), "%.*s must be an IPv4 or IPv6 literal",
                        (int)klen, key);
         set_err(p, line, msg);
         return V380_CONFIG_E_VALUE;
@@ -1205,7 +1229,7 @@ static v380_config_err validate_config(parser_ctx *p)
     if (!p->set_http_bind) {
         (void)memcpy(p->cfg->server.http_bind, p->cfg->server.bind,
                      sizeof(p->cfg->server.http_bind));
-        p->cfg->server.http_bind_net = p->cfg->server.bind_net;
+        p->cfg->server.http_bind_addr = p->cfg->server.bind_addr;
     }
     if (p->cfg->server.auth_password_file[0] != '\0') {
         if (p->cfg->server.auth_user[0] == '\0') {
@@ -1243,10 +1267,10 @@ static void init_defaults(v380_config *cfg)
     }
     (void)memcpy(cfg->server.bind, V380_CONFIG_DEFAULT_BIND,
                  sizeof(V380_CONFIG_DEFAULT_BIND));
-    cfg->server.bind_net = htonl(INADDR_LOOPBACK);
+    v380_net_ipv4(htonl(INADDR_LOOPBACK), &cfg->server.bind_addr);
     (void)memcpy(cfg->server.http_bind, V380_CONFIG_DEFAULT_BIND,
                  sizeof(V380_CONFIG_DEFAULT_BIND));
-    cfg->server.http_bind_net = htonl(INADDR_LOOPBACK);
+    v380_net_ipv4(htonl(INADDR_LOOPBACK), &cfg->server.http_bind_addr);
     cfg->server.rtsp_port = 8554;
     cfg->server.http_port = 8080;
     cfg->server.log_level = V380_LOG_INFO;

@@ -82,22 +82,24 @@ bool v380_sdp_build(const v380_sdp_input *in, char *out, size_t cap,
     if (!build_fmtp(in->h264, fmtp, sizeof(fmtp), &fmtp_len)) {
         return false;
     }
-    int n = snprintf(out, cap,
-                     "v=0\r\n"
-                     "o=- 0 0 IN IP4 %s\r\n"
-                     "s=%s %s\r\n"
-                     "c=IN IP4 %s\r\n"
-                     "t=0 0\r\n"
-                     "a=control:*\r\n"
-                     "a=range:npt=0-\r\n"
-                     "m=video 0 RTP/AVP %u\r\n"
-                     "a=rtpmap:%u H264/90000\r\n"
-                     "%.*s"
-                     "a=control:trackID=0\r\n"
-                     "%s",
-                     in->address, in->name, v380_stream_name(in->quality),
-                     in->address, V380_RTP_PT_H264, V380_RTP_PT_H264,
-                     (int)fmtp_len, fmtp, in->audio ? v380_sdp_audio : "");
+    const char *family = in->ipv6 ? "IP6" : "IP4";
+    int n =
+        snprintf(out, cap,
+                 "v=0\r\n"
+                 "o=- 0 0 IN %s %s\r\n"
+                 "s=%s %s\r\n"
+                 "c=IN %s %s\r\n"
+                 "t=0 0\r\n"
+                 "a=control:*\r\n"
+                 "a=range:npt=0-\r\n"
+                 "m=video 0 RTP/AVP %u\r\n"
+                 "a=rtpmap:%u H264/90000\r\n"
+                 "%.*s"
+                 "a=control:trackID=0\r\n"
+                 "%s",
+                 family, in->address, in->name, v380_stream_name(in->quality),
+                 family, in->address, V380_RTP_PT_H264, V380_RTP_PT_H264,
+                 (int)fmtp_len, fmtp, in->audio ? v380_sdp_audio : "");
     if (!V380_ASSERT((n >= 0) && ((size_t)n < cap))) {
         return false;
     }

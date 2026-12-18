@@ -8,8 +8,60 @@
 #ifndef V380_NET_H
 #define V380_NET_H
 
+#include <netinet/in.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/socket.h>
+
+/* Largest formatted IPv4/IPv6 literal including the NUL. */
+#define V380_IP_STR_MAX INET6_ADDRSTRLEN
+
+/* A parsed IPv4 or IPv6 address in network byte order. IPv4-mapped IPv6
+ * addresses from accepted sockets are normalized to AF_INET so peer
+ * comparison, URL formatting and SDP c= lines agree across dual-stack
+ * listeners. family is AF_INET or AF_INET6 (0 when unset). */
+typedef struct {
+    uint8_t family;
+    uint8_t bytes[16];
+} v380_ip_addr;
+
+/* Stores an IPv4 address given in network byte order in out. */
+void v380_net_ipv4(uint32_t net, v380_ip_addr *out);
+
+/* Parses an IPv4 or IPv6 literal (no brackets, no zone id). Returns false
+ * on invalid input. */
+[[nodiscard]] bool v380_net_ip_parse(const char *s, size_t n,
+                                     v380_ip_addr *out);
+
+/* Formats the literal without brackets; false when out is too small. */
+[[nodiscard]] bool v380_net_ip_format(const v380_ip_addr *ip, char *out,
+                                      size_t cap);
+
+/* Compares two normalized addresses (family and bytes). */
+[[nodiscard]] bool v380_net_ip_equal(const v380_ip_addr *a,
+                                     const v380_ip_addr *b);
+
+/* True for 127.0.0.0/8 and ::1. */
+[[nodiscard]] bool v380_net_ip_is_loopback(const v380_ip_addr *ip);
+
+/* True for 0.0.0.0 and ::. */
+[[nodiscard]] bool v380_net_ip_is_any(const v380_ip_addr *ip);
+
+/* Fills out with the socket address for ip:port and returns its length, or
+ * 0 for an invalid address. */
+[[nodiscard]] socklen_t v380_net_to_sockaddr(const v380_ip_addr *ip,
+                                             uint16_t port,
+                                             struct sockaddr_storage *out);
+
+/* Normalizes an accepted or received socket address into out. */
+[[nodiscard]] bool v380_net_from_sockaddr(const struct sockaddr *sa,
+                                          socklen_t len, v380_ip_addr *out);
+
+/* Length of a sockaddr_storage-backed address (0 for unknown families). */
+[[nodiscard]] socklen_t v380_net_sockaddr_len(const struct sockaddr *sa);
+
+/* Port of a sockaddr_storage-backed address, in host byte order. */
+[[nodiscard]] uint16_t v380_net_sockaddr_port(const struct sockaddr *sa);
 
 typedef enum {
     V380_NET_OK = 0,

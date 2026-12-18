@@ -126,8 +126,8 @@ typedef struct {
     uint64_t packets;    /* RTP packets queued (sender report) */
     uint64_t octets;     /* media bytes queued (sender report) */
     uint64_t dropped;    /* media units dropped at this track */
-    struct sockaddr_in peer;      /* UDP RTP target */
-    struct sockaddr_in rtcp_peer; /* UDP RTCP target */
+    struct sockaddr_storage peer;      /* UDP RTP target */
+    struct sockaddr_storage rtcp_peer; /* UDP RTCP target */
     uint32_t ssrc;    /* RTP identity; random per session and track */
     uint32_t seq;     /* sequence number of the next packet */
     int rtp_fd;       /* UDP RTP socket (send only), or -1 */
@@ -189,14 +189,14 @@ typedef struct {
      * frame boundary and are usually not full. */
     uint32_t q_used_ring[V380_RTSP_QUEUE_CHUNKS];
     /* Addresses. */
-    struct sockaddr_in peer; /* control peer */
+    v380_ip_addr peer_addr; /* normalized control peer address */
     /* Video send queue: ring of pool chunks holding whole interleaved
      * frames; only the newest chunk is open for appends (q_used), and
      * q_used_ring records every chunk's fill level. */
     uint16_t q_chunks[V380_RTSP_QUEUE_CHUNKS];
     /* Bytes. */
-    char peer_ip[INET_ADDRSTRLEN];
-    char local_ip[INET_ADDRSTRLEN]; /* server side of the connection */
+    char peer_ip[V380_IP_STR_MAX];
+    char local_ip[V380_IP_STR_MAX]; /* server side of the connection */
     char session[V380_RTSP_SESSION_ID_LEN + 1];
     char sdp_base[V380_RTSP_URL_MAX]; /* Content-Base of that DESCRIBE */
     bool active;
@@ -204,6 +204,7 @@ typedef struct {
     bool wait_sdp; /* a DESCRIBE waits for SPS/PPS (PLAN.md 11.3) */
     bool sdp_has_cseq;
     bool want_out; /* current EPOLLOUT interest */
+    bool local_v6; /* local side of the connection is IPv6 */
     /* Buffers. */
     uint8_t ctrl[V380_RTSP_CTRL_MAX]; /* responses waiting for the socket */
     uint8_t rx[V380_RTSP_RX_SIZE];    /* request heads, interleaved frames */
@@ -237,7 +238,7 @@ typedef struct {
     size_t cam_count;
     int lfd;           /* listener */
     int lwatch;        /* listener watcher slot, or -1 */
-    uint32_t bind_net; /* UDP sockets bind the same address */
+    v380_ip_addr bind_addr; /* UDP sockets bind the same address */
     uint16_t port;     /* listening port */
     /* Chunk pool behind the media queues (a free list of indices). */
     uint8_t *pool; /* V380_RTSP_POOL_CHUNKS x V380_RTSP_CHUNK_SIZE */
@@ -333,7 +334,7 @@ v380_rtsp_qdec v380_rtsp_queue_decision(uint64_t age_ms, bool keyframe);
 
 /* --- server --------------------------------------------------------------- */
 
-/* Binds the RTSP listener to cfg->bind_net:cfg->rtsp_port (port 0 asks
+/* Binds the RTSP listener to cfg->bind_addr:cfg->rtsp_port (port 0 asks
  * for an ephemeral port, as the unit tests do; rs->port then holds the
  * port actually bound) and allocates the chunk pool (startup allocation,
  * rule 3). cams/count are the service's camera table, read for stream

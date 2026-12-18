@@ -58,9 +58,22 @@ static int timer_enters_backoff(v380_cam_state state)
     CHECK(v380_camera_init(&cam, &cfg, 0u, false) == 0);
     cam.streams[0].state = state;
     cam.streams[0].timer = -1; /* the fired handle is spent */
+    struct timespec before;
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &before) == 0);
+    uint64_t seed_before = cam.jitter_state;
     v380_camera_on_timer(&cam, 0u, l);
     CHECK(cam.streams[0].state == V380_CAM_BACKOFF);
     CHECK(cam.streams[0].timer >= 0);
+    CHECK(cam.jitter_state != seed_before);
+    struct timespec after;
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &after) == 0);
+    uint64_t now_ms =
+        ((uint64_t)after.tv_sec * 1000u) + ((uint64_t)after.tv_nsec / 1000000u);
+    uint64_t start_ms = ((uint64_t)before.tv_sec * 1000u) +
+                        ((uint64_t)before.tv_nsec / 1000000u);
+    /* First failure base is 1 s; jitter stays within 80..120%. */
+    CHECK(cam.streams[0].backoff_until_ms >= start_ms + 800u);
+    CHECK(cam.streams[0].backoff_until_ms <= now_ms + 1200u);
     v380_camera_shutdown(&cam, l);
     v380_loop_free(l);
     return 0;

@@ -10,6 +10,7 @@ v380_lib_sources = files(
   'loop.c',
   'media_login.c',
   'net.c',
+  'notify.c',
   'camera.c',
   'prelogin.c',
   'ptz.c',

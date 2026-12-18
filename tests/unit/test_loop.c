@@ -122,6 +122,19 @@ static int sigint_and_sighup(void)
     return 0;
 }
 
+static int termination_wins_over_reload(void)
+{
+    v380_loop *l = v380_loop_new();
+    CHECK(l != NULL);
+    reset_stub(l);
+    CHECK(raise(SIGHUP) == 0);
+    CHECK(raise(SIGTERM) == 0);
+    CHECK(v380_loop_run(l) == 0);
+    CHECK(v380_loop_last_signal(l) == SIGTERM);
+    v380_loop_free(l);
+    return 0;
+}
+
 static int stop_before_run(void)
 {
     v380_loop *l = v380_loop_new();
@@ -335,6 +348,7 @@ int main(void)
     RUN(sigpipe_ignored);
     RUN(signal_stop);
     RUN(sigint_and_sighup);
+    RUN(termination_wins_over_reload);
     RUN(stop_before_run);
     RUN(watcher_socket_event);
     RUN(timer_fires);

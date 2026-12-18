@@ -9,7 +9,7 @@ multiline values.
 
 ```ini
 [server]
-bind = 127.0.0.1          # set to the LAN/VPN IPv4 to serve other hosts
+bind = 127.0.0.1          # set to the LAN/VPN IPv4 or IPv6 to serve other hosts
 # http_bind = 127.0.0.1
 rtsp_port = 8554
 http_port = 8080
@@ -34,8 +34,8 @@ audio = on
 
 | Key | Values | Default |
 |---|---|---|
-| `bind` | IPv4 literal (RTSP listener) | `127.0.0.1` |
-| `http_bind` | IPv4 literal (HTTP/ONVIF listener) | `bind` |
+| `bind` | IPv4 or IPv6 literal (RTSP listener; `::` dual-stack) | `127.0.0.1` |
+| `http_bind` | IPv4 or IPv6 literal (HTTP/ONVIF listener) | `bind` |
 | `rtsp_port` | 1..65535 | `8554` |
 | `http_port` | 1..65535 | `8080` |
 | `log_level` | `debug`, `info`, `warn`, `error` | `info` |
@@ -44,7 +44,8 @@ audio = on
 | `auth_password_file` | path, 1..1023 bytes | unset (authentication disabled) |
 
 `bind` selects the RTSP listen address and defaults to loopback `127.0.0.1`.
-Set it to the LAN or WireGuard IPv4 address to serve other hosts. `http_bind`
+Set it to the LAN or WireGuard IPv4 or IPv6 address to serve other hosts; an
+IPv6 wildcard `::` listens dual-stack for both address families. `http_bind`
 optionally listens for HTTP/ONVIF on a different address; when omitted it
 equals `bind`.
 
@@ -102,8 +103,9 @@ rtsp://<bind>:<rtsp_port>/cam/<camera-name>/<sd|hd>
 ```
 
 For a `bind` of `192.0.2.1`: `rtsp://192.0.2.1:8554/cam/front/sd` and
-`rtsp://192.0.2.1:8554/cam/front/hd` (or with
-`username:password@` when Digest authentication is enabled). Both TCP
+`rtsp://192.0.2.1:8554/cam/front/hd`; for an IPv6 address use brackets, e.g.
+`rtsp://[2001:db8::10]:8554/cam/front/sd` (or with `username:password@`
+when Digest authentication is enabled). Both TCP
 interleaved and unicast UDP transport are accepted. Without
 `auth_password_file`, bind to a trusted interface, a VPN, or a firewall and
 allow `rtsp_port`/tcp (and, for UDP clients, the ephemeral server port pair
@@ -113,8 +115,8 @@ The `http_bind` address on `http_port` serves `/healthz`, `/readyz`,
 Prometheus `/metrics`, and ONVIF SOAP 1.2 POST endpoints
 (`/onvif/device_service`, `/onvif/media_service`, `/onvif/ptz_service`).
 HTTP requests must carry a `Host` header naming the connection's literal
-IPv4 address (or `localhost` when connected over loopback); other Host
-values get `403 Forbidden`, blocking DNS rebinding. ONVIF POSTs require
+IPv4 or bracketed IPv6 address (or `localhost` when connected over loopback);
+other Host values get `403 Forbidden`, blocking DNS rebinding. ONVIF POSTs require
 `Content-Type: application/soap+xml` (415 otherwise). When
 `auth_password_file` is set, every HTTP endpoint requires HTTP Digest
 authentication (401 with a `WWW-Authenticate` challenge otherwise). Without

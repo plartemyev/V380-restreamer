@@ -45,9 +45,9 @@ between the camera subnet and an NVR (Frigate, Home Assistant, VLC, ffmpeg):
 - **Legacy camera transport.** V380 cameras on TCP 8800 use an unauthenticated
   plaintext/AES-128-ECB protocol dictated by the camera firmware. Keep camera
   traffic on an isolated VLAN or trusted LAN.
-- **No DNS and no cloud.** Camera addresses and bind addresses are IPv4
-  literals only; the service makes no outbound Internet or vendor-cloud
-  connections.
+- **No DNS and no cloud.** Camera addresses are IPv4 literals and listener
+  bind addresses are IPv4 or IPv6 literals; the service makes no outbound
+  Internet or vendor-cloud connections.
 - **Credentials.** Passwords are never accepted on the command line or inline
   in `v380.conf`. Each `password_file` and `auth_password_file` must be a
   regular file (FIFOs and device nodes are rejected without blocking) with no

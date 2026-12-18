@@ -4,6 +4,8 @@ rtsp_mock_test = find_program('test_rtsp_mock.sh')
 multicam_mock_test = find_program('test_multicam_mock.sh')
 http_onvif_mock_test = find_program('test_http_onvif_mock.sh')
 auth_services_mock_test = find_program('test_auth_services_mock.sh')
+reload_mock_test = find_program('test_reload_mock.sh')
+ipv6_mock_test = find_program('test_ipv6_mock.sh')
 
 # In-tree RTSP test client (PLAN.md section 17). It checks the RTP a
 # session receives and doubles as the free-port helper that lets every
@@ -31,6 +33,8 @@ foreach t : [
   ['multicam-mock', multicam_mock_test],
   ['http-onvif-mock', http_onvif_mock_test],
   ['auth-services-mock', auth_services_mock_test],
+  ['reload-mock', reload_mock_test],
+  ['ipv6-mock', ipv6_mock_test],
 ]
   test(
     t[0],

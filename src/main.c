@@ -10,6 +10,7 @@
 #include "v380/service.h"
 
 #include <errno.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -211,9 +212,65 @@ static void print_summary(const v380_config *cfg)
     }
 }
 
-static int run_service(const v380_config *cfg)
+/* Applies the --log-level override to a freshly loaded configuration. */
+static void apply_log_override(v380_config *cfg, const char *log_level)
 {
-    if (!V380_ASSERT(cfg != NULL) ||
+    if (!V380_ASSERT(cfg != NULL)) {
+        return;
+    }
+    if (log_level == NULL) {
+        return;
+    }
+    v380_log_level lvl;
+    if (v380_log_parse_level(log_level, &lvl)) {
+        cfg->server.log_level = lvl;
+    }
+}
+
+/* SIGHUP reload: parse and validate the configuration into a spare buffer
+ * first. A parse error keeps the running service untouched; a valid config
+ * replaces the service in place (listeners and camera sessions restart, so
+ * RTSP clients see a short interruption). Returns false when initializing
+ * the new service failed and the process must exit non-zero. */
+static bool reload_service(v380_loop *loop, const char *config_path,
+                           const char *log_level, v380_config *cfg)
+{
+    if (!V380_ASSERT(loop != NULL) || !V380_ASSERT(config_path != NULL) ||
+        !V380_ASSERT(cfg != NULL)) {
+        return false;
+    }
+    v380_config next;
+    char err[V380_CONFIG_ERROR_MAX];
+    v380_config_err crc =
+        v380_config_load(config_path, &next, err, sizeof(err));
+    if (crc != V380_CONFIG_OK) {
+        v380_log(V380_LOG_ERROR, "main", "reload_failed", "error=\"%s\" (%s)",
+                 err, v380_config_errstr(crc));
+        v380_config_zero(&next);
+        return true;
+    }
+    apply_log_override(&next, log_level);
+    v380_log(V380_LOG_INFO, "main", "reloading",
+             "cameras=%zu bind=%s http_bind=%s rtsp_port=%u http_port=%u",
+             next.camera_count, next.server.bind, next.server.http_bind,
+             (unsigned)next.server.rtsp_port, (unsigned)next.server.http_port);
+    v380_service_shutdown(false);
+    v380_config_zero(cfg);
+    *cfg = next;
+    v380_config_zero(&next);
+    v380_log_set_level(cfg->server.log_level);
+    if (v380_service_init(loop, cfg) != 0) {
+        v380_log(V380_LOG_ERROR, "main", "reload_init_failed", NULL);
+        v380_config_zero(cfg);
+        return false;
+    }
+    return true;
+}
+
+static int run_service(const char *config_path, const char *log_level,
+                       v380_config *cfg)
+{
+    if (!V380_ASSERT(config_path != NULL) || !V380_ASSERT(cfg != NULL) ||
         !V380_ASSERT(cfg->camera_count <= V380_CONFIG_MAX_CAMERAS)) {
         return 1;
     }
@@ -242,9 +299,22 @@ static int run_service(const v380_config *cfg)
         return 1;
     }
 
-    int run_rc = v380_loop_run(loop);
-    int signo = v380_loop_last_signal(loop);
-    v380_service_shutdown();
+    /* Top-level service cycle: the reactor stops on every tracked signal;
+     * SIGHUP reloads config and resumes, SIGTERM/SIGINT exit cleanly. */
+    int run_rc = 0;
+    int signo = 0;
+    bool keep_running = true;
+    while (keep_running) {
+        run_rc = v380_loop_run(loop);
+        signo = v380_loop_last_signal(loop);
+        if ((run_rc != 0) || (signo != SIGHUP)) {
+            keep_running = false;
+        } else if (!reload_service(loop, config_path, log_level, cfg)) {
+            v380_loop_free(loop);
+            return 1;
+        }
+    }
+    v380_service_shutdown(true);
     v380_loop_free(loop);
 
     if (run_rc == 0) {
@@ -300,7 +370,7 @@ int main(int argc, char **argv)
         print_summary(&cfg);
         exit_code = 0;
     } else {
-        exit_code = run_service(&cfg);
+        exit_code = run_service(opts.config_path, opts.log_level, &cfg);
     }
     v380_config_zero(&cfg);
     return exit_code;

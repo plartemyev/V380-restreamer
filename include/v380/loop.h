@@ -37,7 +37,8 @@ typedef enum {
     V380_LK_HTTP_LISTENER,  /* HTTP/ONVIF listener readiness; id = 0 */
     V380_LK_HTTP_CLIENT,    /* HTTP/ONVIF client socket; id = client slot */
     V380_LK_HTTP_TIMER,     /* HTTP/ONVIF client timeout; id = client slot */
-    V380_LK_STATS_TIMER     /* periodic service stats summary; id = 0 */
+    V380_LK_STATS_TIMER,    /* periodic service stats summary; id = 0 */
+    V380_LK_WATCHDOG_TIMER  /* systemd watchdog ping; id = 0 */
 } v380_loop_kind;
 
 /* Readiness interest flags passed to v380_loop_watch()/watch_set() and
@@ -53,7 +54,7 @@ typedef enum {
  * connections + 2 listeners = 290 watchers, with headroom. 256 timer slots
  * cover 32 camera streams + 32 control heartbeats + 32 delayed audio-enable
  * commands + 16 PTZ auto-stop timers + 64 RTSP clients + 32 HTTP clients +
- * periodic stats housekeeping (209) with headroom. */
+ * periodic stats housekeeping + watchdog ping (210) with headroom. */
 #define V380_LOOP_MAX_WATCHERS 320
 #define V380_LOOP_MAX_TIMERS 256
 #define V380_LOOP_MAX_TIMERS_PER_WAKE 64

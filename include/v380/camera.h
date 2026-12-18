@@ -208,6 +208,9 @@ typedef struct {
     int ptz_stream; /* streaming quality index carrying PTZ, or -1 */
     v380_ptz_cmd ptz_active_cmd;
     uint64_t ptz_deadline_ms;
+    /* xorshift64* state for backoff jitter; seeded once in v380_camera_init
+     * (jitter has no security role, so no CSPRNG is involved). */
+    uint64_t jitter_state;
     v380_camera_stream streams[V380_STREAM_COUNT];
 } v380_camera;
 

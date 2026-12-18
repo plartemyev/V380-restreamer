@@ -5,7 +5,8 @@
 # docs/CONFIGURATION.md and PLAN.md section 13.1 for the normative format.
 
 [server]
-# Loopback by default; change to the LAN/WireGuard IPv4 address to serve others.
+# Loopback by default; change to the LAN/WireGuard IPv4 or IPv6 address to
+# serve others (:: listens dual-stack).
 bind = 127.0.0.1
 # http_bind = 127.0.0.1   # optional HTTP/ONVIF address; defaults to bind
 rtsp_port = 8554

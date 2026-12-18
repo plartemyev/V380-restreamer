@@ -75,11 +75,45 @@ static bool is_host_char(char c)
            ((c >= '0') && (c <= '9')) || (c == '.') || (c == '-');
 }
 
-/* Extracts plain host characters before an optional ":port" into out[0..cap). */
+/* True when v[n] starts an optional ":port" tail through the end of v. */
+static bool host_port_tail(const char *v, size_t n)
+{
+    if (!V380_ASSERT(v != NULL)) {
+        return false;
+    }
+    return (n == 0u) || ((v[0] == ':') && (n >= 2u) &&
+                         (memchr(v + 1u, ':', n - 1u) == NULL));
+}
+
+/* Extracts the plain host (IPv6 brackets removed) before an optional
+ * ":port" into out[0..cap). */
 static void parse_host_header(const char *v, size_t n, char *out, size_t cap)
 {
     if (!V380_ASSERT(v != NULL) || !V380_ASSERT(out != NULL) ||
         !V380_ASSERT(cap > 0u)) {
+        return;
+    }
+    if ((n > 0u) && (v[0] == '[')) {
+        const char *close = memchr(v + 1u, ']', n - 1u);
+        if ((close == NULL) ||
+            !host_port_tail(close + 1u, (size_t)((v + n) - (close + 1u)))) {
+            out[0] = '\0';
+            return;
+        }
+        size_t hlen = (size_t)(close - (v + 1u));
+        char buf[INET6_ADDRSTRLEN];
+        if ((hlen == 0u) || (hlen >= sizeof(buf)) || (hlen >= cap)) {
+            out[0] = '\0';
+            return;
+        }
+        (void)memcpy(buf, v + 1u, hlen);
+        buf[hlen] = '\0';
+        struct in6_addr a6;
+        if (inet_pton(AF_INET6, buf, &a6) != 1) {
+            out[0] = '\0';
+            return;
+        }
+        (void)memcpy(out, buf, hlen + 1u);
         return;
     }
     size_t hlen = 0u;
@@ -609,7 +643,7 @@ static bool http_host_allowed(const v380_http_client *c,
     if (strcmp(req->host, c->local_ip) == 0) {
         return true;
     }
-    return (strncmp(c->local_ip, "127.", 4u) == 0) &&
+    return v380_net_ip_is_loopback(&c->local_addr) &&
            ci_eq(req->host, strlen(req->host), "localhost");
 }
 
@@ -723,7 +757,8 @@ static void client_reset(v380_http_client *c)
     c->drain_bytes = 0u;
     c->tx_off = 0u;
     c->tx_len = 0u;
-    (void)memset(&c->peer, 0, sizeof(c->peer));
+    (void)memset(&c->peer_addr, 0, sizeof(c->peer_addr));
+    (void)memset(&c->local_addr, 0, sizeof(c->local_addr));
     c->peer_ip[0] = '\0';
     c->local_ip[0] = '\0';
 }
@@ -982,8 +1017,8 @@ static bool set_socket_flags(int fd)
 
 /* Finds a free client slot while enforcing the per-IP cap. Returns false and
  * updates the rejection counters when no slot can be granted. */
-static bool pick_client_slot(v380_http_server *hs,
-                             const struct sockaddr_in *peer, uint32_t *slot_out)
+static bool pick_client_slot(v380_http_server *hs, const v380_ip_addr *peer,
+                             uint32_t *slot_out)
 {
     if (!V380_ASSERT((hs != NULL) && (peer != NULL) && (slot_out != NULL)) ||
         !V380_ASSERT(hs->clients != NULL)) {
@@ -996,8 +1031,7 @@ static bool pick_client_slot(v380_http_server *hs,
             if (idx == V380_HTTP_MAX_CLIENTS) {
                 idx = i;
             }
-        } else if (hs->clients[i].peer.sin_addr.s_addr ==
-                   peer->sin_addr.s_addr) {
+        } else if (v380_net_ip_equal(&hs->clients[i].peer_addr, peer)) {
             same_ip++;
         }
     }
@@ -1018,14 +1052,24 @@ static bool pick_client_slot(v380_http_server *hs,
 }
 
 static void client_add(v380_http_server *hs, v380_loop *loop, int fd,
-                       const struct sockaddr_in *peer)
+                       const struct sockaddr_storage *peer, socklen_t plen)
 {
     if (!V380_ASSERT((hs != NULL) && (loop != NULL) && (peer != NULL)) ||
         !V380_ASSERT((fd >= 0) && (hs->clients != NULL))) {
         return;
     }
+    v380_ip_addr pip;
+    v380_ip_addr lip;
+    struct sockaddr_storage local;
+    socklen_t llen = sizeof(local);
+    if (!v380_net_from_sockaddr((const struct sockaddr *)peer, plen, &pip) ||
+        (getsockname(fd, (struct sockaddr *)&local, &llen) != 0) ||
+        !v380_net_from_sockaddr((const struct sockaddr *)&local, llen, &lip)) {
+        (void)v380_net_close(fd);
+        return;
+    }
     uint32_t idx = V380_HTTP_MAX_CLIENTS;
-    if (!pick_client_slot(hs, peer, &idx)) {
+    if (!pick_client_slot(hs, &pip, &idx)) {
         /* A refused descriptor has no recovery path. */
         (void)v380_net_close(fd);
         return;
@@ -1034,15 +1078,10 @@ static void client_add(v380_http_server *hs, v380_loop *loop, int fd,
     client_reset(c);
     c->active = true;
     c->fd = fd;
-    c->peer = *peer;
-    struct sockaddr_in local;
-    socklen_t llen = sizeof(local);
-    if ((inet_ntop(AF_INET, &peer->sin_addr, c->peer_ip,
-                   (socklen_t)sizeof(c->peer_ip)) == NULL) ||
-        (getsockname(fd, (struct sockaddr *)&local, &llen) != 0) ||
-        (llen != sizeof(local)) ||
-        (inet_ntop(AF_INET, &local.sin_addr, c->local_ip,
-                   (socklen_t)sizeof(c->local_ip)) == NULL)) {
+    c->peer_addr = pip;
+    c->local_addr = lip;
+    if (!v380_net_ip_format(&pip, c->peer_ip, sizeof(c->peer_ip)) ||
+        !v380_net_ip_format(&lip, c->local_ip, sizeof(c->local_ip))) {
         client_close(hs, idx, loop);
         return;
     }
@@ -1065,7 +1104,7 @@ void v380_http_accept(v380_http_server *hs, v380_loop *loop)
         return;
     }
     for (int i = 0; i < V380_HTTP_MAX_ACCEPTS_PER_WAKE; i++) {
-        struct sockaddr_in peer;
+        struct sockaddr_storage peer;
         socklen_t plen = sizeof(peer);
         int fd = accept(hs->lfd, (struct sockaddr *)&peer, &plen);
         if (fd < 0) {
@@ -1075,8 +1114,8 @@ void v380_http_accept(v380_http_server *hs, v380_loop *loop)
             }
             return;
         }
-        if ((plen == sizeof(peer)) && set_socket_flags(fd)) {
-            client_add(hs, loop, fd, &peer);
+        if (set_socket_flags(fd)) {
+            client_add(hs, loop, fd, &peer, plen);
         } else {
             (void)v380_net_close(fd);
         }
@@ -1088,24 +1127,35 @@ static int open_listener(v380_http_server *hs, const v380_server_config *cfg)
     if (!V380_ASSERT(hs != NULL) || !V380_ASSERT(cfg != NULL)) {
         return -EINVAL;
     }
-    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    int family = (int)cfg->http_bind_addr.family;
+    if ((family != AF_INET) && (family != AF_INET6)) {
+        return -EINVAL;
+    }
+    int fd = socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) {
         return -errno;
     }
     const int one = 1;
     (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    struct sockaddr_in sa;
-    (void)memset(&sa, 0, sizeof(sa));
-    sa.sin_family = AF_INET;
-    sa.sin_port = htons(cfg->http_port);
-    sa.sin_addr.s_addr = cfg->http_bind_net;
-    if ((bind(fd, (const struct sockaddr *)&sa, sizeof(sa)) != 0) ||
+    if (family == AF_INET6) {
+        const int zero = 0;
+        if (setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero)) !=
+            0) {
+            int err = errno;
+            (void)v380_net_close(fd);
+            return -err;
+        }
+    }
+    struct sockaddr_storage sa;
+    socklen_t slen =
+        v380_net_to_sockaddr(&cfg->http_bind_addr, cfg->http_port, &sa);
+    if ((slen == 0u) || (bind(fd, (const struct sockaddr *)&sa, slen) != 0) ||
         (listen(fd, V380_HTTP_LISTEN_BACKLOG) != 0)) {
-        int err = errno;
+        int err = (slen == 0u) ? EINVAL : errno;
         (void)v380_net_close(fd);
         return -err;
     }
-    struct sockaddr_in actual;
+    struct sockaddr_storage actual;
     socklen_t alen = sizeof(actual);
     if (getsockname(fd, (struct sockaddr *)&actual, &alen) != 0) {
         int err = errno;
@@ -1113,7 +1163,7 @@ static int open_listener(v380_http_server *hs, const v380_server_config *cfg)
         return -err;
     }
     hs->lfd = fd;
-    hs->port = ntohs(actual.sin_port);
+    hs->port = v380_net_sockaddr_port((const struct sockaddr *)&actual);
     return 0;
 }
 

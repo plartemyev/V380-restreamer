@@ -7,6 +7,7 @@
 #include "test_util.h"
 #include "v380/net.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <string.h>
@@ -169,6 +170,67 @@ static int param_validation(void)
     return 0;
 }
 
+static int address_helpers(void)
+{
+    v380_ip_addr a;
+    v380_ip_addr b;
+    char str[V380_IP_STR_MAX];
+    CHECK(v380_net_ip_parse("127.0.0.1", 9u, &a));
+    CHECK(a.family == AF_INET);
+    CHECK(v380_net_ip_is_loopback(&a));
+    CHECK(!v380_net_ip_is_any(&a));
+    CHECK(v380_net_ip_format(&a, str, sizeof(str)));
+    CHECK(strcmp(str, "127.0.0.1") == 0);
+
+    CHECK(v380_net_ip_parse("::1", 3u, &b));
+    CHECK(b.family == AF_INET6);
+    CHECK(v380_net_ip_is_loopback(&b));
+    CHECK(!v380_net_ip_is_any(&b));
+    CHECK(v380_net_ip_format(&b, str, sizeof(str)));
+    CHECK(strcmp(str, "::1") == 0);
+    CHECK(!v380_net_ip_equal(&a, &b));
+    CHECK(v380_net_ip_equal(&b, &b));
+
+    CHECK(v380_net_ip_parse("::", 2u, &b));
+    CHECK(v380_net_ip_is_any(&b));
+    CHECK(!v380_net_ip_is_loopback(&b));
+
+    /* IPv4-mapped IPv6 normalizes to IPv4. */
+    CHECK(v380_net_ip_parse("::ffff:192.0.2.7", 16u, &b));
+    CHECK(b.family == AF_INET);
+    CHECK(v380_net_ip_format(&b, str, sizeof(str)));
+    CHECK(strcmp(str, "192.0.2.7") == 0);
+
+    CHECK(!v380_net_ip_parse("not-an-ip", 9u, &b));
+    CHECK(!v380_net_ip_parse("", 0u, &b));
+    CHECK(!v380_net_ip_parse("2001:db8::1%eth0", 16u, &b));
+    CHECK(!v380_net_ip_format(&a, str, 4u));
+
+    v380_ip_addr v6;
+    CHECK(v380_net_ip_parse("2001:db8::10", 12u, &v6));
+    struct sockaddr_storage ss;
+    socklen_t slen = v380_net_to_sockaddr(&v6, 8554u, &ss);
+    CHECK(slen == (socklen_t)sizeof(struct sockaddr_in6));
+    CHECK(v380_net_sockaddr_len((const struct sockaddr *)&ss) == slen);
+    CHECK(v380_net_sockaddr_port((const struct sockaddr *)&ss) == 8554u);
+    v380_ip_addr back;
+    CHECK(v380_net_from_sockaddr((const struct sockaddr *)&ss, slen, &back));
+    CHECK(v380_net_ip_equal(&v6, &back));
+
+    struct sockaddr_in6 mapped;
+    (void)memset(&mapped, 0, sizeof(mapped));
+    mapped.sin6_family = AF_INET6;
+    CHECK(inet_pton(AF_INET6, "::ffff:127.0.0.1", &mapped.sin6_addr) == 1);
+    socklen_t mlen = (socklen_t)sizeof(mapped);
+    CHECK(
+        v380_net_from_sockaddr((const struct sockaddr *)&mapped, mlen, &back));
+    CHECK(back.family == AF_INET);
+    CHECK(v380_net_ip_format(&back, str, sizeof(str)));
+    CHECK(strcmp(str, "127.0.0.1") == 0);
+    CHECK(!v380_net_from_sockaddr((const struct sockaddr *)&mapped, 2u, &back));
+    return 0;
+}
+
 int main(void)
 {
     RUN(write_read_roundtrip);
@@ -176,5 +238,6 @@ int main(void)
     RUN(fill_would_block);
     RUN(partial_write_progress);
     RUN(param_validation);
+    RUN(address_helpers);
     return test_report();
 }

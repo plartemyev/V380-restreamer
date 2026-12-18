@@ -64,7 +64,7 @@ unicast UDP clients, several clients per stream. Optional RTSP Digest
 authentication is enabled by setting `auth_password_file` (and optionally
 `auth_user`); without it, bind to a trusted interface, a VPN, or a firewall.
 `bind` defaults to `127.0.0.1`; set it to a LAN/VPN address to serve other
-hosts.
+hosts. Listeners accept IPv4 or IPv6 literals, and `::` listens dual-stack.
 
 **HTTP and ONVIF.** `http_port` serves `/healthz`, `/readyz`, Prometheus
 `/metrics` (camera names only, never device IDs) and ONVIF SOAP 1.2 Device,
@@ -82,8 +82,9 @@ tested camera, so one press is one small nudge.
 **Operation.** Strict INI configuration with password files, rate-limited
 non-blocking structured logs with counters every 30 s,
 `stream_mode = on_demand` (a stream runs only while an RTSP client wants it)
-or `always`, up to 16 cameras with two streams each, a sandboxed systemd unit
-with a `sysusers.d` entry and a man page.
+or `always`, up to 16 cameras with two streams each, `SIGHUP` in-place
+configuration reload, systemd `Type=notify` readiness with a watchdog ping,
+a sandboxed systemd unit with a `sysusers.d` entry and a man page.
 
 **Code.** C23 on Linux/POSIX with OpenSSL libcrypto only; no FFmpeg or
 GStreamer. No heap allocation after start-up, no recursion and bounded loops,

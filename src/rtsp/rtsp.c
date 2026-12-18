@@ -372,10 +372,11 @@ static flush_err media_flush_udp(v380_rtsp_server *rs, v380_rtsp_client *c,
             return V380_RTSP_FLUSH_ERROR;
         }
         bool rtcp = (v380_rtp_frame_channel(f) == t->rtcp_channel);
-        const struct sockaddr_in *to = rtcp ? &t->rtcp_peer : &t->peer;
+        const struct sockaddr *to =
+            (const struct sockaddr *)(rtcp ? &t->rtcp_peer : &t->peer);
         ssize_t n = sendto(rtcp ? t->rtcp_fd : t->rtp_fd,
-                           f + V380_RTP_INTERLEAVED_HEADER, len, 0,
-                           (const struct sockaddr *)to, sizeof(*to));
+                           f + V380_RTP_INTERLEAVED_HEADER, len, 0, to,
+                           v380_net_sockaddr_len(to));
         if (n < 0) {
             return is_retry_errno(errno) ? V380_RTSP_FLUSH_OK
                                          : V380_RTSP_FLUSH_ERROR;
@@ -513,10 +514,11 @@ static flush_err audio_flush_udp(v380_rtsp_client *c,
             return V380_RTSP_FLUSH_ERROR;
         }
         bool rtcp = (v380_rtp_frame_channel(s->frame) == t->rtcp_channel);
-        const struct sockaddr_in *to = rtcp ? &t->rtcp_peer : &t->peer;
+        const struct sockaddr *to =
+            (const struct sockaddr *)(rtcp ? &t->rtcp_peer : &t->peer);
         ssize_t n = sendto(rtcp ? t->rtcp_fd : t->rtp_fd,
-                           s->frame + V380_RTP_INTERLEAVED_HEADER, len, 0,
-                           (const struct sockaddr *)to, sizeof(*to));
+                           s->frame + V380_RTP_INTERLEAVED_HEADER, len, 0, to,
+                           v380_net_sockaddr_len(to));
         if (n < 0) {
             return is_retry_errno(errno) ? V380_RTSP_FLUSH_OK
                                          : V380_RTSP_FLUSH_ERROR;
@@ -1556,58 +1558,95 @@ void v380_rtsp_stream_down(v380_rtsp_server *rs, v380_loop *loop,
 /* --- UDP transport ---------------------------------------------------------
  */
 
-/* One nonblocking UDP socket bound to bind_net:port (port 0 lets the
- * kernel choose); *bound receives the actual port. */
-static bool bind_dgram(uint32_t bind_net, uint16_t port, int *fd,
-                       uint16_t *bound)
+/* Picks the local address for a UDP socket of the client's address family:
+ * the configured bind address when the families match, or 0.0.0.0 when a
+ * dual-stack "::" listener serves an IPv4-mapped client. */
+static bool udp_bind_addr(const v380_ip_addr *bind_addr,
+                          const v380_ip_addr *peer_addr, v380_ip_addr *out)
 {
-    if (!V380_ASSERT(fd != NULL) || !V380_ASSERT(bound != NULL)) {
+    if (!V380_ASSERT(bind_addr != NULL) || !V380_ASSERT(peer_addr != NULL) ||
+        !V380_ASSERT(out != NULL)) {
         return false;
     }
-    int s = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (bind_addr->family == peer_addr->family) {
+        *out = *bind_addr;
+        return true;
+    }
+    if ((bind_addr->family == (uint8_t)AF_INET6) &&
+        (peer_addr->family == (uint8_t)AF_INET) &&
+        v380_net_ip_is_any(bind_addr)) {
+        v380_net_ipv4(0u, out);
+        return true;
+    }
+    return false;
+}
+
+/* One nonblocking UDP socket bound to local:port (port 0 lets the kernel
+ * choose); *bound receives the actual port. */
+static bool bind_dgram(const v380_ip_addr *local, uint16_t port, int *fd,
+                       uint16_t *bound)
+{
+    if (!V380_ASSERT(local != NULL) || !V380_ASSERT(fd != NULL) ||
+        !V380_ASSERT(bound != NULL)) {
+        return false;
+    }
+    int family = (int)local->family;
+    if ((family != AF_INET) && (family != AF_INET6)) {
+        return false;
+    }
+    int s = socket(family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (s < 0) {
         return false;
     }
-    struct sockaddr_in sa;
-    (void)memset(&sa, 0, sizeof(sa));
-    sa.sin_family = AF_INET;
-    sa.sin_port = htons(port);
-    sa.sin_addr.s_addr = bind_net;
-    struct sockaddr_in actual;
+    if (family == AF_INET6) {
+        const int one = 1;
+        if (setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one)) != 0) {
+            (void)v380_net_close(s);
+            return false;
+        }
+    }
+    struct sockaddr_storage sa;
+    socklen_t slen = v380_net_to_sockaddr(local, port, &sa);
+    struct sockaddr_storage actual;
     socklen_t alen = sizeof(actual);
-    if ((bind(s, (const struct sockaddr *)&sa, sizeof(sa)) != 0) ||
-        (getsockname(s, (struct sockaddr *)&actual, &alen) != 0) ||
-        (alen != sizeof(actual))) {
+    if ((slen == 0u) || (bind(s, (const struct sockaddr *)&sa, slen) != 0) ||
+        (getsockname(s, (struct sockaddr *)&actual, &alen) != 0)) {
         /* A failed setup has no recovery path for the descriptor. */
         (void)v380_net_close(s);
         return false;
     }
     *fd = s;
-    *bound = ntohs(actual.sin_port);
+    *bound = v380_net_sockaddr_port((const struct sockaddr *)&actual);
     return true;
 }
 
 /* Binds the RTP/RTCP socket pair of a UDP transport: RTP on an even port
  * and RTCP on the next one (RFC 3550 section 11). The kernel does not
  * guarantee parity for ephemeral ports, so the attempt is bounded. */
-static bool open_udp_pair(uint32_t bind_net, int *rtp_fd, int *rtcp_fd,
-                          uint16_t *port)
+static bool open_udp_pair(const v380_ip_addr *bind_addr,
+                          const v380_ip_addr *peer_addr, int *rtp_fd,
+                          int *rtcp_fd, uint16_t *port)
 {
-    if (!V380_ASSERT(rtp_fd != NULL) || !V380_ASSERT(rtcp_fd != NULL) ||
+    if (!V380_ASSERT(bind_addr != NULL) || !V380_ASSERT(peer_addr != NULL) ||
+        !V380_ASSERT(rtp_fd != NULL) || !V380_ASSERT(rtcp_fd != NULL) ||
         !V380_ASSERT(port != NULL)) {
+        return false;
+    }
+    v380_ip_addr local;
+    if (!udp_bind_addr(bind_addr, peer_addr, &local)) {
         return false;
     }
     for (int attempt = 0; attempt < V380_RTSP_UDP_BIND_ATTEMPTS; attempt++) {
         int a = -1;
         uint16_t pa = 0;
-        if (!bind_dgram(bind_net, 0, &a, &pa) || (pa == 0u) ||
+        if (!bind_dgram(&local, 0, &a, &pa) || (pa == 0u) ||
             ((pa & 1u) != 0u)) {
             close_logged(a, "-");
             continue;
         }
         int b = -1;
         uint16_t pb = 0;
-        if (!bind_dgram(bind_net, (uint16_t)(pa + 1u), &b, &pb) ||
+        if (!bind_dgram(&local, (uint16_t)(pa + 1u), &b, &pb) ||
             (pb != (uint16_t)(pa + 1u))) {
             close_logged(a, "-");
             close_logged(b, "-");
@@ -1638,7 +1677,7 @@ void v380_rtsp_on_rtcp(v380_rtsp_server *rs, uint32_t id)
             continue;
         }
         for (int i = 0; i < V380_RTSP_MAX_UDP_RX_PER_WAKE; i++) {
-            struct sockaddr_in from;
+            struct sockaddr_storage from;
             socklen_t flen = sizeof(from);
             ssize_t n = recvfrom(fd, buf, sizeof(buf), 0,
                                  (struct sockaddr *)&from, &flen);
@@ -1646,8 +1685,10 @@ void v380_rtsp_on_rtcp(v380_rtsp_server *rs, uint32_t id)
                 /* EAGAIN, an error, or an empty datagram: none is fatal. */
                 break;
             }
-            if ((flen < sizeof(from)) || (from.sin_family != AF_INET) ||
-                (from.sin_addr.s_addr != c->peer.sin_addr.s_addr)) {
+            v380_ip_addr from_ip;
+            if (!v380_net_from_sockaddr((const struct sockaddr *)&from, flen,
+                                        &from_ip) ||
+                !v380_net_ip_equal(&from_ip, &c->peer_addr)) {
                 continue; /* not the control peer: ignore, do not refresh */
             }
             c->rtcp_rx++;
@@ -1759,9 +1800,14 @@ static bool authority_of(char *out, size_t cap, const v380_rtsp_server *rs,
                      (host != NULL))) {
         return false;
     }
-    int n = (host[0] != '\0')
-                ? snprintf(out, cap, "%s", host)
-                : snprintf(out, cap, "%s:%u", c->local_ip, (unsigned)rs->port);
+    int n = 0;
+    if (host[0] != '\0') {
+        n = snprintf(out, cap, "%s", host);
+    } else if (c->local_v6) {
+        n = snprintf(out, cap, "[%s]:%u", c->local_ip, (unsigned)rs->port);
+    } else {
+        n = snprintf(out, cap, "%s:%u", c->local_ip, (unsigned)rs->port);
+    }
     if (!V380_ASSERT((n >= 0) && ((size_t)n < cap))) {
         return false;
     }
@@ -1836,6 +1882,7 @@ static void respond_describe(v380_rtsp_server *rs, uint32_t id, v380_loop *loop,
     in.name = cam->cfg->name;
     in.quality = c->sdp_quality;
     in.address = c->local_ip;
+    in.ipv6 = c->local_v6;
     in.h264 = h264;
     /* The audio track is offered while the stream has audio (PLAN.md 11.3);
      * a DESCRIBE never waits for an audio frame to prove it. */
@@ -1977,19 +2024,25 @@ static bool open_udp(v380_rtsp_server *rs, uint32_t idx, v380_loop *loop,
         return false;
     }
     v380_rtsp_client *c = &rs->clients[idx];
+    struct sockaddr_storage peer;
+    struct sockaddr_storage rtcp_peer;
+    if ((v380_net_to_sockaddr(&c->peer_addr, tr->client_rtp_port, &peer) ==
+         0u) ||
+        (v380_net_to_sockaddr(&c->peer_addr, tr->client_rtcp_port,
+                              &rtcp_peer) == 0u)) {
+        return false;
+    }
     int rtp = -1;
     int rtcp = -1;
     uint16_t port = 0;
-    if (!open_udp_pair(rs->bind_net, &rtp, &rtcp, &port)) {
+    if (!open_udp_pair(&rs->bind_addr, &c->peer_addr, &rtp, &rtcp, &port)) {
         return false;
     }
     t->rtp_fd = rtp;
     t->rtcp_fd = rtcp;
     t->server_port = port;
-    t->peer = c->peer; /* the control peer supplies the address */
-    t->peer.sin_port = htons(tr->client_rtp_port); /* the RTP target */
-    t->rtcp_peer = c->peer;
-    t->rtcp_peer.sin_port = htons(tr->client_rtcp_port);
+    t->peer = peer; /* the control peer supplies the address */
+    t->rtcp_peer = rtcp_peer;
     /* The channel tag of a queued frame selects its socket. UDP has no
      * channels on the wire, so two distinct values are all it takes. */
     t->rtp_channel = 0u;
@@ -2117,8 +2170,10 @@ static void respond_setup(v380_rtsp_server *rs, uint32_t id, v380_loop *loop,
         ok = ok && msg_printf(&m,
                               "Transport: RTP/AVP;unicast;client_port="
                               "%u-%u;server_port=%u-%u;ssrc=%08X\r\n",
-                              (unsigned)ntohs(t->peer.sin_port),
-                              (unsigned)ntohs(t->rtcp_peer.sin_port),
+                              (unsigned)v380_net_sockaddr_port(
+                                  (const struct sockaddr *)&t->peer),
+                              (unsigned)v380_net_sockaddr_port(
+                                  (const struct sockaddr *)&t->rtcp_peer),
                               (unsigned)t->server_port,
                               (unsigned)t->server_port + 1u, (unsigned)t->ssrc);
     }
@@ -2656,19 +2711,10 @@ void v380_rtsp_on_event(v380_rtsp_server *rs, uint32_t id, v380_loop *loop,
 /* --- listener --------------------------------------------------------------
  */
 
-static bool peer_address(const struct sockaddr_in *sin, char *out, size_t cap)
-{
-    if (!V380_ASSERT(sin != NULL) || !V380_ASSERT(out != NULL) ||
-        !V380_ASSERT(cap > 0u)) {
-        return false;
-    }
-    return inet_ntop(AF_INET, &sin->sin_addr, out, (socklen_t)cap) != NULL;
-}
-
 /* Finds a free client slot while enforcing the per-IP cap. Returns false and
  * updates the rejection counters when no slot can be granted. */
-static bool pick_client_slot(v380_rtsp_server *rs,
-                             const struct sockaddr_in *peer, uint32_t *slot_out)
+static bool pick_client_slot(v380_rtsp_server *rs, const v380_ip_addr *peer,
+                             uint32_t *slot_out)
 {
     if (!V380_ASSERT((rs != NULL) && (peer != NULL) && (slot_out != NULL))) {
         return false;
@@ -2681,8 +2727,7 @@ static bool pick_client_slot(v380_rtsp_server *rs,
             if (idx == V380_RTSP_MAX_CLIENTS) {
                 idx = i;
             }
-        } else if (rs->clients[i].peer.sin_addr.s_addr ==
-                   peer->sin_addr.s_addr) {
+        } else if (v380_net_ip_equal(&rs->clients[i].peer_addr, peer)) {
             same_ip++;
             if (rs->clients[i].state != V380_RTSP_CS_PLAYING) {
                 nonplaying++;
@@ -2711,14 +2756,19 @@ static bool pick_client_slot(v380_rtsp_server *rs,
 /* Initializes an accepted connection in a free slot. The socket is
  * closed unchanged when the table or the per-IP cap refuses it. */
 static void client_add(v380_rtsp_server *rs, v380_loop *loop, int fd,
-                       const struct sockaddr_in *peer)
+                       const struct sockaddr_storage *peer, socklen_t plen)
 {
     if (!V380_ASSERT((rs != NULL) && (loop != NULL) && (peer != NULL)) ||
         !V380_ASSERT(fd >= 0)) {
         return;
     }
+    v380_ip_addr pip;
+    if (!v380_net_from_sockaddr((const struct sockaddr *)peer, plen, &pip)) {
+        (void)v380_net_close(fd);
+        return;
+    }
     uint32_t idx = V380_RTSP_MAX_CLIENTS;
-    if (!pick_client_slot(rs, peer, &idx)) {
+    if (!pick_client_slot(rs, &pip, &idx)) {
         /* A refused descriptor has no recovery path. */
         (void)v380_net_close(fd);
         return;
@@ -2729,19 +2779,21 @@ static void client_add(v380_rtsp_server *rs, v380_loop *loop, int fd,
     c->active = true;
     c->fd = fd;
     c->state = V380_RTSP_CS_NEW;
-    c->peer = *peer;
+    c->peer_addr = pip;
     uint64_t now = now_ms();
     c->last_activity_ms = now;
     c->setup_deadline_ms = now + V380_RTSP_SETUP_TIMEOUT_MS;
-    struct sockaddr_in local;
+    struct sockaddr_storage local;
     socklen_t llen = sizeof(local);
-    if (!peer_address(peer, c->peer_ip, sizeof(c->peer_ip)) ||
-        (getsockname(fd, (struct sockaddr *)&local, &llen) != 0) ||
-        (llen != sizeof(local)) ||
-        !peer_address(&local, c->local_ip, sizeof(c->local_ip))) {
+    v380_ip_addr lip;
+    if ((getsockname(fd, (struct sockaddr *)&local, &llen) != 0) ||
+        !v380_net_from_sockaddr((const struct sockaddr *)&local, llen, &lip) ||
+        !v380_net_ip_format(&pip, c->peer_ip, sizeof(c->peer_ip)) ||
+        !v380_net_ip_format(&lip, c->local_ip, sizeof(c->local_ip))) {
         client_close(rs, idx, loop, "address_failed");
         return;
     }
+    c->local_v6 = (lip.family == (uint8_t)AF_INET6);
     /* Latency over throughput; a failure is not fatal (rule 7). */
     const int one = 1;
     (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
@@ -2788,7 +2840,7 @@ void v380_rtsp_accept(v380_rtsp_server *rs, v380_loop *loop)
         return;
     }
     for (int i = 0; i < V380_RTSP_MAX_ACCEPTS_PER_WAKE; i++) {
-        struct sockaddr_in peer;
+        struct sockaddr_storage peer;
         socklen_t plen = sizeof(peer);
         int fd = accept(rs->lfd, (struct sockaddr *)&peer, &plen);
         if (fd < 0) {
@@ -2798,10 +2850,9 @@ void v380_rtsp_accept(v380_rtsp_server *rs, v380_loop *loop)
             }
             return;
         }
-        if ((plen == sizeof(peer)) && set_socket_flags(fd)) {
-            client_add(rs, loop, fd, &peer);
+        if (set_socket_flags(fd)) {
+            client_add(rs, loop, fd, &peer, plen);
         } else {
-            /* Not an IPv4 peer, or the flags failed: nothing to serve. */
             (void)v380_net_close(fd);
         }
     }
@@ -2810,13 +2861,17 @@ void v380_rtsp_accept(v380_rtsp_server *rs, v380_loop *loop)
 /* --- startup and shutdown --------------------------------------------------
  */
 
-/* Binds the nonblocking IPv4 listener; 0 or a negative errno. */
+/* Binds the nonblocking IPv4/IPv6 listener; 0 or a negative errno. */
 static int open_listener(v380_rtsp_server *rs, const v380_server_config *cfg)
 {
     if (!V380_ASSERT((rs != NULL) && (cfg != NULL))) {
         return -EINVAL;
     }
-    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    int family = (int)cfg->bind_addr.family;
+    if ((family != AF_INET) && (family != AF_INET6)) {
+        return -EINVAL;
+    }
+    int fd = socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) {
         return -errno;
     }
@@ -2824,20 +2879,26 @@ static int open_listener(v380_rtsp_server *rs, const v380_server_config *cfg)
      * still in TIME_WAIT; a failure here is not fatal. */
     const int one = 1;
     (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    struct sockaddr_in sa;
-    (void)memset(&sa, 0, sizeof(sa));
-    sa.sin_family = AF_INET;
-    sa.sin_port = htons(cfg->rtsp_port);
-    sa.sin_addr.s_addr = cfg->bind_net;
-    if ((bind(fd, (const struct sockaddr *)&sa, sizeof(sa)) != 0) ||
+    if (family == AF_INET6) {
+        const int zero = 0;
+        if (setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero)) !=
+            0) {
+            int err = errno;
+            (void)v380_net_close(fd);
+            return -err;
+        }
+    }
+    struct sockaddr_storage sa;
+    socklen_t slen = v380_net_to_sockaddr(&cfg->bind_addr, cfg->rtsp_port, &sa);
+    if ((slen == 0u) || (bind(fd, (const struct sockaddr *)&sa, slen) != 0) ||
         (listen(fd, V380_RTSP_LISTEN_BACKLOG) != 0)) {
-        int err = errno;
+        int err = (slen == 0u) ? EINVAL : errno;
         /* A failed setup has no recovery path for the descriptor. */
         (void)v380_net_close(fd);
         return -err;
     }
     /* Port 0 asks for an ephemeral port; the tests use it. */
-    struct sockaddr_in actual;
+    struct sockaddr_storage actual;
     socklen_t alen = sizeof(actual);
     if (getsockname(fd, (struct sockaddr *)&actual, &alen) != 0) {
         int err = errno;
@@ -2845,7 +2906,7 @@ static int open_listener(v380_rtsp_server *rs, const v380_server_config *cfg)
         return -err;
     }
     rs->lfd = fd;
-    rs->port = ntohs(actual.sin_port);
+    rs->port = v380_net_sockaddr_port((const struct sockaddr *)&actual);
     return 0;
 }
 
@@ -2862,7 +2923,7 @@ int v380_rtsp_init(v380_rtsp_server *rs, v380_loop *loop,
     (void)memset(rs, 0, sizeof(*rs));
     rs->cams = cams;
     rs->cam_count = cam_count;
-    rs->bind_net = cfg->bind_net;
+    rs->bind_addr = cfg->bind_addr;
     rs->lfd = -1;
     rs->lwatch = -1;
     for (uint32_t i = 0; i < V380_RTSP_MAX_CLIENTS; i++) {

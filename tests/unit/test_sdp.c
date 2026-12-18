@@ -104,6 +104,21 @@ static int invalid_cache_falls_back(void)
     return 0;
 }
 
+static int ipv6_origin_and_connection(void)
+{
+    v380_sdp_input in;
+    char out[V380_SDP_MAX];
+    size_t n = 0;
+    fill_input(&in, NULL);
+    in.address = "2001:db8::1";
+    in.ipv6 = true;
+    CHECK(v380_sdp_build(&in, out, sizeof(out), &n));
+    CHECK(strstr(out, "o=- 0 0 IN IP6 2001:db8::1\r\n") != NULL);
+    CHECK(strstr(out, "c=IN IP6 2001:db8::1\r\n") != NULL);
+    CHECK(strstr(out, "IN IP4") == NULL);
+    return 0;
+}
+
 static int rejects_bad_parameters(void)
 {
     v380_sdp_input in;
@@ -132,6 +147,7 @@ int main(void)
     RUN(with_audio_track);
     RUN(with_parameter_sets);
     RUN(invalid_cache_falls_back);
+    RUN(ipv6_origin_and_connection);
     RUN(rejects_bad_parameters);
     return test_report();
 }

@@ -134,7 +134,7 @@ static bool harness_init(void)
     cache_params(&g_cam.streams[V380_STREAM_SD]);
     v380_server_config srv;
     (void)memset(&srv, 0, sizeof(srv));
-    srv.bind_net = htonl(INADDR_LOOPBACK);
+    (void)v380_net_ip_parse("127.0.0.1", 9u, &srv.bind_addr);
     srv.rtsp_port = 0u; /* ephemeral loopback listener */
     (void)memcpy(srv.bind, "127.0.0.1", sizeof("127.0.0.1"));
     g_rs = &g_server;

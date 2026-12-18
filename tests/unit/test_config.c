@@ -118,7 +118,7 @@ static int ok_full(void)
     CHECK(load_str(text, &cfg, err, sizeof(err)) == V380_CONFIG_OK);
     CHECK(strcmp(cfg.server.bind, "192.0.2.1") == 0);
     CHECK(strcmp(cfg.server.http_bind, "192.0.2.1") == 0);
-    CHECK(cfg.server.http_bind_net == cfg.server.bind_net);
+    CHECK(v380_net_ip_equal(&cfg.server.http_bind_addr, &cfg.server.bind_addr));
     CHECK(cfg.server.auth_password_len == 0u);
     CHECK(cfg.server.rtsp_port == 9554);
     CHECK(cfg.server.http_port == 9080);
@@ -181,7 +181,7 @@ static int ok_defaults(void)
     CHECK(load_cam(full_body, &cfg, err, sizeof(err)) == V380_CONFIG_OK);
     CHECK(strcmp(cfg.server.bind, "127.0.0.1") == 0);
     CHECK(strcmp(cfg.server.http_bind, "127.0.0.1") == 0);
-    CHECK(cfg.server.http_bind_net == cfg.server.bind_net);
+    CHECK(v380_net_ip_equal(&cfg.server.http_bind_addr, &cfg.server.bind_addr));
     CHECK(cfg.server.rtsp_port == 8554);
     CHECK(cfg.server.http_port == 8080);
     CHECK(cfg.server.log_level == V380_LOG_INFO);
@@ -195,6 +195,34 @@ static int ok_defaults(void)
 }
 
 /* Separate HTTP listen address and the optional Digest credential block. */
+static int server_ipv6_bind(void)
+{
+    CHECK(write_pw("pw", 0600) == 0);
+    char text[1024];
+    (void)snprintf(text, sizeof(text),
+                   "[server]\nbind = ::1\nhttp_bind = ::\n"
+                   "[camera front]\n%s",
+                   full_body);
+    v380_config cfg;
+    char err[V380_CONFIG_ERROR_MAX];
+    CHECK(load_str(text, &cfg, err, sizeof(err)) == V380_CONFIG_OK);
+    CHECK(strcmp(cfg.server.bind, "::1") == 0);
+    CHECK(strcmp(cfg.server.http_bind, "::") == 0);
+    CHECK(cfg.server.bind_addr.family == AF_INET6);
+    CHECK(cfg.server.http_bind_addr.family == AF_INET6);
+    CHECK(v380_net_ip_is_loopback(&cfg.server.bind_addr));
+    CHECK(v380_net_ip_is_any(&cfg.server.http_bind_addr));
+    CHECK(
+        !v380_net_ip_equal(&cfg.server.bind_addr, &cfg.server.http_bind_addr));
+    v380_config_zero(&cfg);
+
+    (void)snprintf(text, sizeof(text),
+                   "[server]\nbind = [::1]\n[camera front]\n%s", full_body);
+    CHECK(load_str(text, &cfg, err, sizeof(err)) == V380_CONFIG_E_VALUE);
+    CHECK(strstr(err, "IPv4 or IPv6 literal") != NULL);
+    return 0;
+}
+
 static int server_http_bind_and_auth(void)
 {
     CHECK(write_pw("auth-secret", 0600) == 0);
@@ -209,7 +237,8 @@ static int server_http_bind_and_auth(void)
     CHECK(load_str(text, &cfg, err, sizeof(err)) == V380_CONFIG_OK);
     CHECK(strcmp(cfg.server.bind, "192.0.2.1") == 0);
     CHECK(strcmp(cfg.server.http_bind, "127.0.0.1") == 0);
-    CHECK(cfg.server.http_bind_net != cfg.server.bind_net);
+    CHECK(
+        !v380_net_ip_equal(&cfg.server.http_bind_addr, &cfg.server.bind_addr));
     CHECK(strcmp(cfg.server.auth_user, "operator") == 0);
     CHECK(strcmp(cfg.server.auth_password_file, PW_PATH) == 0);
     CHECK(cfg.server.auth_password_len == 11u);
@@ -246,7 +275,7 @@ static int server_http_bind_and_auth(void)
                    "[server]\nhttp_bind = 192.0.2\n[camera front]\n%s",
                    full_body);
     CHECK(load_str(text, &cfg, err, sizeof(err)) == V380_CONFIG_E_VALUE);
-    CHECK(strstr(err, "http_bind must be an IPv4 literal") != NULL);
+    CHECK(strstr(err, "http_bind must be an IPv4 or IPv6 literal") != NULL);
     v380_config_zero(&cfg);
 
     (void)snprintf(text, sizeof(text),
@@ -930,6 +959,7 @@ int main(void)
     RUN(stream_mode_quiet);
     RUN(ok_defaults);
     RUN(server_http_bind_and_auth);
+    RUN(server_ipv6_bind);
     RUN(ok_comments_and_crlf);
     RUN(ok_pw_variants);
     RUN(err_unknown_keys);

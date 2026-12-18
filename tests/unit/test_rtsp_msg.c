@@ -250,6 +250,10 @@ static int url_shapes(void)
     CHECK((u.authority.n == 0u) && (u.quality == V380_STREAM_HD));
     CHECK(v380_rtsp_parse_url(sp("RTSP://Host/cam/x/sd"), &u));
     CHECK((span_eq(u.authority, "Host") && (u.quality == V380_STREAM_SD)));
+    CHECK(
+        v380_rtsp_parse_url(sp("rtsp://[2001:db8::1]:8554/cam/front/sd"), &u));
+    CHECK((span_eq(u.authority, "[2001:db8::1]:8554") &&
+           span_eq(u.name, "front") && (u.quality == V380_STREAM_SD)));
     return 0;
 }
 

@@ -11,6 +11,7 @@
 #include <stdint.h>
 
 #include "v380/log.h"
+#include "v380/net.h"
 
 #define V380_CONFIG_MAX_CAMERAS 16
 #define V380_CONFIG_NAME_MAX 64
@@ -71,10 +72,12 @@ typedef struct {
 #define V380_CONFIG_DEFAULT_BIND "127.0.0.1"
 
 typedef struct {
-    char bind[16]; /* INET_ADDRSTRLEN; RTSP and default HTTP listen address */
-    uint32_t bind_net;  /* network byte order */
-    char http_bind[16]; /* HTTP/ONVIF listen address; defaults to bind */
-    uint32_t http_bind_net;
+    /* RTSP and default HTTP listen addresses: IPv4 or IPv6 literals, with
+     * "::" serving both address families on a dual-stack listener. */
+    char bind[V380_IP_STR_MAX];
+    v380_ip_addr bind_addr;
+    char http_bind[V380_IP_STR_MAX]; /* HTTP/ONVIF; defaults to bind */
+    v380_ip_addr http_bind_addr;
     uint16_t rtsp_port;
     uint16_t http_port;
     v380_log_level log_level;

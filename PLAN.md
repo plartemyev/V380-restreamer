@@ -144,6 +144,7 @@ Dependency policy:
 - No libxml2; ONVIF needs only a bounded subset and accepting arbitrary XML
   entities would be a security risk.
 - No DNS resolution in the service; camera addresses are IPv4 literals.
+  Listener `bind`/`http_bind` accept IPv4 or IPv6 literals (`::` dual-stack).
 
 ---
 
@@ -435,23 +436,32 @@ NEW ─> OPTIONS/DESCRIBE ─> SETUP ─> READY ─> PLAY ─> STREAMING ─> TE
 
 - SIGTERM/SIGINT via signalfd: stop accepting, close camera sockets, flush
   RTSP BYE/TEARDOWN best-effort, zero keys, close fds, exit 0 within 5 s.
-- SIGHUP: parse/validate new config. v1 may reconnect cameras whose config
-  changed and leave identical ones untouched. If this is too complex, document
-  that SIGHUP performs a controlled full restart of camera streams; RTSP
-  clients may see a short interruption. In v1 SIGHUP is handled exactly like
-  SIGTERM (a graceful stop): run under a supervisor with restart-on-success
-  (systemd `Restart=always`) when SIGHUP should trigger a restart. Reloading
-  config in place is deferred to a later milestone.
-- Systemd unit sets `TimeoutStopSec=10`, `KillSignal=SIGTERM`.
+- SIGHUP parses and validates the configuration into a spare buffer first; a
+  rejected configuration is logged as `reload_failed` and the running service
+  is left untouched. A valid configuration replaces the service in place:
+  listeners and camera sessions restart with the new configuration (RTSP
+  clients see a short interruption), secrets are zeroized, and the log level
+  is updated. A termination signal in the same signalfd burst wins over
+  SIGHUP.
+- The service sends systemd `READY=1` after the listeners are up, pings
+  `WATCHDOG=1` at half of `WATCHDOG_USEC` on a loop timer, and sends
+  `STOPPING=1` on final shutdown (a reload does not send it). This is one
+  datagram to `$NOTIFY_SOCKET`; libsystemd is not linked.
+- Systemd unit uses `Type=notify`, `WatchdogSec=30s`, `NotifyAccess=main`,
+  `ExecReload=/bin/kill -HUP $MAINPID`, `TimeoutStopSec=10`,
+  `KillSignal=SIGTERM`, and `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`.
 
 ---
 
 ## 7. Networking and event loop
 
-- IPv4 only in v1; `bind` is an IPv4 literal for RTSP (default
-  `127.0.0.1`); `http_bind` optionally selects a separate HTTP/ONVIF address
-  (default: `bind`).
-- `socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)`.
+- Listeners accept IPv4 or IPv6 literals: `bind` selects the RTSP address
+  (default `127.0.0.1`) and `http_bind` optionally a separate HTTP/ONVIF
+  address (default `bind`). An IPv6 listener sets `IPV6_V6ONLY=0` so `::`
+  serves both families; IPv4-mapped peers normalize to IPv4 for SDP/ONVIF
+  URLs, per-IP counters and UDP transport selection. Camera addresses remain
+  IPv4 literals.
+- `socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)`.
   Accepted sockets are made nonblocking and close-on-exec with `accept()`
   plus `fcntl()`: `accept4()` is a GNU extension and would need
   `_GNU_SOURCE`, which the rule 8 feature-macro allowlist does not admit.
@@ -476,7 +486,9 @@ NEW ─> OPTIONS/DESCRIBE ─> SETUP ─> READY ─> PLAY ─> STREAMING ─> TE
   deadline; no per-connection timerfd.
 - `signalfd` for SIGTERM/SIGINT/SIGHUP; block signals in all threads.
 - Random material (session ids, SSRCs, sequence numbers, password keys) comes
-  from libcrypto `RAND_bytes` through the `crypto` module (section 9).
+  from libcrypto `RAND_bytes` through the `crypto` module (section 9). Backoff
+  jitter is not security material: each camera uses a xorshift64* PRNG seeded
+  once at startup and has no RNG-failure path.
 - No DNS. Camera IP and bind addresses are literals. This avoids resolver
   stalls and accidental cloud lookups.
 - Per-connection output ring buffer with high/low watermarks. Never call
@@ -977,7 +989,9 @@ v380-restreamer --help
   RTP/FU-A and interleaved framing of a maximum-size access unit.
 - Event loop watcher table: 320 slots (32 camera streams + 32 control
   channels + 64 RTSP clients x up to 3 watchers for control + video/audio
-  UDP RTCP + 32 HTTP + 2 listeners).
+  UDP RTCP + 32 HTTP + 2 listeners) and timer table 256 slots (16 cameras x
+  (2 streams x 3 timers + 1 PTZ) + 64 RTSP + 32 HTTP + stats + watchdog =
+  210), both enforced by compile-time static assertions in `src/service.c`.
 - Max frame: 8 MiB; max fragment: 64 KiB; max audio payload: 1 KiB (496 bytes
   observed).
 
@@ -991,7 +1005,7 @@ v380-restreamer --help
   `PrivateDevices`, `PrivateUsers`, `ProtectSystem=strict`, `ProtectHome=true`,
   `ProtectKernelTunables`, `ProtectKernelModules`, `ProtectKernelLogs`,
   `ProtectControlGroups`, `ProtectClock`, `ProtectHostname`,
-  `ProtectProc=invisible`, `RestrictAddressFamilies=AF_INET`,
+  `ProtectProc=invisible`, `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`,
   `RestrictNamespaces`, `RestrictRealtime`, `RestrictSUIDSGID`,
   `LockPersonality`, `MemoryDenyWriteExecute`, `SystemCallArchitectures=native`,
   `SystemCallFilter=@system-service`, `UMask=0077`.
@@ -1197,12 +1211,13 @@ a directive.
 | `#ifdef` | `src/assert.c` | `V380_ASSERT_ABORT`: debug/fuzz builds abort after logging an assertion failure |
 
 Heap calls (rule 3). A heap entry point may be called only from a function
-in this table. Every row but the last runs at startup or shutdown.
+in this table. Every row but the last runs at startup, SIGHUP reload or
+shutdown.
 
 | Function | Location | Justification |
 |---|---|---|
-| `open_config_file` | `src/config.c` | startup: the configuration stream |
-| `v380_config_load` | `src/config.c` | startup: closes the configuration stream |
+| `open_config_file` | `src/config.c` | startup and SIGHUP reload: the configuration stream |
+| `v380_config_load` | `src/config.c` | startup and SIGHUP reload: closes the configuration stream |
 | `v380_loop_new` | `src/loop.c` | startup: the reactor and its tables |
 | `v380_loop_free` | `src/loop.c` | shutdown |
 | `v380_camera_init` | `src/camera.c` | startup: frame buffers and one cipher context per stream |
@@ -1645,11 +1660,14 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+Type=notify
 User=v380
 Group=v380
 ExecStart=/usr/bin/v380-restreamer --config /etc/v380-restreamer/v380.conf
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
+WatchdogSec=30s
+NotifyAccess=main
 RestartSec=5
 TimeoutStopSec=10
 KillSignal=SIGTERM
@@ -1667,7 +1685,7 @@ ProtectControlGroups=true
 ProtectClock=true
 ProtectHostname=true
 ProtectProc=invisible
-RestrictAddressFamilies=AF_INET
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 RestrictNamespaces=true
 RestrictRealtime=true
 RestrictSUIDSGID=true

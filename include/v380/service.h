@@ -30,8 +30,9 @@
 [[nodiscard]] int v380_service_init(v380_loop *loop, const v380_config *cfg);
 
 /* Closes all RTSP clients and camera sessions; safe to call once before
- * loop teardown. */
-void v380_service_shutdown(void);
+ * loop teardown. When stopping is true, sends systemd STOPPING=1 first; the
+ * in-process SIGHUP reload passes false and immediately re-initializes. */
+void v380_service_shutdown(bool stopping);
 
 /* Frame bus (PLAN.md section 5.1): hands one decrypted, validated video
  * access unit of a camera stream to its RTSP subscribers. au is the

@@ -967,19 +967,56 @@ static bool dispatch_ptz(const v380_onvif_ctx *ctx, const soap_req *req,
     return false;
 }
 
+/* Formats a URL host: IPv6 literals are bracketed, other hosts unchanged. */
+static bool url_host(const char *host, char *buf, size_t cap)
+{
+    if (!V380_ASSERT(host != NULL) || !V380_ASSERT(buf != NULL) ||
+        !V380_ASSERT(cap > 0u)) {
+        return false;
+    }
+    int n = 0;
+    if ((strchr(host, ':') != NULL) && (host[0] != '[')) {
+        n = snprintf(buf, cap, "[%s]", host);
+    } else {
+        n = snprintf(buf, cap, "%s", host);
+    }
+    return V380_ASSERT((n > 0) && ((size_t)n < cap));
+}
+
+/* Copies ctx into local with its host formatted for URLs. */
+static bool url_ctx(const v380_onvif_ctx *ctx, v380_onvif_ctx *local,
+                    char *host_buf, size_t cap)
+{
+    if (!V380_ASSERT(ctx != NULL) || !V380_ASSERT(local != NULL) ||
+        !V380_ASSERT(host_buf != NULL) || !V380_ASSERT(cap > 0u)) {
+        return false;
+    }
+    if (!url_host(ctx->host, host_buf, cap)) {
+        return false;
+    }
+    *local = *ctx;
+    local->host = host_buf;
+    return true;
+}
+
 bool v380_onvif_handle(const v380_onvif_ctx *ctx, const char *xml,
                        size_t xml_len, char *out, size_t out_cap,
                        size_t *out_len, unsigned *http_status)
 {
     if (!V380_ASSERT((ctx != NULL) && (out != NULL) && (out_len != NULL) &&
-                     (http_status != NULL)) ||
+                     (http_status != NULL) && (ctx->host != NULL)) ||
         !V380_ASSERT((xml != NULL) || (xml_len == 0u)) ||
-        !V380_ASSERT(ctx->host != NULL) ||
         !V380_ASSERT((ctx->service == V380_ONVIF_DEVICE) ||
                      (ctx->service == V380_ONVIF_MEDIA) ||
                      (ctx->service == V380_ONVIF_PTZ))) {
         return false;
     }
+    v380_onvif_ctx local;
+    char host_buf[96];
+    if (!url_ctx(ctx, &local, host_buf, sizeof(host_buf))) {
+        return false;
+    }
+    ctx = &local;
     soap_req req;
     v380_xml_err xrc = parse_soap(xml, xml_len, &req);
     if (xrc != V380_XML_OK) {
@@ -991,9 +1028,7 @@ bool v380_onvif_handle(const v380_onvif_ctx *ctx, const char *xml,
     }
     xml_buf b = {out, out_cap, 0u, false};
     bool ok = xbuf_printf(&b, "%s", SOAP_NS_HEAD);
-    bool matched = false;
-    bool not_found = false;
-    bool faulted = false;
+    bool matched = false, not_found = false, faulted = false;
     if (ok) {
         if (ctx->service == V380_ONVIF_DEVICE) {
             ok = dispatch_device(ctx, &req, &b, &matched);

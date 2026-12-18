@@ -11,16 +11,33 @@
 #include "v380/camera.h"
 #include "v380/http.h"
 #include "v380/log.h"
+#include "v380/notify.h"
 #include "v380/rtsp.h"
 
 #include <errno.h>
 #include <string.h>
+
+/* Worst-case demands on the fixed event-loop tables (rule 2). Every constant
+ * below is part of the capacity contract; a change that would outgrow the
+ * tables fails to compile instead of exhausting them at runtime. */
+static_assert(((size_t)V380_CONFIG_MAX_CAMERAS *
+               ((size_t)V380_STREAM_COUNT * 3u + 1u)) +
+                  (size_t)V380_RTSP_MAX_CLIENTS +
+                  (size_t)V380_HTTP_MAX_CLIENTS + 2u <=
+              (size_t)V380_LOOP_MAX_TIMERS);
+static_assert(((size_t)V380_CONFIG_MAX_CAMERAS * (size_t)V380_STREAM_COUNT *
+               2u) +
+                  (size_t)V380_RTSP_MAX_CLIENTS * 3u +
+                  (size_t)V380_HTTP_MAX_CLIENTS + 2u <=
+              (size_t)V380_LOOP_MAX_WATCHERS);
 
 typedef struct {
     v380_loop *loop;
     const v380_config *cfg;
     bool started;
     int stats_timer;
+    int watchdog_timer;
+    v380_notify notify;
     v380_camera cameras[V380_CONFIG_MAX_CAMERAS];
     v380_rtsp_server rtsp;
     v380_http_server http;
@@ -130,6 +147,43 @@ static int init_servers(v380_loop *loop, const v380_config *cfg)
     return 0;
 }
 
+/* Initializes the notify socket and arms the systemd watchdog ping timer
+ * when WATCHDOG_USEC asks for one. On a timer-table failure tears the whole
+ * service down again and returns the negative errno. */
+static int start_notify(v380_loop *loop, const v380_config *cfg)
+{
+    if (!V380_ASSERT(loop != NULL) || !V380_ASSERT(cfg != NULL)) {
+        return -EINVAL;
+    }
+    int nrc = v380_notify_init(&v380_svc.notify);
+    if (nrc != 0) {
+        v380_log(V380_LOG_WARN, "service", "notify_init_failed", "rc=%d", nrc);
+    }
+    uint32_t wd_ms = v380_notify_watchdog_ms(&v380_svc.notify);
+    if (wd_ms == 0u) {
+        return 0;
+    }
+    v380_svc.watchdog_timer =
+        v380_loop_timer(loop, wd_ms, V380_LK_WATCHDOG_TIMER, 0u, wd_ms);
+    if (v380_svc.watchdog_timer >= 0) {
+        return 0;
+    }
+    int rc = v380_svc.watchdog_timer;
+    v380_svc.watchdog_timer = -1;
+    if (v380_svc.stats_timer >= 0) {
+        v380_loop_timer_cancel(loop, v380_svc.stats_timer);
+        v380_svc.stats_timer = -1;
+    }
+    v380_svc.started = false;
+    v380_notify_close(&v380_svc.notify);
+    v380_http_shutdown(&v380_svc.http, loop);
+    v380_rtsp_shutdown(&v380_svc.rtsp, loop);
+    shutdown_cameras(cfg->camera_count, loop);
+    (void)memset(&v380_svc, 0, sizeof(v380_svc));
+    v380_log(V380_LOG_ERROR, "service", "watchdog_timer_failed", "rc=%d", rc);
+    return rc;
+}
+
 int v380_service_init(v380_loop *loop, const v380_config *cfg)
 {
     if (!V380_ASSERT(loop != NULL) || !V380_ASSERT(cfg != NULL) ||
@@ -143,6 +197,7 @@ int v380_service_init(v380_loop *loop, const v380_config *cfg)
     v380_svc.loop = loop;
     v380_svc.cfg = cfg;
     v380_svc.stats_timer = -1;
+    v380_svc.watchdog_timer = -1;
     v380_svc.started = true;
     bool on_demand = !cfg->server.always_on;
     for (size_t i = 0; i < cfg->camera_count; i++) {
@@ -164,12 +219,17 @@ int v380_service_init(v380_loop *loop, const v380_config *cfg)
         (void)memset(&v380_svc, 0, sizeof(v380_svc));
         return rc;
     }
+    rc = start_notify(loop, cfg);
+    if (rc != 0) {
+        return rc;
+    }
     v380_log(V380_LOG_INFO, "service", "started", "cameras=%zu mode=%s",
              cfg->camera_count, on_demand ? "on_demand" : "always");
+    v380_notify_ready(&v380_svc.notify);
     return 0;
 }
 
-void v380_service_shutdown(void)
+void v380_service_shutdown(bool stopping)
 {
     if (!V380_ASSERT(v380_svc.started)) {
         return;
@@ -179,9 +239,16 @@ void v380_service_shutdown(void)
         v380_svc.started = false;
         return;
     }
+    if (stopping) {
+        v380_notify_stopping(&v380_svc.notify);
+    }
     if (v380_svc.stats_timer >= 0) {
         v380_loop_timer_cancel(v380_svc.loop, v380_svc.stats_timer);
         v380_svc.stats_timer = -1;
+    }
+    if (v380_svc.watchdog_timer >= 0) {
+        v380_loop_timer_cancel(v380_svc.loop, v380_svc.watchdog_timer);
+        v380_svc.watchdog_timer = -1;
     }
     log_stats();
     /* Prevent client_close() from pushing demand updates to cameras that are
@@ -191,6 +258,7 @@ void v380_service_shutdown(void)
     v380_http_shutdown(&v380_svc.http, v380_svc.loop);
     v380_rtsp_shutdown(&v380_svc.rtsp, v380_svc.loop);
     shutdown_cameras(v380_svc.cfg->camera_count, v380_svc.loop);
+    v380_notify_close(&v380_svc.notify);
     (void)memset(&v380_svc, 0, sizeof(v380_svc));
 }
 
@@ -248,6 +316,9 @@ void v380_service_dispatch(v380_loop_kind kind, uint32_t id, uint32_t events)
         break;
     case V380_LK_HTTP_TIMER:
         v380_http_on_timer(&v380_svc.http, id, v380_svc.loop);
+        break;
+    case V380_LK_WATCHDOG_TIMER:
+        v380_notify_watchdog(&v380_svc.notify);
         break;
     case V380_LK_PTZ_TIMER:
         if (V380_ASSERT(id < (uint32_t)v380_svc.cfg->camera_count)) {

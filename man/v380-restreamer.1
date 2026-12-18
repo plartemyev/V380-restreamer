@@ -88,14 +88,16 @@ than 1024 bytes, and files exceeding 4096 lines are rejected.
 Optional global section:
 .TP
 .B bind
-IPv4 literal address for the RTSP listener and, unless
+IPv4 or IPv6 literal address for the RTSP listener and, unless
 .B http_bind
 is set, the HTTP/ONVIF listener (default
 .BR 127.0.0.1 ).
-No DNS resolution is performed.
+The IPv6 wildcard
+.B ::
+listens dual-stack for IPv4 and IPv6; no DNS resolution is performed.
 .TP
 .B http_bind
-Optional IPv4 literal address for the HTTP/ONVIF listener (default:
+Optional IPv4 or IPv6 literal address for the HTTP/ONVIF listener (default:
 .BR bind ).
 .TP
 .B rtsp_port
@@ -256,18 +258,28 @@ camera's
 is on).
 .SH SIGNALS
 .TP
-.B SIGTERM, SIGINT, SIGHUP
+.B SIGTERM, SIGINT
 Perform a graceful shutdown: stop listeners, send best-effort RTCP BYE to
 playing RTSP clients, close camera sessions, zeroize secret material with
 .BR OPENSSL_cleanse (3),
 log final per-stream statistics, and exit 0.
-Under
-.BR systemd (1)
-with
-.BR Restart=always ,
-sending
+.TP
 .B SIGHUP
-triggers a clean restart that reloads configuration.
+Reload the configuration in place. The file is parsed and validated first;
+on error the failure is logged and the running service is left untouched. A
+valid configuration restarts listeners and camera sessions, so RTSP clients
+see a short interruption. Under
+.BR systemd (1),
+.B systemctl reload
+sends this signal.
+.PP
+Under
+.BR systemd (1),
+readiness and watchdog notifications are sent to the notify socket without
+linking libsystemd (the unit uses
+.BR Type=notify
+and
+.BR WatchdogSec=30s ).
 .SH EXIT STATUS
 .TP
 .B 0

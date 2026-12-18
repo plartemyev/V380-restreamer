@@ -12,9 +12,9 @@ project(
   ],
 )
 
-# Strict warning set per PLAN.md section 16; werror is opt-in (CI passes
+# Strict warning set (ARCHITECTURE.md build/CI notes); werror is opt-in (CI passes
 # -Dwerror=true explicitly) so newer compilers do not break distribution
-# builds. -Wvla and -Walloca make the rule 3 ban on variable-length arrays
+# builds. -Wvla and -Walloca make the ban on variable-length arrays
 # and alloca() a compiler error.
 add_project_arguments(
   [
@@ -28,11 +28,11 @@ add_project_arguments(
 
 v380_inc = include_directories('include')
 v380_threads = dependency('threads') # pthread_sigmask(3) in the loop
-# AES-128-ECB and random bytes via EVP only (PLAN.md section 9).
+# AES-128-ECB and random bytes via EVP only.
 v380_crypto = dependency('libcrypto', version: '>=3.0')
 v380_version_define = '-DV380_VERSION="@0@"'.format(meson.project_version())
 
-# PLAN.md section 16: run the unit suite under valgrind when it is available;
+# Run the unit suite under valgrind when it is available;
 # CI installs valgrind before configuring and runs
 # `meson test --setup=valgrind --suite=unit`.
 valgrind = find_program('valgrind', required: false)
@@ -53,7 +53,7 @@ endif
 subdir('src')
 subdir('tests')
 
-# Packaging and install rules (PLAN.md sections 4, 19 M8, and 21).
+# Packaging and install rules.
 install_man('man/v380-restreamer.1')
 install_data(
   'packaging/v380-restreamer.conf.example',

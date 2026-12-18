@@ -1,8 +1,8 @@
 # V380 Restreamer: notes for coding agents
 
 Project-specific findings. The cross-cutting rules are in the user's global
-`AGENTS.md`; read `README.md`, `CONTRIBUTING.md` and PLAN.md section 16.1
-first.
+`AGENTS.md`; read `README.md`, `CONTRIBUTING.md` and `ARCHITECTURE.md`
+section 16.1 first.
 
 ## Builds and gates
 
@@ -19,9 +19,9 @@ first.
   `DEBUGINFOD_URLS=https://debuginfod.archlinux.org` first: valgrind needs
   the debuginfo of Arch's stripped `ld.so`.
 - `meson test --suite rules` is the Power-of-Ten gate. Its exceptions are
-  the tables of PLAN.md section 16.1: add a row with a justification rather
-  than touching the checker, and extend `tests/rules/fixtures` when a check
-  changes.
+  the tables of `tests/rules/exceptions.toml`: add a row with a justification
+  rather than touching the checker, and extend `tests/rules/fixtures` when a
+  check changes.
 - Binding the default RTSP port 8554 failed with EADDRINUSE during M4
   testing, and nothing listens on it at other times: do not rely on it. The
   tests never bind it; each one takes a free port from
@@ -80,12 +80,14 @@ first.
 - `v380_camera_stream::session` (the cmd 1168 session) is intentionally
   stored and zeroized but not read in v1: it is reserved for later
   PTZ/ONVIF uplink stages. Do not remove it as dead state; see the comment
-  in `include/v380/camera.h` and PLAN.md section 6.1.
+  in `include/v380/camera.h` and ARCHITECTURE.md section 6.1.
 
 ## Documents
 
-- PLAN.md contains box-drawing diagrams. The `edit` tool cannot match those
-  glyphs: rewrite such regions by line index (see the `opencode-harness`
-  skill), then check `git diff --stat` for an accidental whole-file change.
-- The rule tables of PLAN.md section 16.1 are machine-read by the gate:
-  keep their code spans and three-cell rows exact.
+- ARCHITECTURE.md contains box-drawing diagrams. The `edit` tool cannot
+  match those glyphs: rewrite such regions by line index (see the
+  `opencode-harness` skill), then check `git diff --stat` for an accidental
+  whole-file change.
+- `tests/rules/exceptions.toml` is machine-read by the gate: keep its rows
+  valid (key, location, justification; optional count), and keep the
+  `callbacks` rows in sync with the sink tables.

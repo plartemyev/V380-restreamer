@@ -1,6 +1,6 @@
 # Configuration
 
-Normative format: `PLAN.md` section 13.1. The parser is a strict INI subset:
+Normative format: `ARCHITECTURE.md` section 13.1. The parser is a strict INI subset:
 unknown keys or sections, duplicates, and malformed lines are errors reported
 with file and line. There are no includes, no environment expansion, and no
 multiline values.

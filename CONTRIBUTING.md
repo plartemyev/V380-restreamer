@@ -45,17 +45,20 @@ tests.
 - Check every length and allocation; no silent truncation.
 - `[[nodiscard]]` on status-returning functions; explicit error enums.
 - No global mutable state beyond the single service instance and the logging
-  configuration (see PLAN.md section 16.1 rule 6).
+  configuration (see `ARCHITECTURE.md` section 16.1 rule 6).
 - No `strcpy`, `sprintf`, `gets`, or unchecked string APIs.
 - Keep the hot path allocation-free where practical; use bounded pools.
 - Zeroize secrets with `v380_crypto_zero()` (`OPENSSL_cleanse`).
-- Follow PLAN.md section 16.1: no `T **` beyond the `argv` chain, at least two
-  assertions per function on average, and only the reviewed function-like
-  macros (`V380_ASSERT`, `V380_PRINTF_FMT`).
+- Follow the Power-of-Ten rules in `ARCHITECTURE.md` section 16.1: no `T **`
+  beyond the `argv` chain, invariant-only `V380_ASSERT` (no density target;
+  validate external input with ordinary error returns), plain `memcpy`/
+  `memmove`/`memset` statements, reviewed callback sink tables, and only the
+  reviewed function-like macros (`V380_ASSERT`, `V380_PRINTF_FMT`).
 - `meson test --suite rules` is the coding-rules gate
   (`tests/rules/check_rules.py`). It decides from the source text the rules
-  the text can decide and reads its exceptions from the tables of PLAN.md
-  section 16.1. A new exception is a row there with a justification; a row
+  the text can decide and reads its exceptions from
+  `tests/rules/exceptions.toml` (`directives`, `allocation`, `objects`,
+  `callbacks`). A new exception is a row there with a justification; a row
   that exempts nothing anymore fails the gate as stale.
 - Format with `clang-format` using `.clang-format`; keep includes sorted. The
   tree predates the config and is not mass-reformatted, so apply it to new and
@@ -85,7 +88,7 @@ transports), and wherever `cvlc` is installed it runs `rtsp-vlc`. Keep
 the VLC test: its client (live555) sends RTCP receiver reports behind its
 requests on the control connection, an interleaving neither the in-tree
 client nor FFmpeg produces, and it is what catches the class of bug
-listed under PLAN.md section 19 (M4).
+listed in `CHANGELOG.md` under M4.
 
 The gate's own detection power is tested too: `coding-rules-selftest` scans
 `tests/rules/fixtures/`, where a line marked `// Xn` must be reported for
@@ -99,7 +102,8 @@ scans, no packet bursts, and short sessions only.
 
 - Keep changes focused; one concern per pull request.
 - Include the motivation, protocol reference, and test evidence.
-- Update `PLAN.md` and `docs/PROTOCOL.md` if behavior or scope changes.
+- Update `ARCHITECTURE.md`, `PLAN.md` and `docs/PROTOCOL.md` if behavior or
+  scope changes.
 - Do not add generated binaries, captures, credentials, or vendor files.
 - Ensure CI is green and no new compiler warnings are introduced.
 

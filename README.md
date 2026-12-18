@@ -86,22 +86,26 @@ or `always`, up to 16 cameras with two streams each, `SIGHUP` in-place
 configuration reload, systemd `Type=notify` readiness with a watchdog ping,
 a sandboxed systemd unit with a `sysusers.d` entry and a man page.
 
+At start-up the service reserves virtual address space for the fixed data
+structures: the shared RTSP chunk pool (64 MiB) plus an 8 MiB frame assembly
+buffer for each configured stream. A fully populated 16-camera, two-stream
+configuration therefore reserves about 320 MiB of virtual memory; fewer
+streams reserve proportionally less. The pages are touched lazily, so resident
+memory (RSS) is much smaller (about 17-30 MiB in testing). On a 512 MB device
+or with `vm.overcommit_memory=2`, check that the overcommit policy allows this
+reservation before starting the service.
+
 **Code.** C23 on Linux/POSIX with OpenSSL libcrypto only; no FFmpeg or
 GStreamer. No heap allocation after start-up, no recursion and bounded loops,
 checked by the `rules` test suite where the source text allows.
 
 ## Roadmap
 
-The `v1.0.0` gate (milestone M9 in `PLAN.md`) is closed: the one-hour
+The `v1.0.0` gate (milestone M9 in `CHANGELOG.md`) is closed: the one-hour
 real-camera run and the unattended 24-hour mock soak both passed on this
 build.
 
-Later:
-
-- White light, starlight/IR and image-orientation commands (captured in
-  `docs/PROTOCOL.md`, not exposed yet).
-- PTZ zoom and diagonal moves, where the camera supports them.
-- H.265 and multi-lens cameras.
+See [PLAN.md](PLAN.md) for the roadmap, risks and open questions.
 
 Not planned: vendor cloud or P2P, transcoding, recording, snapshots or MJPEG,
 a web UI, full ONVIF conformance.
@@ -123,7 +127,10 @@ of `tests/mock/mock_camera.c`.
 
 ## Documentation
 
-- [PLAN.md](PLAN.md) - architecture, milestones, testing, risks
+- [ARCHITECTURE.md](ARCHITECTURE.md) - current design, state machines, coding rules
+- [PLAN.md](PLAN.md) - goals, roadmap, risks and open questions
+- [CHANGELOG.md](CHANGELOG.md) - release history and acceptance logs
+- [docs/adr/](docs/adr/) - architecture decision records
 - [docs/PROTOCOL.md](docs/PROTOCOL.md) - clean-room LAN wire specification
 - [docs/CONFIGURATION.md](docs/CONFIGURATION.md) - config format and CLI
 - [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) - installation, systemd sandboxing, firewall, NVR setup
@@ -149,10 +156,12 @@ cp packaging/v380-restreamer.conf.example v380.conf
 event loop), integration tests that play the mock stream through the in-tree
 client `tests/integration/rtsp_probe.c` over TCP and UDP, extra runs with
 FFmpeg and VLC when they are installed, and the `rules` suite, which checks
-the Power-of-Ten rules of `PLAN.md` section 16.1. CI runs the same suite with
+the Power-of-Ten rules of `ARCHITECTURE.md` section 16.1. CI runs the same suite with
 `-Werror` in digest-pinned Arch Linux containers, a portable matrix on
-Debian stable and Ubuntu 24.04 (x86_64 and arm64), and a job that fuzzes
-each parser and state-machine harness for ten minutes.
+Debian stable and Ubuntu 24.04 (x86_64 and arm64), a job that fuzzes each
+parser and state-machine harness for ten minutes, and a gcovr coverage job
+(80% line floor overall and per area for protocol/crypto/RTSP, parsers and
+the camera state machine).
 
 The other gates:
 

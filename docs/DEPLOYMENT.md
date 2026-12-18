@@ -134,6 +134,17 @@ The unit uses `Type=notify` with `WatchdogSec=30s`: the service sends
 `READY=1` once its listeners are up and pings the systemd watchdog from its
 event loop; systemd restarts it if the loop stops responding.
 
+### Memory and virtual-address reservation
+
+Start-up reserves virtual address space for the fixed-capacity data
+structures: the shared RTSP chunk pool (64 MiB) and an 8 MiB frame assembly
+buffer for every configured camera stream. The maximum configuration (16
+cameras, two streams each) therefore reserves about 320 MiB of virtual
+memory; a camera configured with one stream reserves 8 MiB. The pages are
+touched lazily, so RSS is only about 17-30 MiB in normal operation. With
+`vm.overcommit_memory=2` or on a 512 MB device, make sure the overcommit
+policy permits the reservation, or configure fewer streams.
+
 ### Reloading configuration
 
 `systemctl reload v380-restreamer` (or `kill -HUP`) reloads the configuration

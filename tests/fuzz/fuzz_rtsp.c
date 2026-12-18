@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
 /* libFuzzer harness for the RTSP text parser, the stream URL parser, the
- * SDP builder, and the RTP packetizer (PLAN.md sections 16 and 17, M4).
+ * SDP builder, and the RTP packetizer.
  * The input is parsed as a request head and as a stream URL, drives the
  * SDP builder through parameter-set lengths it carries, and is
  * packetized as if it were an access unit. Inputs are arbitrary bytes; no

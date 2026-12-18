@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 #
 # Integration test: M6 multi-camera and parallel streams against mock cameras
-# (PLAN.md sections 17 and 19, M6 acceptance). Scenarios:
+#. Scenarios:
 #   1. Two cameras x parallel SD+HD (4 concurrent streams) in always mode with
 #      concurrent TCP/UDP clients across all four streams and two clients on
 #      the same stream, plus per-stream and server stats checks.

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* Camera backoff unit tests (PLAN.md sections 6.1, 11, 17): the base delay
+/* Camera backoff unit tests : the base delay
  * sequence is 1 s, 2 s, 4 s, 8 s, 16 s, then the 30 s cap. The state machine
  * adds +/-20% jitter on top; this test pins the documented base. */
 
@@ -13,6 +13,43 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <time.h>
+
+static void sink_publish_frame(uint32_t camera_index, v380_stream_kind quality,
+                               const uint8_t *au, size_t len,
+                               const v380_h264_info *info, bool key_hint,
+                               uint64_t capture_ms)
+{
+    (void)camera_index;
+    (void)quality;
+    (void)au;
+    (void)len;
+    (void)info;
+    (void)key_hint;
+    (void)capture_ms;
+}
+
+static void sink_publish_audio(uint32_t camera_index, v380_stream_kind quality,
+                               const uint8_t *pcm, size_t packets,
+                               uint64_t capture_ms)
+{
+    (void)camera_index;
+    (void)quality;
+    (void)pcm;
+    (void)packets;
+    (void)capture_ms;
+}
+
+static void sink_stream_down(uint32_t camera_index, v380_stream_kind quality)
+{
+    (void)camera_index;
+    (void)quality;
+}
+
+static const v380_camera_sink g_camera_sink = {
+    .publish_frame = sink_publish_frame,
+    .publish_audio = sink_publish_audio,
+    .stream_down = sink_stream_down,
+};
 
 static int backoff_sequence(void)
 {
@@ -55,7 +92,7 @@ static int timer_enters_backoff(v380_cam_state state)
     v380_camera_config cfg;
     fill_camera_config(&cfg);
     v380_camera cam;
-    CHECK(v380_camera_init(&cam, &cfg, 0u, false) == 0);
+    CHECK(v380_camera_init(&cam, &cfg, 0u, false, &g_camera_sink) == 0);
     cam.streams[0].state = state;
     cam.streams[0].timer = -1; /* the fired handle is spent */
     struct timespec before;
@@ -111,7 +148,7 @@ static int stream_idle_timeout_path(void)
     return timer_enters_backoff(V380_CAM_STREAMING);
 }
 
-/* An unconfigured quality must stay in IDLE: start() skips it and no timer
+/* An unconfigured quality must stay in IDLE: start skips it and no timer
  * is armed for it. */
 static int unconfigured_stream_stays_idle(void)
 {
@@ -120,7 +157,7 @@ static int unconfigured_stream_stays_idle(void)
     v380_camera_config cfg;
     fill_camera_config(&cfg); /* only SD is configured */
     v380_camera cam;
-    CHECK(v380_camera_init(&cam, &cfg, 3u, false) == 0);
+    CHECK(v380_camera_init(&cam, &cfg, 3u, false, &g_camera_sink) == 0);
     CHECK(cam.streams[0].configured);
     CHECK(!cam.streams[1].configured);
     v380_camera_start(&cam, l);
@@ -148,7 +185,7 @@ static int timer_exhaustion_aborts(void)
     v380_camera_config cfg;
     fill_camera_config(&cfg);
     v380_camera cam;
-    CHECK(v380_camera_init(&cam, &cfg, 0u, false) == 0);
+    CHECK(v380_camera_init(&cam, &cfg, 0u, false, &g_camera_sink) == 0);
     v380_camera_start(&cam, l); /* aborts the loop on timer exhaustion */
 
     CHECK(v380_loop_run(l) == -ENOSPC);
@@ -168,7 +205,7 @@ static int on_demand_lifecycle(void)
     fill_camera_config(&cfg);
     cfg.has_stream[V380_STREAM_HD] = true;
     v380_camera cam;
-    CHECK(v380_camera_init(&cam, &cfg, 0u, true) == 0);
+    CHECK(v380_camera_init(&cam, &cfg, 0u, true, &g_camera_sink) == 0);
     v380_camera_start(&cam, l);
     /* Neither quality connects at startup in on_demand mode. */
     CHECK(cam.streams[0].state == V380_CAM_IDLE);
@@ -221,7 +258,7 @@ static int on_demand_lifecycle(void)
 }
 
 /* Control channel (docs/PROTOCOL.md section 4). Attaches fd as the stream's
- * control connection the way adopt_control() does, without the socket move.
+ * control connection the way adopt_control does, without the socket move.
  * CHECKV: a helper may not return a status. */
 static void attach_control(v380_camera_stream *st, v380_loop *l, int fd)
 {
@@ -250,7 +287,7 @@ static int ctrl_timer_sends_heartbeat(void)
     v380_camera_config cfg;
     fill_camera_config(&cfg);
     v380_camera cam;
-    CHECK(v380_camera_init(&cam, &cfg, 0u, false) == 0);
+    CHECK(v380_camera_init(&cam, &cfg, 0u, false, &g_camera_sink) == 0);
     v380_camera_stream *st = &cam.streams[0];
     int sv[2] = { -1, -1 };
     CHECK(open_pair(sv) == 0);
@@ -281,7 +318,7 @@ static int ctrl_data_is_ignored(void)
     v380_camera_config cfg;
     fill_camera_config(&cfg);
     v380_camera cam;
-    CHECK(v380_camera_init(&cam, &cfg, 0u, false) == 0);
+    CHECK(v380_camera_init(&cam, &cfg, 0u, false, &g_camera_sink) == 0);
     v380_camera_stream *st = &cam.streams[0];
     int sv[2] = { -1, -1 };
     CHECK(open_pair(sv) == 0);
@@ -312,7 +349,7 @@ static int ctrl_loss_enters_backoff(uint32_t events, v380_cam_state state)
     v380_camera_config cfg;
     fill_camera_config(&cfg);
     v380_camera cam;
-    CHECK(v380_camera_init(&cam, &cfg, 0u, false) == 0);
+    CHECK(v380_camera_init(&cam, &cfg, 0u, false, &g_camera_sink) == 0);
     v380_camera_stream *st = &cam.streams[0];
     int sv[2] = { -1, -1 };
     CHECK(open_pair(sv) == 0);
@@ -363,7 +400,7 @@ static int ptz_without_timer_stays_stopped(void)
     v380_camera_config cfg;
     fill_camera_config(&cfg);
     v380_camera cam;
-    CHECK(v380_camera_init(&cam, &cfg, 0u, false) == 0);
+    CHECK(v380_camera_init(&cam, &cfg, 0u, false, &g_camera_sink) == 0);
     v380_camera_stream *st = &cam.streams[0];
     int sv[2] = { -1, -1 };
     CHECK(open_pair(sv) == 0);
@@ -398,7 +435,7 @@ static int audio_cmd_written_on_timer(void)
     v380_camera_config cfg;
     fill_camera_config(&cfg);
     v380_camera cam;
-    CHECK(v380_camera_init(&cam, &cfg, 0u, false) == 0);
+    CHECK(v380_camera_init(&cam, &cfg, 0u, false, &g_camera_sink) == 0);
     v380_camera_stream *st = &cam.streams[0];
     int sv[2] = { -1, -1 };
     CHECK(open_pair(sv) == 0);
@@ -461,7 +498,7 @@ static int audio_partial_defers_ptz(void)
     v380_camera_config cfg;
     fill_camera_config(&cfg);
     v380_camera cam;
-    CHECK(v380_camera_init(&cam, &cfg, 0u, false) == 0);
+    CHECK(v380_camera_init(&cam, &cfg, 0u, false, &g_camera_sink) == 0);
     v380_camera_stream *st = &cam.streams[0];
     int sv[2] = { -1, -1 };
     CHECK(open_pair(sv) == 0);
@@ -513,7 +550,7 @@ static int ptz_partial_defers_audio_cmd(void)
     v380_camera_config cfg;
     fill_camera_config(&cfg);
     v380_camera cam;
-    CHECK(v380_camera_init(&cam, &cfg, 0u, false) == 0);
+    CHECK(v380_camera_init(&cam, &cfg, 0u, false, &g_camera_sink) == 0);
     v380_camera_stream *st = &cam.streams[0];
     int sv[2] = { -1, -1 };
     CHECK(open_pair(sv) == 0);
@@ -570,7 +607,7 @@ static int ptz_step_caps_hold(void)
         fill_camera_config(&cfg);
         cfg.ptz_step = step_mode[i];
         v380_camera cam;
-        CHECK(v380_camera_init(&cam, &cfg, 0u, false) == 0);
+        CHECK(v380_camera_init(&cam, &cfg, 0u, false, &g_camera_sink) == 0);
         v380_camera_stream *st = &cam.streams[0];
         int sv[2] = { -1, -1 };
         CHECK(open_pair(sv) == 0);
@@ -591,6 +628,53 @@ static int ptz_step_caps_hold(void)
         CHECK(v380_net_close(sv[1]) == V380_NET_OK);
         v380_loop_free(l);
     }
+    return 0;
+}
+
+/* The read-only views used by RTSP, HTTP and ONVIF report camera state,
+ * audio offer, H.264 cache and counters without exposing camera internals. */
+static int info_views(void)
+{
+    v380_loop *l = v380_loop_new();
+    CHECK(l != NULL);
+    v380_camera_config cfg;
+    fill_camera_config(&cfg);
+    cfg.has_stream[V380_STREAM_HD] = true;
+    cfg.audio = true;
+    v380_camera cam;
+    CHECK(v380_camera_init(&cam, &cfg, 0u, false, &g_camera_sink) == 0);
+    CHECK(strcmp(v380_camera_name(&cam), "front") == 0);
+    v380_camera_info ci;
+    v380_camera_info_get(&cam, &ci);
+    CHECK(strcmp(ci.name, "front") == 0);
+    CHECK(!ci.caps_known && !ci.ptz_cap && !ci.ptz_moving);
+    cam.caps_known = true;
+    cam.ptz_cap = true;
+    cam.ptz.moving = true;
+    cam.ptz.commands_total = 7u;
+    cam.ptz.dropped_total = 2u;
+    v380_camera_info_get(&cam, &ci);
+    CHECK(ci.caps_known && ci.ptz_cap && ci.ptz_moving);
+    CHECK((ci.ptz_commands_total == 7u) && (ci.ptz_dropped_total == 2u));
+    cam.streams[V380_STREAM_SD].stats.stream_ups = 1u;
+    cam.streams[V380_STREAM_SD].audio_enabled = true;
+    cam.streams[V380_STREAM_SD].h264.valid = true;
+    cam.streams[V380_STREAM_SD].fps = 15u;
+    cam.streams[V380_STREAM_SD].width = 640u;
+    cam.streams[V380_STREAM_SD].height = 360u;
+    cam.streams[V380_STREAM_SD].stats.video_frames = 42u;
+    cam.streams[V380_STREAM_SD].parser.malformed = 3u;
+    v380_stream_info si;
+    v380_stream_info_get(&cam, (size_t)V380_STREAM_SD, &si);
+    CHECK(si.configured && !si.streaming && si.audio_enabled);
+    CHECK(si.audio_offered && si.h264_valid);
+    CHECK((si.fps == 15u) && (si.width == 640u) && (si.height == 360u));
+    CHECK((si.stats.video_frames == 42u) && (si.malformed == 3u));
+    v380_stream_info_get(&cam, 99u, &si);
+    CHECK(!si.configured && (si.fps == 0u));
+    CHECK(strcmp(v380_camera_name(NULL), "") == 0);
+    v380_camera_shutdown(&cam, l);
+    v380_loop_free(l);
     return 0;
 }
 
@@ -615,5 +699,6 @@ int main(void)
     RUN(audio_partial_defers_ptz);
     RUN(ptz_partial_defers_audio_cmd);
     RUN(ptz_step_caps_hold);
+    RUN(info_views);
     return test_report();
 }

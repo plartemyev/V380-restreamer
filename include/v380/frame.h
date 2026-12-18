@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* Video frame layer (PLAN.md sections 8 step 6 and 10, docs/PROTOCOL.md
- * section 7): the 12-byte fragment header, ordered assembly into one frame
- * buffer, the 16-byte media header skip, strided 64/80-byte AES-128-ECB
+/* Video frame layer: the 12-byte fragment header, ordered assembly into
+ * one frame buffer, the 16-byte media header skip, strided 64/80-byte
+ * AES-128-ECB
  * decryption through the per-stream context, H.264 Annex-B validation, and
  * the SPS/PPS/keyframe cache used by RTSP clients.
  *
@@ -24,10 +24,10 @@
 #include <stdint.h>
 
 #define V380_FRAME_MAGIC 0x7fu
-#define V380_FRAME_HEADER_SIZE 12u
-#define V380_FRAME_MEDIA_HEADER_SIZE 16u
+#define V380_FRAME_HEADER_SIZE ((size_t)12u)
+#define V380_FRAME_MEDIA_HEADER_SIZE ((size_t)16u)
 #define V380_FRAME_MAX_FRAGMENTS 4096u
-#define V380_FRAME_MAX_SIZE (8u * 1024u * 1024u)
+#define V380_FRAME_MAX_SIZE ((size_t)8u * 1024u * 1024u)
 /* Incomplete frames are dropped after two seconds (PROTOCOL.md section 11). */
 #define V380_FRAME_TIMEOUT_MS 2000u
 #define V380_FRAME_TYPE_I 0x00u
@@ -39,25 +39,25 @@
  * unsupported variant and dropped (docs/PROTOCOL.md section 8.4). */
 #define V380_FRAME_TYPE_AUDIO_LEGACY 0x16u
 /* One feed call is a single socket-read batch; cameras pass at most 64 KiB.
- * The cap keeps the internal scan statically bounded (rule 2). */
-#define V380_FRAME_FEED_MAX (1024u * 1024u)
+ * The cap keeps the internal scan statically bounded. */
+#define V380_FRAME_FEED_MAX ((size_t)1024u * 1024u)
 
 /* What an outer frame type means to this service (docs/PROTOCOL.md
  * section 7.1). */
 typedef enum {
-    V380_FRAME_KIND_VIDEO = 0,     /* 0x00 I-frame and 0x01 P-frame: H.264 */
-    V380_FRAME_KIND_AUDIO,         /* 0x1a: PCMA (M5) */
-    V380_FRAME_KIND_CONTROL,       /* 0x5b and unknown types: consume, discard */
-    V380_FRAME_KIND_VIDEO_OTHER,   /* 0x18, 0x28, 0x29, 0x5c: video that is
-                                     * not H.264 on some firmware */
-    V380_FRAME_KIND_AUDIO_LEGACY   /* 0x16: audio this service cannot decode */
+    V380_FRAME_KIND_VIDEO = 0,   /* 0x00 I-frame and 0x01 P-frame: H.264 */
+    V380_FRAME_KIND_AUDIO,       /* 0x1a: PCMA (M5) */
+    V380_FRAME_KIND_CONTROL,     /* 0x5b and unknown types: consume, discard */
+    V380_FRAME_KIND_VIDEO_OTHER, /* 0x18, 0x28, 0x29, 0x5c: video that is
+                                  * not H.264 on some firmware */
+    V380_FRAME_KIND_AUDIO_LEGACY /* 0x16: audio this service cannot decode */
 } v380_frame_kind;
 
 /* Pure classification of the type byte: it selects the decoder, so the
  * camera module never feeds another type to the video path. */
 v380_frame_kind v380_frame_kind_of(uint8_t type);
 
-/* H.264 NAL unit types this layer recognizes (PLAN.md section 10.2). */
+/* H.264 NAL unit types this layer recognizes. */
 #define V380_H264_NAL_NON_IDR 1u
 #define V380_H264_NAL_IDR 5u
 #define V380_H264_NAL_SPS 7u
@@ -67,8 +67,8 @@ v380_frame_kind v380_frame_kind_of(uint8_t type);
 #define V380_H264_MAX_NALS 4096u
 /* SPS/PPS cache capacity: 720p parameter sets are tens of bytes. Larger
  * sets are not cached (the frame itself stays valid). */
-#define V380_H264_SPS_MAX 128u
-#define V380_H264_PPS_MAX 64u
+#define V380_H264_SPS_MAX ((size_t)128u)
+#define V380_H264_PPS_MAX ((size_t)64u)
 
 typedef enum {
     V380_FRAME_OK = 0,      /* a complete frame is ready */
@@ -100,7 +100,7 @@ typedef struct {
 } v380_frame_parser;
 
 /* A completed frame. data points into the parser's assembly buffer and is
- * valid until the next v380_frame_feed() call; the caller may decrypt it in
+ * valid until the next v380_frame_feed call; the caller may decrypt it in
  * place. */
 typedef struct {
     uint8_t *data;
@@ -126,7 +126,7 @@ typedef struct {
 
 /* Parses the media header at the start of buf (at least 16 bytes). The
  * camera timestamp is the frame's capture instant: the RTSP timeline
- * carries it onto the service clock (PLAN.md 11.4). */
+ * carries it onto the service clock (RTP/RTCP). */
 [[nodiscard]] v380_frame_err v380_frame_media_header(const uint8_t *buf,
                                                      size_t len,
                                                      v380_media_header *out);
@@ -181,8 +181,8 @@ v380_frame_h264_parse(const uint8_t *buf, size_t len, v380_h264_info *info);
  * H.264 validation failure. A buffer of length 0 is not H.265. */
 [[nodiscard]] bool v380_frame_looks_h265(const uint8_t *buf, size_t len);
 
-/* SPS/PPS and keyframe metadata cache for late RTSP clients (PLAN.md
- * section 10.1). valid means both parameter sets were seen and fit. */
+/* SPS/PPS and keyframe metadata cache for late RTSP clients (* section 10.1).
+ * valid means both parameter sets were seen and fit. */
 typedef struct {
     uint8_t sps[V380_H264_SPS_MAX];
     size_t sps_len;

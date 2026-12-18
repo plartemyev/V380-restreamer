@@ -15,6 +15,10 @@ static const char *const g_names[] = { "a", "b" };
 struct pair {
     int a;
 };
+
+struct callbacks {
+    void (*fn)(void);
+};
 static const struct pair g_two = { 2 };
 
 int declared(int a);

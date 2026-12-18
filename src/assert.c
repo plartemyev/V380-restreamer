@@ -9,8 +9,8 @@
 
 /* This function deliberately contains no V380_ASSERT calls: an assertion
  * facility that asserts about itself would form a recursive call graph
- * (rule 1). It also calls the bottom-level v380_log_emit() rather than
- * v380_log(), which keeps the call graph acyclic. Parameters are supplied by
+ *. It also calls the bottom-level v380_log_emit rather than
+ * v380_log, which keeps the call graph acyclic. Parameters are supplied by
  * the macro as __FILE__, __LINE__ and #cond, so malformed input is a
  * programming error handled by returning false without logging. */
 bool v380_assert_fail(const char *file, int line, const char *cond)

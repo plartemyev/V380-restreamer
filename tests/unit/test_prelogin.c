@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* Prelogin unit tests (PLAN.md sections 8, 17; docs/PROTOCOL.md section 4):
+/* Prelogin unit tests :
  * cmd 377 request layout, cmd 477 response parsing, and result codes. All
  * inputs are synthetic; no real device data. */
 

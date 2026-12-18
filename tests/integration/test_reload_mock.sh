@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 #
 # Integration test: SIGHUP configuration reload and systemd notify readiness,
-# watchdog and stopping messages (PLAN.md sections 6.3, 14, 17).
+# watchdog and stopping messages.
 # args: <service binary> <mock camera binary> <rtsp probe binary>
 
 set -eu

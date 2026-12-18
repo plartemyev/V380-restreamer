@@ -1,0 +1,26 @@
+# Fixture exceptions for the coding-rules self-test.
+
+[[directives]]
+directive = "#if"
+location = "allowed.h"
+justification = "fixture row: one listed conditional"
+
+[[allocation]]
+function = "startup_alloc"
+location = "allowed.c"
+justification = "fixture row: one listed allocating function"
+
+[[objects]]
+object = "g_state"
+location = "allowed.c"
+justification = "fixture row: one listed mutable object"
+
+[[objects]]
+object = "g_gone" # X0
+location = "allowed.c"
+justification = "a stale row: nothing declares it anymore"
+
+[[callbacks]]
+callback = "fn"
+location = "allowed.c"
+justification = "fixture row: one listed callback table field"

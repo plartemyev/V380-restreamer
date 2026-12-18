@@ -2,7 +2,7 @@
 
 /* Media login: cmd 301 request / cmd 401 response, the cmd 303 stream start,
  * and the sound/audio-enable command that follows it (docs/PROTOCOL.md
- * sections 5 and 6, PLAN.md section 8 steps 4-5).
+ * sections 5 and 6, media login).
  * The camera may send a 6-byte all-zero ack before the cmd 401 response;
  * the parser classifies the byte stream either way. There is no "go" wait
  * on the LAN path: cmd 303 follows resp401 immediately. No I/O here; the
@@ -37,7 +37,7 @@
 /* Sound/audio-enable command on the media connection (docs/PROTOCOL.md
  * section 6): 16 bytes, command word 0x2101, audio mode 0x1000 (off) or
  * 0x1001 (on) at offset 8. The app sends it 0.2-0.4 s after cmd 303. */
-#define V380_MEDIA_CMD_SIZE 16
+#define V380_MEDIA_CMD_SIZE ((size_t)16u)
 #define V380_MEDIA_CMD_AUDIO 0x00002101u
 #define V380_MEDIA_AUDIO_OFF 0x1000u
 #define V380_MEDIA_AUDIO_ON 0x1001u

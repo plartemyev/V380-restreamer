@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* SDP generation unit tests (PLAN.md sections 11.3 and 17): the H.264
+/* SDP generation unit tests : the H.264
  * video track, sprop-parameter-sets and profile-level-id when the SPS/PPS
  * cache is valid, and the in-band form when it is not. */
 

@@ -1,15 +1,14 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* ONVIF SOAP 1.2 Device, Media, and PTZ services (PLAN.md sections 12.2 and
- * 12.3). Uses the bounded XML tokenizer (src/http/xml.c) with zero dynamic
- * allocation and fixed upper bounds on every loop (rules 2 and 3). */
+/* ONVIF SOAP 1.2 Device, Media, and PTZ services. Uses the bounded XML
+ * tokenizer (src/http/xml.c) with zero dynamic allocation and fixed upper
+ * bounds on every loop. */
 
 #include "v380/onvif.h"
 
 #include "v380/assert.h"
 #include "v380/log.h"
 #include "v380/ptz.h"
-#include "v380/service.h"
 #include "v380/xml.h"
 
 #include <math.h>
@@ -53,8 +52,7 @@ static bool xbuf_printf(xml_buf *b, const char *fmt, ...) V380_PRINTF_FMT(2, 3);
 
 static bool xbuf_printf(xml_buf *b, const char *fmt, ...)
 {
-    if (!V380_ASSERT((b != NULL) && (fmt != NULL)) ||
-        !V380_ASSERT((b->buf != NULL) && (b->cap > 0u))) {
+    if (b->buf == NULL || b->cap <= 0u) {
         return false;
     }
     if (b->overflow || (b->len >= b->cap)) {
@@ -78,11 +76,6 @@ static bool write_fault(char *out, size_t out_cap, size_t *out_len,
                         const char *code, const char *subcode,
                         const char *reason)
 {
-    if (!V380_ASSERT(out != NULL) || !V380_ASSERT(out_len != NULL) ||
-        !V380_ASSERT(http_status != NULL) || !V380_ASSERT(code != NULL) ||
-        !V380_ASSERT(subcode != NULL) || !V380_ASSERT(reason != NULL)) {
-        return false;
-    }
     xml_buf b = {out, out_cap, 0u, false};
     bool ok = xbuf_printf(
         &b,
@@ -102,16 +95,13 @@ static bool write_fault(char *out, size_t out_cap, size_t *out_len,
 /* Parses a finite decimal floating-point attribute value (e.g. "-0.5"). */
 static bool parse_velocity_num(const char *s, double *out)
 {
-    if (!V380_ASSERT(s != NULL) || !V380_ASSERT(out != NULL)) {
-        return false;
-    }
     if (s[0] == '\0') {
         return false;
     }
     char *end = NULL;
     double v = strtod(s, &end);
-    if ((end == s) || (end == NULL) || (*end != '\0') || !isfinite(v) ||
-        (v < -10.0) || (v > 10.0)) {
+    if (end == s || end == NULL || *end != '\0' || !isfinite(v) || v < -10.0 ||
+        v > 10.0) {
         return false;
     }
     *out = v;
@@ -121,9 +111,6 @@ static bool parse_velocity_num(const char *s, double *out)
 /* Parses an ISO-8601 seconds duration ("PT0.5S", "PT2S", "PT1.25S") into ms. */
 static bool parse_iso_timeout(const char *s, uint32_t *ms_out)
 {
-    if (!V380_ASSERT(s != NULL) || !V380_ASSERT(ms_out != NULL)) {
-        return false;
-    }
     size_t n = strlen(s);
     if ((n < 4u) || (s[0] != 'P') || (s[1] != 'T') || (s[n - 1u] != 'S')) {
         return false;
@@ -133,10 +120,10 @@ static bool parse_iso_timeout(const char *s, uint32_t *ms_out)
     if ((num_len == 0u) || (num_len >= sizeof(num))) {
         return false;
     }
-    (void)memcpy(num, s + 2, num_len);
+    memcpy(num, s + 2, num_len);
     num[num_len] = '\0';
     double sec = 0.0;
-    if (!parse_velocity_num(num, &sec) || (sec <= 0.0)) {
+    if (!parse_velocity_num(num, &sec) || sec <= 0.0) {
         return false;
     }
     double ms = sec * 1000.0;
@@ -152,8 +139,7 @@ static bool parse_iso_timeout(const char *s, uint32_t *ms_out)
 /* Copies trimmed text into dst[0..cap) (bounded; ignores pure whitespace). */
 static void capture_trimmed(const char *src, size_t len, char *dst, size_t cap)
 {
-    if (!V380_ASSERT((src != NULL) && (dst != NULL)) ||
-        !V380_ASSERT(cap > 0u)) {
+    if (cap <= 0u) {
         return;
     }
     size_t a = 0u;
@@ -168,7 +154,7 @@ static void capture_trimmed(const char *src, size_t len, char *dst, size_t cap)
     }
     size_t n = b - a;
     if ((n > 0u) && (n < cap)) {
-        (void)memcpy(dst, src + a, n);
+        memcpy(dst, src + a, n);
         dst[n] = '\0';
     }
 }
@@ -177,8 +163,7 @@ static void capture_trimmed(const char *src, size_t len, char *dst, size_t cap)
 static void parse_action_start(const v380_xml_token *tok, soap_req *req,
                                char *field, size_t field_cap)
 {
-    if (!V380_ASSERT((tok != NULL) && (req != NULL) && (field != NULL)) ||
-        !V380_ASSERT(field_cap > 0u)) {
+    if (field_cap <= 0u) {
         return;
     }
     const char *loc = v380_xml_local_name(tok->name);
@@ -188,8 +173,7 @@ static void parse_action_start(const v380_xml_token *tok, soap_req *req,
     if (strcmp(loc, "PanTilt") == 0) {
         const char *xs = v380_xml_attr(tok, "x");
         const char *ys = v380_xml_attr(tok, "y");
-        if ((xs != NULL) && (ys != NULL) &&
-            parse_velocity_num(xs, &req->pan_x) &&
+        if (xs != NULL && ys != NULL && parse_velocity_num(xs, &req->pan_x) &&
             parse_velocity_num(ys, &req->tilt_y)) {
             req->has_pantilt = true;
         } else {
@@ -205,8 +189,7 @@ static void parse_action_start(const v380_xml_token *tok, soap_req *req,
 static void handle_body_token(const v380_xml_token *tok, soap_req *req,
                               char *field, size_t field_cap)
 {
-    if (!V380_ASSERT((tok != NULL) && (req != NULL) && (field != NULL)) ||
-        !V380_ASSERT(field_cap > 0u)) {
+    if (field_cap <= 0u) {
         return;
     }
     if (tok->kind == V380_XML_TOK_START) {
@@ -236,10 +219,7 @@ static void handle_body_token(const v380_xml_token *tok, soap_req *req,
  * Always scans to EOF so malformed trailing XML or DTDs are rejected. */
 static v380_xml_err parse_soap(const char *xml, size_t len, soap_req *req)
 {
-    if (!V380_ASSERT((xml != NULL) && (req != NULL))) {
-        return V380_XML_E_PARAM;
-    }
-    (void)memset(req, 0, sizeof(*req));
+    memset(req, 0, sizeof(*req));
     v380_xml_parser p;
     v380_xml_token tok;
     v380_xml_init(&p, xml, len);
@@ -281,42 +261,29 @@ static v380_xml_err parse_soap(const char *xml, size_t len, soap_req *req)
     return V380_XML_E_LIMIT;
 }
 
-/* Consistent audio predicate between ONVIF and SDP (PLAN.md section 12.2):
+/* Consistent audio predicate between ONVIF and SDP:
  * once a stream has connected, mirrors st->audio_enabled (which also disables
  * audio if legacy 0x16 was seen); before first connect (cold on_demand), uses
  * the configured audio flag. */
 static bool stream_has_audio(const v380_camera *cam, size_t qi)
 {
-    if (!V380_ASSERT(cam != NULL) || !V380_ASSERT(cam->cfg != NULL) ||
-        !V380_ASSERT(qi < V380_STREAM_COUNT)) {
-        return false;
-    }
-    const v380_camera_stream *st = &cam->streams[qi];
-    if (!st->configured) {
-        return false;
-    }
-    if (st->stats.stream_ups > 0u) {
-        return st->audio_enabled;
-    }
-    return cam->cfg->audio && !st->audio_unsupported;
+    v380_stream_info si;
+    v380_stream_info_get(cam, qi, &si);
+    return si.audio_offered;
 }
 
 static bool camera_has_audio(const v380_camera *cam)
 {
-    if (!V380_ASSERT(cam != NULL)) {
-        return false;
-    }
     return stream_has_audio(cam, V380_STREAM_SD) ||
            stream_has_audio(cam, V380_STREAM_HD);
 }
 
 static bool any_camera_ptz(const v380_onvif_ctx *ctx)
 {
-    if (!V380_ASSERT(ctx != NULL)) {
-        return false;
-    }
     for (size_t i = 0u; i < ctx->cam_count; i++) {
-        if (ctx->cams[i].ptz_cap) {
+        v380_camera_info ci;
+        v380_camera_info_get(&ctx->cams[i], &ci);
+        if (ci.ptz_cap) {
             return true;
         }
     }
@@ -327,10 +294,6 @@ static bool any_camera_ptz(const v380_onvif_ctx *ctx)
 static bool find_profile(const v380_onvif_ctx *ctx, const char *token,
                          uint32_t *cam_out, v380_stream_kind *qi_out)
 {
-    if (!V380_ASSERT(ctx != NULL) || !V380_ASSERT(token != NULL) ||
-        !V380_ASSERT(cam_out != NULL) || !V380_ASSERT(qi_out != NULL)) {
-        return false;
-    }
     size_t n = strlen(token);
     if (n < 4u) {
         return false;
@@ -346,9 +309,11 @@ static bool find_profile(const v380_onvif_ctx *ctx, const char *token,
     size_t name_len = n - 3u;
     for (size_t i = 0u; i < ctx->cam_count; i++) {
         const v380_camera *cam = &ctx->cams[i];
-        if ((cam->cfg != NULL) && (strlen(cam->cfg->name) == name_len) &&
-            (memcmp(cam->cfg->name, token, name_len) == 0) &&
-            cam->streams[qi].configured) {
+        const char *name = v380_camera_name(cam);
+        v380_stream_info si;
+        v380_stream_info_get(cam, (size_t)qi, &si);
+        if (name[0] != '\0' && strlen(name) == name_len &&
+            memcmp(name, token, name_len) == 0 && si.configured) {
             *cam_out = (uint32_t)i;
             *qi_out = qi;
             return true;
@@ -357,24 +322,18 @@ static bool find_profile(const v380_onvif_ctx *ctx, const char *token,
     return false;
 }
 
-static uint32_t stream_width(const v380_camera_stream *st, size_t qi)
+static uint32_t stream_width(const v380_stream_info *si, size_t qi)
 {
-    if (!V380_ASSERT(st != NULL)) {
-        return 640u;
-    }
-    if (st->width > 0u) {
-        return st->width;
+    if (si->width > 0u) {
+        return si->width;
     }
     return (qi == (size_t)V380_STREAM_HD) ? 1280u : 640u;
 }
 
-static uint32_t stream_height(const v380_camera_stream *st, size_t qi)
+static uint32_t stream_height(const v380_stream_info *si, size_t qi)
 {
-    if (!V380_ASSERT(st != NULL)) {
-        return 360u;
-    }
-    if (st->height > 0u) {
-        return st->height;
+    if (si->height > 0u) {
+        return si->height;
     }
     return (qi == (size_t)V380_STREAM_HD) ? 720u : 360u;
 }
@@ -383,9 +342,6 @@ static uint32_t stream_height(const v380_camera_stream *st, size_t qi)
 
 static bool do_get_device_info(const v380_onvif_ctx *ctx, xml_buf *b)
 {
-    if (!V380_ASSERT(ctx != NULL) || !V380_ASSERT(b != NULL)) {
-        return false;
-    }
     const char *ver = (ctx->version != NULL) ? ctx->version : "1.1.0";
     return xbuf_printf(
         b,
@@ -401,9 +357,6 @@ static bool do_get_device_info(const v380_onvif_ctx *ctx, xml_buf *b)
 
 static bool do_get_capabilities(const v380_onvif_ctx *ctx, xml_buf *b)
 {
-    if (!V380_ASSERT(ctx != NULL) || !V380_ASSERT(b != NULL)) {
-        return false;
-    }
     bool ok = xbuf_printf(
         b,
         "<tds:GetCapabilitiesResponse><tds:Capabilities>"
@@ -428,9 +381,6 @@ static bool do_get_capabilities(const v380_onvif_ctx *ctx, xml_buf *b)
 
 static bool do_get_services(const v380_onvif_ctx *ctx, xml_buf *b)
 {
-    if (!V380_ASSERT(ctx != NULL) || !V380_ASSERT(b != NULL)) {
-        return false;
-    }
     bool ok = xbuf_printf(
         b,
         "<tds:GetServicesResponse>"
@@ -461,15 +411,12 @@ static bool do_get_services(const v380_onvif_ctx *ctx, xml_buf *b)
 
 static bool do_get_datetime(xml_buf *b)
 {
-    if (!V380_ASSERT(b != NULL)) {
-        return false;
-    }
     struct timespec ts;
     if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
         ts.tv_sec = 0;
     }
     struct tm utc;
-    (void)memset(&utc, 0, sizeof(utc));
+    memset(&utc, 0, sizeof(utc));
     if (gmtime_r(&ts.tv_sec, &utc) == NULL) {
         return false;
     }
@@ -493,10 +440,6 @@ static bool do_get_datetime(xml_buf *b)
 static bool append_audio_encoder_cfg(xml_buf *b, const char *tag,
                                      const char *name, const char *qname)
 {
-    if (!V380_ASSERT((b != NULL) && (tag != NULL) && (name != NULL) &&
-                     (qname != NULL))) {
-        return false;
-    }
     return xbuf_printf(
         b,
         "<%s token=\"aec_%s_%s\">"
@@ -508,16 +451,18 @@ static bool append_audio_encoder_cfg(xml_buf *b, const char *tag,
 
 static bool append_profile(xml_buf *b, const v380_camera *cam, size_t qi)
 {
-    if (!V380_ASSERT((b != NULL) && (cam != NULL) && (cam->cfg != NULL)) ||
-        !V380_ASSERT(qi < V380_STREAM_COUNT)) {
+    v380_camera_info ci;
+    v380_camera_info_get(cam, &ci);
+    v380_stream_info si;
+    v380_stream_info_get(cam, qi, &si);
+    if (ci.name[0] == '\0' || qi >= V380_STREAM_COUNT) {
         return false;
     }
-    const v380_camera_stream *st = &cam->streams[qi];
-    const char *name = cam->cfg->name;
+    const char *name = ci.name;
     const char *q = v380_stream_name((v380_stream_kind)qi);
-    uint32_t w = stream_width(st, qi);
-    uint32_t h = stream_height(st, qi);
-    unsigned fps = (st->fps > 0u) ? (unsigned)st->fps : 20u;
+    uint32_t w = stream_width(&si, qi);
+    uint32_t h = stream_height(&si, qi);
+    unsigned fps = (si.fps > 0u) ? (unsigned)si.fps : 20u;
     bool ok = xbuf_printf(
         b,
         "<trt:Profiles token=\"%s_%s\" fixed=\"true\">"
@@ -539,7 +484,7 @@ static bool append_profile(xml_buf *b, const v380_camera *cam, size_t qi)
         "<tt:H264Profile>Baseline</tt:H264Profile></tt:H264>"
         "</tt:VideoEncoderConfiguration>",
         name, q, name, q, name, name, name, w, h, name, q, name, q, w, h, fps);
-    if (ok && stream_has_audio(cam, qi)) {
+    if (ok && si.audio_offered) {
         ok = xbuf_printf(
                  b,
                  "<tt:AudioSourceConfiguration token=\"asc_%s\">"
@@ -550,7 +495,7 @@ static bool append_profile(xml_buf *b, const v380_camera *cam, size_t qi)
              append_audio_encoder_cfg(b, "tt:AudioEncoderConfiguration", name,
                                       q);
     }
-    if (ok && cam->ptz_cap) {
+    if (ok && ci.ptz_cap) {
         ok = xbuf_printf(
             b,
             "<tt:PTZConfiguration token=\"ptzc_%s\">"
@@ -565,13 +510,12 @@ static bool append_profile(xml_buf *b, const v380_camera *cam, size_t qi)
 
 static bool do_get_profiles(const v380_onvif_ctx *ctx, xml_buf *b)
 {
-    if (!V380_ASSERT(ctx != NULL) || !V380_ASSERT(b != NULL)) {
-        return false;
-    }
     bool ok = xbuf_printf(b, "<trt:GetProfilesResponse>");
     for (size_t i = 0u; ok && (i < ctx->cam_count); i++) {
         for (size_t qi = 0u; ok && (qi < V380_STREAM_COUNT); qi++) {
-            if (ctx->cams[i].streams[qi].configured) {
+            v380_stream_info si;
+            v380_stream_info_get(&ctx->cams[i], qi, &si);
+            if (si.configured) {
                 ok = append_profile(b, &ctx->cams[i], qi);
             }
         }
@@ -581,36 +525,36 @@ static bool do_get_profiles(const v380_onvif_ctx *ctx, xml_buf *b)
 
 static bool do_get_video_sources(const v380_onvif_ctx *ctx, xml_buf *b)
 {
-    if (!V380_ASSERT(ctx != NULL) || !V380_ASSERT(b != NULL)) {
-        return false;
-    }
     bool ok = xbuf_printf(b, "<trt:GetVideoSourcesResponse>");
     for (size_t i = 0u; ok && (i < ctx->cam_count); i++) {
         const v380_camera *cam = &ctx->cams[i];
-        size_t qi = cam->streams[V380_STREAM_HD].configured
-                        ? (size_t)V380_STREAM_HD
-                        : (size_t)V380_STREAM_SD;
-        const v380_camera_stream *st = &cam->streams[qi];
+        v380_camera_info ci;
+        v380_camera_info_get(cam, &ci);
+        v380_stream_info si_hd;
+        v380_stream_info_get(cam, (size_t)V380_STREAM_HD, &si_hd);
+        size_t qi =
+            si_hd.configured ? (size_t)V380_STREAM_HD : (size_t)V380_STREAM_SD;
+        v380_stream_info si;
+        v380_stream_info_get(cam, qi, &si);
         ok = xbuf_printf(
             b,
             "<trt:VideoSources token=\"vs_%s\">"
             "<tt:Framerate>%u</tt:Framerate>"
             "<tt:Resolution><tt:Width>%u</tt:Width><tt:Height>%u</tt:Height>"
             "</tt:Resolution></trt:VideoSources>",
-            cam->cfg->name, (st->fps > 0u) ? (unsigned)st->fps : 20u,
-            stream_width(st, qi), stream_height(st, qi));
+            ci.name, (si.fps > 0u) ? (unsigned)si.fps : 20u,
+            stream_width(&si, qi), stream_height(&si, qi));
     }
     return ok && xbuf_printf(b, "</trt:GetVideoSourcesResponse>");
 }
 
 static bool do_get_audio_sources(const v380_onvif_ctx *ctx, xml_buf *b)
 {
-    if (!V380_ASSERT(ctx != NULL) || !V380_ASSERT(b != NULL)) {
-        return false;
-    }
     bool ok = xbuf_printf(b, "<trt:GetAudioSourcesResponse>");
     for (size_t i = 0u; ok && (i < ctx->cam_count); i++) {
         const v380_camera *cam = &ctx->cams[i];
+        v380_camera_info ci;
+        v380_camera_info_get(cam, &ci);
         if (!camera_has_audio(cam)) {
             continue;
         }
@@ -618,22 +562,21 @@ static bool do_get_audio_sources(const v380_onvif_ctx *ctx, xml_buf *b)
             b,
             "<trt:AudioSources token=\"as_%s\"><tt:Channels>1</tt:Channels>"
             "</trt:AudioSources>",
-            cam->cfg->name);
+            ci.name);
     }
     return ok && xbuf_printf(b, "</trt:GetAudioSourcesResponse>");
 }
 
 static bool do_get_audio_encoder_cfgs(const v380_onvif_ctx *ctx, xml_buf *b)
 {
-    if (!V380_ASSERT(ctx != NULL) || !V380_ASSERT(b != NULL)) {
-        return false;
-    }
     bool ok = xbuf_printf(b, "<trt:GetAudioEncoderConfigurationsResponse>");
     for (size_t i = 0u; ok && (i < ctx->cam_count); i++) {
+        v380_camera_info ci;
+        v380_camera_info_get(&ctx->cams[i], &ci);
         for (size_t qi = 0u; ok && (qi < V380_STREAM_COUNT); qi++) {
             if (stream_has_audio(&ctx->cams[i], qi)) {
                 ok = append_audio_encoder_cfg(
-                    b, "trt:Configurations", ctx->cams[i].cfg->name,
+                    b, "trt:Configurations", ci.name,
                     v380_stream_name((v380_stream_kind)qi));
             }
         }
@@ -646,10 +589,6 @@ static bool do_get_audio_encoder_cfg(const v380_onvif_ctx *ctx,
                                      const soap_req *req, xml_buf *b,
                                      bool *not_found)
 {
-    if (!V380_ASSERT((ctx != NULL) && (req != NULL) && (b != NULL) &&
-                     (not_found != NULL))) {
-        return false;
-    }
     *not_found = false;
     if (strncmp(req->config_token, "aec_", 4u) != 0) {
         *not_found = true;
@@ -662,18 +601,16 @@ static bool do_get_audio_encoder_cfg(const v380_onvif_ctx *ctx,
         *not_found = true;
         return false;
     }
+    v380_camera_info ci;
+    v380_camera_info_get(&ctx->cams[cam], &ci);
     return xbuf_printf(b, "<trt:GetAudioEncoderConfigurationResponse>") &&
-           append_audio_encoder_cfg(b, "trt:Configuration",
-                                    ctx->cams[cam].cfg->name,
+           append_audio_encoder_cfg(b, "trt:Configuration", ci.name,
                                     v380_stream_name(qi)) &&
            xbuf_printf(b, "</trt:GetAudioEncoderConfigurationResponse>");
 }
 
 static bool do_get_audio_encoder_opts(xml_buf *b)
 {
-    if (!V380_ASSERT(b != NULL)) {
-        return false;
-    }
     return xbuf_printf(
         b,
         "<trt:GetAudioEncoderConfigurationOptionsResponse><trt:Options>"
@@ -687,10 +624,6 @@ static bool do_get_audio_encoder_opts(xml_buf *b)
 static bool do_get_stream_uri(const v380_onvif_ctx *ctx, const soap_req *req,
                               xml_buf *b, bool *not_found)
 {
-    if (!V380_ASSERT((ctx != NULL) && (req != NULL) && (b != NULL) &&
-                     (not_found != NULL))) {
-        return false;
-    }
     *not_found = false;
     uint32_t cam = 0u;
     v380_stream_kind qi = V380_STREAM_SD;
@@ -698,31 +631,31 @@ static bool do_get_stream_uri(const v380_onvif_ctx *ctx, const soap_req *req,
         *not_found = true;
         return false;
     }
-    return xbuf_printf(
-        b,
-        "<trt:GetStreamUriResponse><trt:MediaUri>"
-        "<tt:Uri>rtsp://%s:%u/cam/%s/%s</tt:Uri>"
-        "<tt:InvalidAfterConnect>false</tt:InvalidAfterConnect>"
-        "<tt:InvalidAfterReboot>false</tt:InvalidAfterReboot>"
-        "<tt:Timeout>PT60S</tt:Timeout>"
-        "</trt:MediaUri></trt:GetStreamUriResponse>",
-        ctx->host, (unsigned)ctx->rtsp_port, ctx->cams[cam].cfg->name,
-        v380_stream_name(qi));
+    v380_camera_info ci;
+    v380_camera_info_get(&ctx->cams[cam], &ci);
+    return xbuf_printf(b,
+                       "<trt:GetStreamUriResponse><trt:MediaUri>"
+                       "<tt:Uri>rtsp://%s:%u/cam/%s/%s</tt:Uri>"
+                       "<tt:InvalidAfterConnect>false</tt:InvalidAfterConnect>"
+                       "<tt:InvalidAfterReboot>false</tt:InvalidAfterReboot>"
+                       "<tt:Timeout>PT60S</tt:Timeout>"
+                       "</trt:MediaUri></trt:GetStreamUriResponse>",
+                       ctx->host, (unsigned)ctx->rtsp_port, ci.name,
+                       v380_stream_name(qi));
 }
 
 /* --- PTZ service handlers ------------------------------------------------- */
 
 static bool do_get_nodes(const v380_onvif_ctx *ctx, xml_buf *b)
 {
-    if (!V380_ASSERT(ctx != NULL) || !V380_ASSERT(b != NULL)) {
-        return false;
-    }
     bool ok = xbuf_printf(b, "<tptz:GetNodesResponse>");
     for (size_t i = 0u; ok && (i < ctx->cam_count); i++) {
-        if (!ctx->cams[i].ptz_cap) {
+        v380_camera_info ci;
+        v380_camera_info_get(&ctx->cams[i], &ci);
+        if (!ci.ptz_cap) {
             continue;
         }
-        const char *name = ctx->cams[i].cfg->name;
+        const char *name = ci.name;
         ok = xbuf_printf(
             b,
             "<tptz:PTZNode token=\"ptzn_%s\" FixedHomePosition=\"false\">"
@@ -744,15 +677,14 @@ static bool do_get_nodes(const v380_onvif_ctx *ctx, xml_buf *b)
 
 static bool do_get_ptz_configs(const v380_onvif_ctx *ctx, xml_buf *b)
 {
-    if (!V380_ASSERT(ctx != NULL) || !V380_ASSERT(b != NULL)) {
-        return false;
-    }
     bool ok = xbuf_printf(b, "<tptz:GetConfigurationsResponse>");
     for (size_t i = 0u; ok && (i < ctx->cam_count); i++) {
-        if (!ctx->cams[i].ptz_cap) {
+        v380_camera_info ci;
+        v380_camera_info_get(&ctx->cams[i], &ci);
+        if (!ci.ptz_cap) {
             continue;
         }
-        const char *name = ctx->cams[i].cfg->name;
+        const char *name = ci.name;
         ok = xbuf_printf(
             b,
             "<tptz:PTZConfiguration token=\"ptzc_%s\">"
@@ -770,9 +702,6 @@ static bool do_get_ptz_configs(const v380_onvif_ctx *ctx, xml_buf *b)
 
 static bool do_get_ptz_opts(xml_buf *b)
 {
-    if (!V380_ASSERT(b != NULL)) {
-        return false;
-    }
     return xbuf_printf(
         b,
         "<tptz:GetConfigurationOptionsResponse><tptz:PTZConfigurationOptions>"
@@ -791,10 +720,6 @@ static bool do_get_ptz_opts(xml_buf *b)
 static bool ptz_error_fault(v380_ptz_err err, char *out, size_t out_cap,
                             size_t *out_len, unsigned *http_status)
 {
-    if (!V380_ASSERT((out != NULL) && (out_len != NULL) &&
-                     (http_status != NULL))) {
-        return false;
-    }
     if (err == V380_PTZ_E_NO_STREAM) {
         return write_fault(out, out_cap, out_len, http_status, 503u, "Receiver",
                            "StreamNotActive",
@@ -818,10 +743,6 @@ static bool handle_ptz_action(const v380_onvif_ctx *ctx, const soap_req *req,
                               size_t *out_len, unsigned *http_status,
                               bool *faulted)
 {
-    if (!V380_ASSERT(ctx != NULL) || !V380_ASSERT(req != NULL) ||
-        !V380_ASSERT(b != NULL) || !V380_ASSERT(faulted != NULL)) {
-        return false;
-    }
     *faulted = false;
     uint32_t cam = 0u;
     v380_stream_kind qi = V380_STREAM_SD;
@@ -830,13 +751,15 @@ static bool handle_ptz_action(const v380_onvif_ctx *ctx, const soap_req *req,
         return write_fault(out, out_cap, out_len, http_status, 400u, "Sender",
                            "NoProfile", "unknown ProfileToken");
     }
-    if (ctx->cams[cam].caps_known && !ctx->cams[cam].ptz_cap) {
+    v380_camera_info ci;
+    v380_camera_info_get(&ctx->cams[cam], &ci);
+    if (ci.caps_known && !ci.ptz_cap) {
         *faulted = true;
         return ptz_error_fault(V380_PTZ_E_UNSUPPORTED, out, out_cap, out_len,
                                http_status);
     }
     if (strcmp(req->action, "GetStatus") == 0) {
-        const char *st = ctx->cams[cam].ptz.moving ? "MOVING" : "IDLE";
+        const char *st = ci.ptz_moving ? "MOVING" : "IDLE";
         return xbuf_printf(
             b,
             "<tptz:GetStatusResponse><tptz:PTZStatus>"
@@ -845,7 +768,7 @@ static bool handle_ptz_action(const v380_onvif_ctx *ctx, const soap_req *req,
             st);
     }
     if (strcmp(req->action, "Stop") == 0) {
-        v380_ptz_err prc = v380_service_ptz_stop(cam);
+        v380_ptz_err prc = ctx->ptz->stop(cam);
         if (prc != V380_PTZ_OK) {
             *faulted = true;
             return ptz_error_fault(prc, out, out_cap, out_len, http_status);
@@ -859,14 +782,14 @@ static bool handle_ptz_action(const v380_onvif_ctx *ctx, const soap_req *req,
                            "ContinuousMove requires valid PanTilt x/y");
     }
     uint32_t stop_ms = V380_PTZ_STOP_DEFAULT_MS;
-    if ((req->timeout_str[0] != '\0') &&
+    if (req->timeout_str[0] != '\0' &&
         !parse_iso_timeout(req->timeout_str, &stop_ms)) {
         *faulted = true;
         return write_fault(out, out_cap, out_len, http_status, 400u, "Sender",
                            "InvalidArgVal", "invalid PTZ Timeout");
     }
     v380_ptz_cmd cmd = v380_ptz_from_velocity(req->pan_x, req->tilt_y);
-    v380_ptz_err prc = v380_service_ptz_move(cam, cmd, stop_ms);
+    v380_ptz_err prc = ctx->ptz->move(cam, cmd, stop_ms);
     if (prc != V380_PTZ_OK) {
         *faulted = true;
         return ptz_error_fault(prc, out, out_cap, out_len, http_status);
@@ -878,10 +801,6 @@ static bool handle_ptz_action(const v380_onvif_ctx *ctx, const soap_req *req,
 static bool dispatch_device(const v380_onvif_ctx *ctx, const soap_req *req,
                             xml_buf *b, bool *matched)
 {
-    if (!V380_ASSERT(ctx != NULL) || !V380_ASSERT(req != NULL) ||
-        !V380_ASSERT(b != NULL) || !V380_ASSERT(matched != NULL)) {
-        return false;
-    }
     *matched = true;
     if (strcmp(req->action, "GetDeviceInformation") == 0) {
         return do_get_device_info(ctx, b);
@@ -904,11 +823,6 @@ static bool dispatch_device(const v380_onvif_ctx *ctx, const soap_req *req,
 static bool dispatch_media(const v380_onvif_ctx *ctx, const soap_req *req,
                            xml_buf *b, bool *matched, bool *not_found)
 {
-    if (!V380_ASSERT(ctx != NULL) || !V380_ASSERT(req != NULL) ||
-        !V380_ASSERT(b != NULL) || !V380_ASSERT(matched != NULL) ||
-        !V380_ASSERT(not_found != NULL)) {
-        return false;
-    }
     *matched = true;
     *not_found = false;
     if (strcmp(req->action, "GetProfiles") == 0) {
@@ -941,11 +855,6 @@ static bool dispatch_ptz(const v380_onvif_ctx *ctx, const soap_req *req,
                          xml_buf *b, char *out, size_t out_cap, size_t *out_len,
                          unsigned *http_status, bool *matched, bool *faulted)
 {
-    if (!V380_ASSERT(ctx != NULL) || !V380_ASSERT(req != NULL) ||
-        !V380_ASSERT(b != NULL) || !V380_ASSERT(matched != NULL) ||
-        !V380_ASSERT(faulted != NULL)) {
-        return false;
-    }
     *matched = true;
     *faulted = false;
     if (strcmp(req->action, "GetNodes") == 0) {
@@ -970,25 +879,23 @@ static bool dispatch_ptz(const v380_onvif_ctx *ctx, const soap_req *req,
 /* Formats a URL host: IPv6 literals are bracketed, other hosts unchanged. */
 static bool url_host(const char *host, char *buf, size_t cap)
 {
-    if (!V380_ASSERT(host != NULL) || !V380_ASSERT(buf != NULL) ||
-        !V380_ASSERT(cap > 0u)) {
+    if (cap <= 0u) {
         return false;
     }
     int n = 0;
-    if ((strchr(host, ':') != NULL) && (host[0] != '[')) {
+    if (strchr(host, ':') != NULL && host[0] != '[') {
         n = snprintf(buf, cap, "[%s]", host);
     } else {
         n = snprintf(buf, cap, "%s", host);
     }
-    return V380_ASSERT((n > 0) && ((size_t)n < cap));
+    return ((n > 0) && ((size_t)n < cap));
 }
 
 /* Copies ctx into local with its host formatted for URLs. */
 static bool url_ctx(const v380_onvif_ctx *ctx, v380_onvif_ctx *local,
                     char *host_buf, size_t cap)
 {
-    if (!V380_ASSERT(ctx != NULL) || !V380_ASSERT(local != NULL) ||
-        !V380_ASSERT(host_buf != NULL) || !V380_ASSERT(cap > 0u)) {
+    if (cap <= 0u) {
         return false;
     }
     if (!url_host(ctx->host, host_buf, cap)) {
@@ -1003,12 +910,12 @@ bool v380_onvif_handle(const v380_onvif_ctx *ctx, const char *xml,
                        size_t xml_len, char *out, size_t out_cap,
                        size_t *out_len, unsigned *http_status)
 {
-    if (!V380_ASSERT((ctx != NULL) && (out != NULL) && (out_len != NULL) &&
-                     (http_status != NULL) && (ctx->host != NULL)) ||
-        !V380_ASSERT((xml != NULL) || (xml_len == 0u)) ||
-        !V380_ASSERT((ctx->service == V380_ONVIF_DEVICE) ||
-                     (ctx->service == V380_ONVIF_MEDIA) ||
-                     (ctx->service == V380_ONVIF_PTZ))) {
+    if ((ctx == NULL || out == NULL || out_len == NULL || http_status == NULL ||
+         ctx->host == NULL || ctx->ptz == NULL || ctx->ptz->move == NULL ||
+         ctx->ptz->stop == NULL) ||
+        (xml == NULL && xml_len != 0u) ||
+        (ctx->service != V380_ONVIF_DEVICE &&
+         ctx->service != V380_ONVIF_MEDIA && ctx->service != V380_ONVIF_PTZ)) {
         return false;
     }
     v380_onvif_ctx local;

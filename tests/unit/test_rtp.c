@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* RTP unit tests (PLAN.md sections 11.4 and 17): H.264 packetization
+/* RTP unit tests : H.264 packetization
  * (single NAL unit packets, FU-A boundaries, marker bit, sequence and
  * timestamp wrap), the wire-size estimate, the RTCP sender report and
  * BYE, and the capture-clock timeline of a stream. All inputs are
@@ -374,7 +374,7 @@ static int pcma_packets(void)
     return 0;
 }
 
-/* --- capture-clock timeline (PLAN.md section 11.4) -------------------------
+/* --- capture-clock timeline (RTP/RTCP) -------------------------
  *
  * Synthetic publish-clock readings (microseconds since an arbitrary point)
  * and capture stamps (Unix ms). Video frames come 66 ms apart and audio
@@ -603,7 +603,7 @@ static int timeline_camera_clock_steps(void)
 
 /* A capture clock that stands still lands each unit one publish interval
  * after the previous one; eight of them in a row abandon it, and the publish
- * clock stamps the stream until v380_rtp_timeline_reset(). */
+ * clock stamps the stream until v380_rtp_timeline_reset. */
 static int timeline_abandons_stuck_clock(void)
 {
     v380_rtp_timeline tl;

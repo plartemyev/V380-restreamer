@@ -1,8 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* RTSP request parser unit tests (PLAN.md section 17: "RTSP parser:
- * methods, headers, CSeq, Session, Transport, malformed/oversized
- * requests") plus the stream URL shape. */
+/* RTSP request parser unit tests plus the stream URL shape. */
 
 #include "test_util.h"
 #include "v380/rtsp.h"
@@ -152,7 +150,7 @@ static int malformed_requests(void)
     return 0;
 }
 
-/* Set when transport_of() could not build or parse its request. */
+/* Set when transport_of could not build or parse its request. */
 static bool g_transport_error;
 
 /* Parses a SETUP whose Transport header is the given value; a failed
@@ -330,7 +328,7 @@ static int binary_after_head(void)
                                       &out) == V380_RTSP_REQ_BAD);
         buf[i] = saved;
     }
-    /* ...and so is one in an unfinished header line. */
+    /*...and so is one in an unfinished header line. */
     static const char partial[] = "OPTIONS * RTSP/1.0\r\nCSeq: \0";
     CHECK(v380_rtsp_parse_request(partial, sizeof(partial) - 1u, HEAD_CAP,
                                   &out) == V380_RTSP_REQ_BAD);

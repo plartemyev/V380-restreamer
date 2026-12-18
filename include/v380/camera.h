@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* Per-camera login session (PLAN.md sections 5.1, 6.1, 8, 10). Each
+/* Per-camera login session. Each
  * configured quality (SD/HD) is an independent camera_stream state machine:
  *
- *   IDLE -> CONNECTING -> AUTH_TX -> AUTH_RX -> PRELOGIN_CONNECTING
- *        -> PRELOGIN_TX -> PRELOGIN_RX -> MEDIA_CONNECTING -> MEDIA_TX
- *        -> MEDIA_RX -> STREAM_TX -> STREAMING
+ * IDLE -> CONNECTING -> AUTH_TX -> AUTH_RX -> PRELOGIN_CONNECTING
+ *    -> PRELOGIN_TX -> PRELOGIN_RX -> MEDIA_CONNECTING -> MEDIA_TX
+ *    -> MEDIA_RX -> STREAM_TX -> STREAMING
  *
  * with every failure entering BACKOFF (exponential for network-class
  * failures, minute-scale for auth rejections). AUTH+PRELOGIN+MEDIA each run
@@ -20,7 +20,7 @@
  * with the 64/80-byte stride and validated as H.264, audio (M5) with a
  * contiguous AES run and repacketized as PCMA (src/audio.c). Each stream
  * owns one fixed assembly buffer and one reusable AES-128-ECB context, both
- * created by v380_camera_init() and released by v380_camera_shutdown().
+ * created by v380_camera_init and released by v380_camera_shutdown.
  * Every other frame type is consumed and discarded; it never blocks
  * video. */
 
@@ -41,7 +41,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Timeouts and backoff policy (docs/PROTOCOL.md section 11, PLAN.md
+/* Timeouts and backoff policy (docs/PROTOCOL.md section 11,
  * sections 6.1 and 8): exponential network backoff 1 s..30 s with +/-20%
  * jitter; authentication rejections back off for a minute-scale interval
  * with the same jitter; every login stage gets the 5 s response timeout;
@@ -66,8 +66,8 @@
 /* The app's sound/audio-enable command follows cmd 303 by 0.2-0.4 s
  * (docs/PROTOCOL.md section 6). */
 #define V380_CAM_AUDIO_CMD_DELAY_MS 300u
-/* Streaming read buffer (PLAN.md section 7: camera read buffer 64 KiB). */
-#define V380_CAM_RX_SIZE 65536u
+/* Streaming read buffer (: camera read buffer 64 KiB). */
+#define V380_CAM_RX_SIZE ((size_t)65536u)
 
 typedef enum {
     V380_CAM_IDLE = 0,
@@ -85,7 +85,7 @@ typedef enum {
     V380_CAM_BACKOFF              /* waiting for the retry timer */
 } v380_cam_state;
 
-/* Cumulative per-stream counters (PLAN.md section 15 and M6/M7). Preserved
+/* Cumulative per-stream counters. Preserved
  * across reconnects and on_demand idle cycles for periodic stats logging and
  * Prometheus metrics. */
 typedef struct {
@@ -176,7 +176,7 @@ typedef struct {
     uint8_t audio_bits;
     uint8_t audio_channels;
     /* Streaming frame pipeline (M3). frame_buf and media_ecb are allocated
-     * once for configured streams by v380_camera_init(). */
+     * once for configured streams by v380_camera_init. */
     uint8_t *frame_buf;
     v380_frame_parser parser;
     v380_crypto_ecb *media_ecb;
@@ -188,15 +188,55 @@ typedef struct {
      * section 7.2): the camera's frame-ID counter and its epoch-millisecond
      * clock, shared by audio and video. The timestamp is the frame's capture
      * instant: the frame bus carries it to the stream's RTP timeline, which
-     * maps it on the service clock (PLAN.md section 11.4). */
+     * maps it on the service clock (RTP/RTCP). */
     uint64_t video_ts_ms;
     uint64_t audio_ts_ms;
     uint32_t video_frame_id;
     uint32_t audio_frame_id;
 } v380_camera_stream;
 
+/* Output sink of one camera stream, supplied by the owner (the service)
+ * or by a test/fuzz harness. Camera code calls these callbacks instead of
+ * the service global, so the dependency points one way (reviewed
+ * callback-table exception, tests/rules/exceptions.toml). */
+typedef struct {
+    void (*publish_frame)(uint32_t camera_index, v380_stream_kind quality,
+                          const uint8_t *au, size_t len,
+                          const v380_h264_info *info, bool key_hint,
+                          uint64_t capture_ms);
+    void (*publish_audio)(uint32_t camera_index, v380_stream_kind quality,
+                          const uint8_t *pcm, size_t packets,
+                          uint64_t capture_ms);
+    void (*stream_down)(uint32_t camera_index, v380_stream_kind quality);
+} v380_camera_sink;
+
+/* Narrow read-only views handed to the RTSP, HTTP and ONVIF modules. */
+typedef struct {
+    const char *name; /* configured camera name, "" when unavailable */
+    bool caps_known;
+    bool ptz_cap;
+    bool ptz_moving;
+    uint64_t ptz_commands_total;
+    uint64_t ptz_dropped_total;
+} v380_camera_info;
+
+typedef struct {
+    bool configured;
+    bool streaming;     /* state == V380_CAM_STREAMING */
+    bool audio_enabled; /* type-0x1a frames are published */
+    bool audio_offered; /* SDP/ONVIF audio predicate for the stream */
+    bool h264_valid;
+    uint16_t fps;
+    uint32_t width;
+    uint32_t height;
+    v380_h264_cache h264;
+    v380_stream_stats stats;
+    uint64_t malformed;
+} v380_stream_info;
+
 typedef struct {
     const v380_camera_config *cfg;
+    const v380_camera_sink *sink;
     uint32_t index; /* position in the service camera table */
     /* Capabilities decoded from cmd 1168 (docs/PROTOCOL.md section 3.2). */
     bool caps_known;
@@ -217,8 +257,15 @@ typedef struct {
 /* Human-readable name for a camera stream state (for logs and stats). */
 const char *v380_camera_state_name(v380_cam_state state);
 
+/* Read-only views of a camera and one stream; zeroed (name "") when the
+ * arguments are invalid. */
+const char *v380_camera_name(const v380_camera *cam);
+void v380_camera_info_get(const v380_camera *cam, v380_camera_info *out);
+void v380_stream_info_get(const v380_camera *cam, size_t qi,
+                          v380_stream_info *out);
+
 /* Base reconnect delay for the given consecutive failure count (1 -> 1 s,
- * 2 -> 2 s, 3 -> 4 s, ... capped at 30 s) before jitter. Exposed for tests;
+ * 2 -> 2 s, 3 -> 4 s,... capped at 30 s) before jitter. Exposed for tests;
  * the state machine applies +/-20% jitter on top. A failure count of 0 is a
  * programming error and recovers to the cap. */
 [[nodiscard]] uint32_t v380_camera_backoff_base_ms(uint32_t failures);
@@ -226,12 +273,13 @@ const char *v380_camera_state_name(v380_cam_state state);
 /* Binds the camera to its config and service index, configures always vs
  * on_demand mode, and allocates the frame pipeline for configured streams
  * (one 8 MiB assembly buffer and one AES context per stream; startup
- * allocation, rule 3). Returns 0 on success or -ENOMEM when the buffers
- * cannot be allocated (nothing is left behind; the camera is ready for no
- * further calls). */
+ * allocation, startup-only allocation). Returns 0 on success or -ENOMEM when
+ * the buffers cannot be allocated (nothing is left behind; the camera is ready
+ * for no further calls). */
 [[nodiscard]] int v380_camera_init(v380_camera *cam,
                                    const v380_camera_config *cfg,
-                                   uint32_t index, bool on_demand);
+                                   uint32_t index, bool on_demand,
+                                   const v380_camera_sink *sink);
 
 /* Starts every configured always-on stream (CONNECTING); on_demand streams
  * remain IDLE until RTSP demand arrives. Failures enter the bounded backoff

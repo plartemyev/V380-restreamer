@@ -1,36 +1,36 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* Test-only mock V380 camera endpoint (PLAN.md section 17). Serves the full
+/* Test-only mock V380 camera endpoint. Serves the full
  * documented handshake on loopback, dispatching each connection by its
  * leading command so parallel cameras/streams interleave freely:
  *
- *   - cmd 1167: validates the envelope layout (and decrypts it when the
- *     test script exports MOCK_PASSWORD), replies 256 bytes (1168) with the
- *     configured result code and a synthetic ticket.
- *   - cmd 377: validates the ticket, replies 16 bytes (477), then keeps the
- *     connection open as the control channel and validates 16-byte 0xbc
- *     heartbeats (printing "ctrl_hb" or "badctrl").
- *   - cmd 301: validates the ticket, selector (0x1000), and quality,
- *     optionally sends the 6-byte zero ack, replies 32 bytes (401) with
- *     synthetic negotiated values, then validates cmd 303, reports the
- *     sound/audio-enable command that follows it, and sends H.264
- *     frames from the synthetic clip in mock_clip.h: a spec-layout 16-byte
- *     media header, then Annex-B access units (SPS/PPS and IDR every tenth
- *     unit, non-IDR slices in between), encrypted with the derived media key
- *     over 64 of every 80 bytes and split into fragments. In stream mode,
- *     interleaves 60 ms type-0x1a G.711 A-law audio frames (16-byte media
- *     header + 480 bytes contiguous AES-128-ECB) on a 10 ms monotonic tick.
+ * - cmd 1167: validates the envelope layout (and decrypts it when the
+ *  test script exports MOCK_PASSWORD), replies 256 bytes (1168) with the
+ *  configured result code and a synthetic ticket.
+ * - cmd 377: validates the ticket, replies 16 bytes (477), then keeps the
+ *  connection open as the control channel and validates 16-byte 0xbc
+ *  heartbeats (printing "ctrl_hb" or "badctrl").
+ * - cmd 301: validates the ticket, selector (0x1000), and quality,
+ *  optionally sends the 6-byte zero ack, replies 32 bytes (401) with
+ *  synthetic negotiated values, then validates cmd 303, reports the
+ *  sound/audio-enable command that follows it, and sends H.264
+ *  frames from the synthetic clip in mock_clip.h: a spec-layout 16-byte
+ *  media header, then Annex-B access units (SPS/PPS and IDR every tenth
+ *  unit, non-IDR slices in between), encrypted with the derived media key
+ *  over 64 of every 80 bytes and split into fragments. In stream mode,
+ *  interleaves 60 ms type-0x1a G.711 A-law audio frames (16-byte media
+ *  header + 480 bytes contiguous AES-128-ECB) on a 10 ms monotonic tick.
  *
  * Modes: normal | ack | close | truncate | early | noprelogin |
- * badprelogin | ctrlclose | badmedia | badframe | h265 | earlymedia | v30 | delay:<ms> |
- * mediadelay:<ms> | stream[:<frames>] | heavy[:<frames>]. Optional 4th
- * argument selects stream-mode audio:
- * tone (default) | silence | malformed | legacy | stop | none.
- * The default modes send three video frames at 100 ms and close; "stream"
- * plays the clip looped at 20 fps for 400 frames (or the given count,
- * 0 = continuous until closed/SIGTERM, 1..100000) with real-time 60 ms audio
- * so RTSP clients can attach, then closes and the service reconnects.
- * "heavy" appends a valid H.264 Filler Data NAL to bring each frame to 64 KiB
+ * badprelogin | ctrlclose | badmedia | badframe | h265 | earlymedia | v30 |
+ * delay:<ms> | mediadelay:<ms> | stream[:<frames>] | heavy[:<frames>]. Optional
+ * 4th argument selects stream-mode audio: tone (default) | silence | malformed
+ * | legacy | stop | none. The default modes send three video frames at 100 ms
+ * and close; "stream" plays the clip looped at 20 fps for 400 frames (or the
+ * given count, 0 = continuous until closed/SIGTERM, 1..100000) with real-time
+ * 60 ms audio so RTSP clients can attach, then closes and the service
+ * reconnects. "heavy" appends a valid H.264 Filler Data NAL to bring each frame
+ * to 64 KiB
  * (~1.3 MiB/s) for backpressure testing. "h265" sends one synthetic H.265
  * parameter-set access unit instead, for the unsupported-codec path. Prints
  * "ready <port>" once bound (port 0 picks an ephemeral port), "media_done
@@ -40,7 +40,7 @@
  * until SIGTERM.
  *
  * Harness code: follows the Power-of-Ten rules where practical and uses
- * plain assert(). No real device data; synthetic fields only. */
+ * plain assert. No real device data; synthetic fields only. */
 
 #include "v380/crypto.h"
 
@@ -734,7 +734,8 @@ static void serve_stream(int fd, uint32_t quality)
     if ((mode == MODE_STREAM) || (mode == MODE_HEAVY)) {
         /* Real-time 10 ms tick loop: video every 5th tick (50 ms = 20 fps),
          * audio every 6th tick (60 ms = 480 A-law samples at 8 kHz).
-         * stream_frames == 0 streams indefinitely until peer close or SIGTERM. */
+         * stream_frames == 0 streams indefinitely until peer close or SIGTERM.
+         */
         uint64_t start_ms = monotonic_ms();
         uint32_t video_sent = 0u;
         uint32_t audio_sent = 0u;

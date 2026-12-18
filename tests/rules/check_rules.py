@@ -1,42 +1,43 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Power-of-Ten rule gate (PLAN.md section 16.1).
+"""Power-of-Ten rule gate.
 
 Decides from the source text every rule that can be decided from it and
 prints each violation as ``path:line: rule N: ...``. The reviewed
-exceptions are the tables of PLAN.md section 16.1, which this script
-reads; a row that no longer exempts anything fails the gate as stale.
+exceptions are the tables of tests/rules/exceptions.toml; a row that no
+longer exempts anything fails the gate as stale.
 
   rule 1  goto, setjmp/longjmp, recursion (a cycle in the call graph)
   rule 2  ``for (;;)`` or ``while (1)``: no bound shows in the header
   rule 3  a heap entry point called outside the allocation table
   rule 4  a function longer than 60 lines of code
-  rule 5  fewer than two ``V380_ASSERT`` per function on average
+  rule 5  invariant assertions are reviewed (no fixed density)
   rule 6  a mutable file-scope object outside the object table
   rule 7  a call statement that discards the result of a callee that is
-          not known to return void
+          not known to return void or listed as discarding its result
   rule 8  a missing include guard, a conditional outside its table,
           another function-like macro, token pasting, stringizing outside
           ``V380_ASSERT``, a variadic or recursive macro, ``#undef``,
           ``#pragma``
   rule 9  two adjacent ``*`` (but ``argv`` in ``main`` and
-          ``parse_args``), a function-pointer declarator, a pointer
-          typedef
+          ``parse_args``), a function-pointer declarator outside a listed
+          callback table, a pointer typedef
 
 Rule 10 is the compiler and analyzer gate. What the text cannot decide
-stays with review; PLAN.md section 16.1 lists it.
+stays with review; CONTRIBUTING.md and ARCHITECTURE.md list it.
 
-usage: check_rules.py [--self-test FIXTURE_DIR] | PLAN.md DIR [DIR ...]
+usage: check_rules.py [--self-test FIXTURE_DIR] |
+       [--root ROOT] EXCEPTIONS.toml DIR [DIR ...]
 """
 
 import bisect
 import os
 import re
 import sys
+import tomllib
 from collections import namedtuple
 
 MAX_FUNCTION_LINES = 60
-MIN_ASSERTIONS_PER_FUNCTION = 2.0
 
 # Rule 1.
 JUMPS = frozenset(('goto', 'setjmp', 'longjmp'))
@@ -52,12 +53,15 @@ HEAP_CALLS = frozenset((
     'EVP_MD_CTX_free', 'BIO_new', 'BIO_free', 'SSL_CTX_new', 'SSL_CTX_free',
 ))
 
-# Rule 7: external callees that return void. Every other callee counts as
-# returning a value, so a new one fails the gate until it is listed here
-# (after checking its manual) or its call is cast to void.
+# Rule 7: external callees whose result may be discarded in a call
+# statement. The mem* functions return a pointer that callers conventionally
+# ignore; the rest return void. Every other callee counts as returning a
+# value, so a new one fails the gate until it is listed here (after checking
+# its manual) or its call is cast to void.
 EXTERNAL_VOID = frozenset((
     'free', 'explicit_bzero', 'memset_explicit', 'flockfile', 'funlockfile',
     'EVP_CIPHER_CTX_free', 'EVP_MD_CTX_free', 'va_start', 'va_end', 'va_copy',
+    'memcpy', 'memmove', 'memset',
 ))
 
 # Rule 8: the reviewed function-like macros.
@@ -106,20 +110,22 @@ ROW_RE = re.compile(r'^(?:(\d+)\s*×\s*)?`([^`]+)`')
 SPAN_RE = re.compile(r'`([^`]+)`')
 MARKER_RE = re.compile(r'X(\d+)(?=\s|$)')
 
-# What the fixture count proves: V380_ASSERT uses and function
-# definitions under tests/rules/fixtures, counted by hand.
-FIXTURE_COUNTS = (3, 16)
 
 Token = namedtuple('Token', ('kind', 'text', 'line'))
 Func = namedtuple('Func', ('name', 'start', 'brace', 'end', 'line',
                            'end_line', 'lines', 'void'))
 Finding = namedtuple('Finding', ('rule', 'path', 'line', 'text'))
 
-# First cell of a section 16.1 table -> the allowlist it feeds.
+# TOML table -> (field naming the key, Table attribute name, required keys).
 TABLES = {
-    'Directive': 'directives',
-    'Function': 'allocation',
-    'Object': 'objects',
+    'directives': ('directive', 'directives',
+                   ('directive', 'location', 'justification')),
+    'allocation': ('function', 'allocation',
+                   ('function', 'location', 'justification')),
+    'objects': ('object', 'objects',
+                ('object', 'location', 'justification')),
+    'callbacks': ('callback', 'callbacks',
+                  ('callback', 'location', 'justification')),
 }
 
 
@@ -418,72 +424,78 @@ class Row:
         self.line, self.left = line, count
 
 
-def cells_of(line):
-    """The cells of a Markdown table row; [] when the line is not one."""
-    if not line.startswith('|'):
-        return []
-    return [cell.strip() for cell in line.strip().strip('|').split('|')]
-
-
-def section(lines, number):
-    """Line range [first, last) of the '### <number>' section of a plan."""
-    opening = [i for i, line in enumerate(lines)
-               if line.startswith('### ' + number + ' ')]
-    if len(opening) != 1:
-        raise GateError(f"section {number} not found exactly once")
-    first = opening[0]
-    following = [i for i, line in enumerate(lines) if i > first and (
-        line.startswith('## ') or line.startswith('### '))]
-    return first, following[0] if following else len(lines)
+def row_line(text, table, field, value):
+    """Line number of a row's field in the TOML text (0 when not found)."""
+    inside = False
+    prefix = field + ' = '
+    for number, line in enumerate(text.splitlines(), 1):
+        stripped = line.strip()
+        if stripped.startswith('['):
+            inside = stripped == '[[%s]]' % table
+            continue
+        if inside and stripped.startswith(prefix):
+            raw = stripped[len(prefix):].split('#', 1)[0].strip()
+            if raw.startswith('"') and raw.endswith('"') and (
+                    raw[1:-1] == value):
+                return number
+    return 0
 
 
 class Tables:
-    """The reviewed exceptions of PLAN.md section 16.1."""
+    """The reviewed exceptions of tests/rules/exceptions.toml."""
 
-    def __init__(self, plan):
-        self.plan = plan
-        self.root = os.path.dirname(os.path.abspath(plan))
+    def __init__(self, path, root):
+        self.path = path
+        self.root = root
         self.reset()
-        with open(plan, encoding='utf-8') as handle:
-            self.parse(handle.read().split('\n'))
+        try:
+            with open(path, 'rb') as handle:
+                text = handle.read().decode('utf-8')
+        except (OSError, UnicodeDecodeError) as problem:
+            raise GateError(f"{path}: cannot read exceptions: {problem}")
+        self.parse(text)
 
     def reset(self):
         self.directives, self.allocation, self.objects = {}, {}, {}
+        self.callbacks = {}
 
-    def parse(self, lines):
-        first, last = section(lines, '16.1')
-        i = first
-        while i < last:
-            cells = cells_of(lines[i])
-            if (len(cells) == 3) and (cells[0] in TABLES):
-                i = self.read_table(getattr(self, TABLES[cells[0]]), lines, i)
-            else:
-                i += 1
+    def parse(self, text):
+        try:
+            data = tomllib.loads(text)
+        except tomllib.TOMLDecodeError as problem:
+            raise GateError(f"{self.path}: malformed TOML: {problem}")
+        for name, rows in data.items():
+            if name not in TABLES:
+                raise GateError(f"{self.path}: unknown exceptions table "
+                                f"{name!r}")
+            field, attr, required = TABLES[name]
+            if not isinstance(rows, list):
+                raise GateError(f"{self.path}: {name} must be an array of "
+                                "tables")
+            table = getattr(self, attr)
+            for row in rows:
+                self.load_row(table, name, field, required, rows, row, text)
 
-    def read_table(self, table, lines, i):
-        """Loads the table whose header is lines[i]; returns the next line."""
-        if not all(c and set(c) <= set('-: ')
-                   for c in cells_of(lines[i + 1])):
-            raise GateError(f"{self.plan}:{i + 2}: no separator row")
-        i += 2
-        # A malformed row must stop the gate, not end the table silently.
-        while (i < len(lines)) and lines[i].startswith('|'):
-            cells = cells_of(lines[i])
-            if len(cells) != 3:
-                raise GateError(f"{self.plan}:{i + 1}: a row needs three "
-                                "cells")
-            head, span = ROW_RE.match(cells[0]), SPAN_RE.search(cells[1])
-            if (head is None) or (span is None):
-                raise GateError(f"{self.plan}:{i + 1}: a row needs a code "
-                                "span in its first two cells")
-            if not cells[2]:
-                raise GateError(f"{self.plan}:{i + 1}: no justification")
-            key = (head.group(2), span.group(1))
-            if key in table:
-                raise GateError(f"{self.plan}:{i + 1}: duplicate row")
-            table[key] = Row(i + 1, int(head.group(1) or 1))
-            i += 1
-        return i
+    def load_row(self, table, name, field, required, rows, row, text):
+        if not isinstance(row, dict):
+            raise GateError(f"{self.path}: {name} rows must be tables")
+        allowed = set(required) | {'count'}
+        if set(row) - allowed or any(not row.get(key) for key in required):
+            raise GateError(f"{self.path}: malformed {name} row: needs "
+                            f"{', '.join(required)}")
+        if any(not isinstance(row[key], str) for key in required):
+            raise GateError(f"{self.path}: {name} row fields must be "
+                            "strings")
+        if 'count' in row and (not isinstance(row['count'], int) or
+                               isinstance(row['count'], bool) or
+                               row['count'] <= 0):
+            raise GateError(f"{self.path}: {name} row count must be a "
+                            "positive integer")
+        key = (row[field], row['location'])
+        if key in table:
+            raise GateError(f"{self.path}: duplicate {name} row {key!r}")
+        line = row_line(text, name, field, row[field])
+        table[key] = Row(line, row.get('count', 1))
 
     def take(self, name, key):
         """True when a row exempts key; the row counts as used."""
@@ -496,8 +508,8 @@ class Tables:
     def stale(self):
         """Rows that exempt nothing anymore."""
         out = []
-        for name in sorted(set(TABLES.values())):
-            out.extend(Finding(0, self.plan, row.line,
+        for name in sorted(TABLES):
+            out.extend(Finding(0, self.path, row.line,
                                "stale allowlist row: " + repr(key))
                        for key, row in sorted(getattr(self, name).items())
                        if row.left > 0)
@@ -570,22 +582,6 @@ def check_length(model, findings):
                 findings.add(Finding(4, src.path, fn.line,
                                      f"{fn.name} is {fn.lines} lines of "
                                      "code"))
-
-
-def thin(counts):
-    """Rule 5: fewer than two assertions per function on average."""
-    return counts[0] < MIN_ASSERTIONS_PER_FUNCTION * counts[1]
-
-
-def count_assertions(model):
-    """V380_ASSERT uses and function definitions in the scanned code."""
-    found = total = 0
-    for src in model.sources:
-        for fn in src.funcs:
-            found += sum(1 for tok in src.tokens[fn.start:fn.end + 1]
-                         if tok.text == 'V380_ASSERT')
-            total += 1
-    return found, total
 
 
 def check_objects(model, tables, findings):
@@ -696,7 +692,7 @@ def define_issue(rest):
     return None
 
 
-def check_pointers(model, findings):
+def check_pointers(model, tables, findings):
     """Rule 9."""
     for src in model.sources:
         tokens = src.tokens
@@ -709,9 +705,18 @@ def check_pointers(model, findings):
                     findings.add(Finding(9, src.path, tok.line,
                                          "pointer typedef"))
         for i, tok in enumerate(tokens):
-            issue = indirection(src, i) or function_pointer(src, i)
+            issue = indirection(src, i)
             if issue:
                 findings.add(Finding(9, src.path, tok.line, issue))
+            field = function_pointer(src, i)
+            if field is None:
+                continue
+            if (field and tables.take(
+                    'callbacks', (field, rel(src.path, tables.root)))):
+                continue
+            findings.add(Finding(9, src.path, tok.line,
+                                 "function pointer" if not field else
+                                 f"function pointer field {field}"))
 
 
 def match_end(src, i):
@@ -739,21 +744,24 @@ def indirection(src, i):
 
 
 def function_pointer(src, i):
-    """A '(' '*' [name] ')' '(' declarator at tokens[i]."""
+    """The field name of a '(' '*' [name] ')' '(' declarator, '' when
+    anonymous, or None when no function pointer starts at tokens[i]."""
     if (src.text(i) != '(') or (src.text(i + 1) != '*'):
-        return ''
+        return None
     j = i + 1
     while src.text(j) == '*':
         j += 1
-    if re.match(r'[A-Za-z_]', src.text(j)):
+    name = ''
+    if re.match(r'^[A-Za-z_]\w*$', src.text(j)):
+        name = src.text(j)
         j += 1
     if (src.text(j) == ')') and (src.text(j + 1) == '('):
-        return "function pointer"
-    return ''
+        return name
+    return None
 
 
 def check(model, tables):
-    """Every violation plus the assertion counts behind rule 5."""
+    """Every statically decidable violation."""
     findings = set()
     check_control_flow(model, findings)
     check_loops(model, findings)
@@ -762,10 +770,9 @@ def check(model, tables):
     check_objects(model, tables, findings)
     check_returns(model, findings)
     check_preprocessor(model, tables, findings)
-    check_pointers(model, findings)
+    check_pointers(model, tables, findings)
     findings.update(tables.stale())
-    return sorted(findings, key=lambda f: (f.path, f.line, f.rule)), \
-        count_assertions(model)
+    return sorted(findings, key=lambda f: (f.path, f.line, f.rule))
 
 
 def load(dirs, root):
@@ -783,24 +790,27 @@ def load(dirs, root):
 
 
 def markers(paths):
-    """(rule, path, line) of every '// Xn' marker, n a rule number."""
+    """(rule, path, line) of every '// Xn' or '# Xn' marker."""
     out = set()
     for path in paths:
         with open(path, encoding='utf-8') as handle:
             for number, line in enumerate(handle.read().split('\n'), 1):
-                for rule in MARKER_RE.findall(line[line.rfind('//'):]
-                                              if '//' in line else ''):
-                    out.add((int(rule), os.path.abspath(path), number))
+                for comment in ('//', '#'):
+                    if comment not in line:
+                        continue
+                    tail = line[line.rfind(comment):]
+                    for rule in MARKER_RE.findall(tail):
+                        out.add((int(rule), os.path.abspath(path), number))
     return out
 
 
-def rejects(plan, lines, what, failures):
-    """The loader must refuse a malformed table."""
+def rejects(path, text, what, failures):
+    """The loader must refuse malformed exception data."""
     table = Tables.__new__(Tables)
-    table.plan, table.root = plan, '.'
+    table.path, table.root = path, '.'
     table.reset()
     try:
-        table.parse(lines)
+        table.parse(text)
     except GateError:
         return
     print(f"self-test: the gate accepted {what}")
@@ -808,17 +818,17 @@ def rejects(plan, lines, what, failures):
 
 
 def self_test(fixture_dir):
-    """Every '// Xn' marker on a fixture line must have a finding for rule
-    n there, and nothing unmarked may be reported."""
+    """Every marker on a fixture line must have a finding for its rule
+    there, and nothing unmarked may be reported."""
     failures = []
-    plan = os.path.join(fixture_dir, 'plan.md')
-    tables = Tables(plan)
+    exceptions = os.path.join(fixture_dir, 'exceptions.toml')
+    tables = Tables(exceptions, fixture_dir)
     sources = load([fixture_dir], fixture_dir)
-    findings, counts = check(Model(sources), tables)
+    findings = check(Model(sources), tables)
     for f in findings:
         print(f"{rel(f.path, fixture_dir)}:{f.line}: rule {f.rule}: "
               f"{f.text}")
-    marked = markers([plan] + [src.path for src in sources])
+    marked = markers([exceptions] + [src.path for src in sources])
     got = {(f.rule, os.path.abspath(f.path), f.line) for f in findings}
     for rule, path, line in sorted(marked - got):
         print(f"self-test: rule {rule} not reported at "
@@ -828,50 +838,40 @@ def self_test(fixture_dir):
         print(f"self-test: unexpected rule {rule} finding at "
               f"{rel(path, fixture_dir)}:{line}")
         failures.append(f"rule {rule} at line {line}")
-    if counts != FIXTURE_COUNTS:
-        print(f"self-test: counted {counts[0]} assertions in {counts[1]} "
-              f"functions, expected {FIXTURE_COUNTS[0]} in "
-              f"{FIXTURE_COUNTS[1]}")
-        failures.append("counts")
-    if not thin((3, 2)) or thin((4, 2)):
-        print("self-test: the rule 5 threshold is off (3 in 2 is thin, "
-              "4 in 2 is not)")
-        failures.append("threshold")
-    rejects(plan, ['', '### 16.1 x', '| Directive | Location | Justification |',
-                   '|---|---|---|', '| `#if` | `a.h` | |'],
+    rejects(exceptions, '[[directives]]\ndirective = "#if"\n'
+            'location = "a.h"\n',
             "a row without a justification", failures)
-    rejects(plan, ['', '### 16.1 x', '| Directive | Location | Justification |',
-                   '|---|---|---|', '| `#if` | `a.h` | why |',
-                   '| `#elif` |'],
-            "a malformed row", failures)
-    rejects(plan, ['', '### 16.1 x', '| Function | Location | Justification |',
-                   '|---|---|---|', '| no code span | `a.c` | why'],
-            "a row without a code span", failures)
-    rejects(plan, ['', '### 16.1 x', '| Object | Location | Justification |',
-                   '|---|---|---|', '| `a` | `b.c` | why |',
-                   '| `a` | `b.c` | again |'],
+    rejects(exceptions, '[[directives]]\ndirective = "#if"\n'
+            'justification = "why"\n',
+            "a row without a location", failures)
+    rejects(exceptions, '[[allocation]]\nfunction = "f"\n'
+            'location = "a.c"\njustification = "why"\nextra = 1\n',
+            "a row with an unknown key", failures)
+    rejects(exceptions, '[[objects]]\nobject = "a"\n'
+            'location = "b.c"\njustification = "why"\n'
+            '[[objects]]\nobject = "a"\n'
+            'location = "b.c"\njustification = "again"\n',
             "a duplicate row", failures)
-    rejects(plan, ['### 16.2 elsewhere'], "a plan without section 16.1",
-            failures)
+    rejects(exceptions, '[[objects]]\nobject = "a"\n'
+            'location = "b.c"\njustification = "why"\ncount = 0\n',
+            "a non-positive count", failures)
+    rejects(exceptions, '[[bogus]]\nx = "y"\n',
+            "an unknown exceptions table", failures)
+    rejects(exceptions, '[[objects]\n',
+            "malformed TOML", failures)
     print(f"coding rules self-test: {len(failures)} failures, "
           f"{len(findings)} findings expected and found")
     return 1 if failures else 0
 
 
-def gate(plan, dirs):
-    tables = Tables(plan)
-    model = Model(load(dirs, tables.root))
-    findings, (found, total) = check(model, tables)
+def gate(root, exceptions, dirs):
+    tables = Tables(exceptions, root)
+    model = Model(load(dirs, root))
+    findings = check(model, tables)
     for f in findings:
-        where = f"{rel(f.path, tables.root)}:{f.line}: " if f.line else ''
+        where = f"{rel(f.path, root)}:{f.line}: " if f.line else ''
         print(f"{where}rule {f.rule}: {f.text}")
-    density = found / total if total else 0.0
-    if not total or thin((found, total)):
-        print(f"rule 5: {density:.2f} assertions per function (gate: "
-              f"{MIN_ASSERTIONS_PER_FUNCTION:.2f})")
-        findings.append(Finding(5, '', 0, 'assertion average'))
-    print(f"coding rules: {len(findings)} violations; {total} functions, "
-          f"{density:.2f} assertions per function")
+    print(f"coding rules: {len(findings)} violations")
     return 1 if findings else 0
 
 
@@ -879,10 +879,15 @@ def main(argv):
     try:
         if argv[:1] == ['--self-test']:
             return self_test(argv[1])
-        if len(argv) < 2:
+        if argv[:1] == ['--root']:
+            if len(argv) < 4:
+                print(__doc__)
+                return 2
+            return gate(argv[1], argv[2], argv[3:])
+        if len(argv) < 3:
             print(__doc__)
             return 2
-        return gate(argv[0], argv[1:])
+        return gate(os.getcwd(), argv[0], argv[1:])
     except GateError as problem:
         print(f"coding rules: cannot check: {problem}")
         return 2

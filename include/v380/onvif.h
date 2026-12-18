@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* ONVIF SOAP 1.2 Device, Media, and PTZ services (PLAN.md sections 12.2 and
- * 12.3). Parses incoming SOAP XML with the bounded tokenizer (src/http/xml.c),
- * dispatches Device/Media/PTZ actions, keeps audio configurations consistent
- * with SDP, gates PTZ advertisement on camera capability byte 67, and routes
- * ContinuousMove/Stop to the camera PTZ queue. Zero dynamic allocation. */
+/* ONVIF SOAP 1.2 Device, Media, and PTZ services. Parses incoming SOAP XML with
+ * the bounded tokenizer (src/http/xml.c), dispatches Device/Media/PTZ actions,
+ * keeps audio configurations consistent with SDP, gates PTZ advertisement on
+ * camera capability byte 67, and routes ContinuousMove/Stop to the camera PTZ
+ * queue. Zero dynamic allocation. */
 
 #ifndef V380_ONVIF_H
 #define V380_ONVIF_H
@@ -21,9 +21,19 @@ typedef enum {
     V380_ONVIF_PTZ         /* /onvif/ptz_service */
 } v380_onvif_service;
 
+/* PTZ command sink supplied by the owner (the service) or by a test/fuzz
+ * harness; ONVIF never calls the service global (reviewed callback-table
+ * exception). */
+typedef struct {
+    v380_ptz_err (*move)(uint32_t camera_index, v380_ptz_cmd cmd,
+                         uint32_t stop_ms);
+    v380_ptz_err (*stop)(uint32_t camera_index);
+} v380_onvif_ptz_sink;
+
 typedef struct {
     const v380_camera *cams;
     size_t cam_count;
+    const v380_onvif_ptz_sink *ptz;
     const char *host;    /* IPv4 or hostname for XAddr / RTSP URLs */
     uint16_t http_port;  /* port for ONVIF XAddr URLs */
     uint16_t rtsp_port;  /* port for GetStreamUri RTSP URLs */

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* Net helper unit tests (PLAN.md sections 7, 17): nonblocking write/read
+/* Net helper unit tests : nonblocking write/read
  * progress, WOULD_BLOCK reporting, EOF detection, and parameter validation,
  * exercised over loopback socket pairs. */
 

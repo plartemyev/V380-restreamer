@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* Crypto unit tests (PLAN.md sections 9, 17): the FIPS-197 AES-128
+/* Crypto unit tests : the FIPS-197 AES-128
  * known-answer vector, parameter validation, and the random helpers. The
  * deterministic password-envelope vector lives in test_auth.c. */
 

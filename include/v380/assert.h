@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* Power-of-Ten rule 5 assertion facility (PLAN.md section 16.1).
+/* Invariant assertion facility (V380_ASSERT is for program invariants only).
  *
  * V380_ASSERT(cond) is side-effect free: on failure it logs file, line and
  * the condition text, and evaluates to false so the enclosing function can

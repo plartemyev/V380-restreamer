@@ -1,14 +1,14 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* Strict INI-subset configuration parser (PLAN.md section 13.1, normative
- * format; user-facing documentation in docs/CONFIGURATION.md).
+/* Strict INI-subset configuration parser (normative format; user-facing
+ * documentation in docs/CONFIGURATION.md).
  *
  * All parsing works on fixed-size stack buffers; there is no dynamic
- * allocation anywhere in this file (rule 3, section 16.1). Every loop is
- * bounded by a buffer size or an explicit cap (rule 2). Message strings use
- * precision-limited %s conversions so they cannot overflow their buffers.
- * Every static helper validates its parameters with V380_ASSERT (rule 5) and
- * uses single-level pointers only (rule 9); spans are passed by value. */
+ * allocation anywhere in this file (startup-only allocation, coding rules).
+ * Every loop is bounded by a buffer size or an explicit cap. Message strings
+ * use precision-limited %s conversions so they cannot overflow their buffers.
+ * External input is validated with ordinary error returns; spans are passed
+ * by value. */
 
 #include "v380/config.h"
 #include "v380/assert.h"
@@ -90,8 +90,7 @@ const char *v380_config_errstr(v380_config_err err)
         "limit exceeded",
         "password file error",
     };
-    if (!V380_ASSERT((err >= V380_CONFIG_OK) &&
-                     (err <= V380_CONFIG_E_PASSWORD))) {
+    if (err < V380_CONFIG_OK || err > V380_CONFIG_E_PASSWORD) {
         return "invalid error code";
     }
     return names[(size_t)err];
@@ -100,7 +99,7 @@ const char *v380_config_errstr(v380_config_err err)
 const char *v380_stream_name(v380_stream_kind kind)
 {
     static const char *const names[] = { "sd", "hd" };
-    if (!V380_ASSERT((kind >= V380_STREAM_SD) && (kind < V380_STREAM_COUNT))) {
+    if (kind < V380_STREAM_SD || kind >= V380_STREAM_COUNT) {
         return "?";
     }
     return names[(size_t)kind];
@@ -108,7 +107,7 @@ const char *v380_stream_name(v380_stream_kind kind)
 
 void v380_config_zero(v380_config *cfg)
 {
-    if (!V380_ASSERT(cfg != NULL)) {
+    if (cfg == NULL) {
         return;
     }
     v380_crypto_zero(cfg, sizeof(*cfg));
@@ -131,10 +130,10 @@ static bool c_is_alnum(char c)
 }
 
 /* Trims ASCII blanks from both ends. The span is passed by value so no
- * pointer-to-pointer appears in the service code (rule 9). */
+ * pointer-to-pointer appears in the service code (no function pointers). */
 static span trim_span(span in)
 {
-    if (!V380_ASSERT((in.s != NULL) || (in.n == 0))) {
+    if (in.s == NULL && in.n != 0) {
         return (span){ .s = NULL, .n = 0 };
     }
     const char *s = in.s;
@@ -151,20 +150,16 @@ static span trim_span(span in)
 
 static bool span_is(const char *s, size_t n, const char *text)
 {
-    if (!V380_ASSERT(s != NULL) || !V380_ASSERT(text != NULL)) {
-        return false;
-    }
     size_t tlen = strlen(text);
     return (n == tlen) && (memcmp(s, text, n) == 0);
 }
 
 static void set_err(parser_ctx *p, unsigned line, const char *msg)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(p->path != NULL) ||
-        !V380_ASSERT(msg != NULL)) {
+    if (p->path == NULL) {
         return;
     }
-    if ((p->err == NULL) || (p->errlen == 0)) {
+    if (p->err == NULL || p->errlen == 0) {
         return;
     }
     int plen = (int)strnlen(p->path, V380_CONFIG_PATH_QUOTE);
@@ -179,10 +174,6 @@ static void set_err(parser_ctx *p, unsigned line, const char *msg)
 static void set_err_named(parser_ctx *p, unsigned line, const char *label,
                           const char *msg)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(label != NULL) ||
-        !V380_ASSERT(msg != NULL)) {
-        return;
-    }
     char full[V380_CONFIG_MSG_MAX];
     (void)snprintf(full, sizeof(full), "%s: %s", label, msg);
     set_err(p, line, full);
@@ -191,10 +182,6 @@ static void set_err_named(parser_ctx *p, unsigned line, const char *label,
 static void set_err_tok(parser_ctx *p, unsigned line, const char *what,
                         const char *s, size_t n)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(what != NULL) ||
-        !V380_ASSERT(s != NULL)) {
-        return;
-    }
     char msg[V380_CONFIG_MSG_MAX];
     (void)snprintf(msg, sizeof(msg), "%.48s '%.*s'", what, (int)n, s);
     set_err(p, line, msg);
@@ -205,8 +192,7 @@ static void set_err_tok(parser_ctx *p, unsigned line, const char *what,
 static bool parse_u32_span(const char *s, size_t n, uint32_t lo, uint32_t hi,
                            uint32_t *out)
 {
-    if (!V380_ASSERT(s != NULL) || !V380_ASSERT(out != NULL) ||
-        !V380_ASSERT(lo <= hi)) {
+    if (lo > hi) {
         return false;
     }
     char buf[V380_CONFIG_TOKEN_MAX];
@@ -232,18 +218,17 @@ static bool parse_u32_span(const char *s, size_t n, uint32_t lo, uint32_t hi,
 static bool parse_ipv4_span(const char *s, size_t n, uint32_t *net_out,
                             char *str_out, size_t str_cap)
 {
-    if (!V380_ASSERT(s != NULL) || !V380_ASSERT(net_out != NULL) ||
-        !V380_ASSERT((str_out == NULL) || (str_cap > 0))) {
+    if (str_cap <= 0) {
         return false;
     }
-    if ((str_out != NULL) && (str_cap <= n)) {
+    if (str_out != NULL && str_cap <= n) {
         return false; /* fail closed rather than silently omit the text */
     }
     char buf[INET_ADDRSTRLEN];
     if ((n == 0) || (n >= sizeof(buf))) {
         return false;
     }
-    (void)memcpy(buf, s, n);
+    memcpy(buf, s, n);
     buf[n] = '\0';
     struct in_addr addr;
     if (inet_pton(AF_INET, buf, &addr) != 1) {
@@ -251,7 +236,7 @@ static bool parse_ipv4_span(const char *s, size_t n, uint32_t *net_out,
     }
     *net_out = (uint32_t)addr.s_addr;
     if (str_out != NULL) {
-        (void)memcpy(str_out, s, n);
+        memcpy(str_out, s, n);
         str_out[n] = '\0';
     }
     return true;
@@ -262,11 +247,10 @@ static bool parse_ipv4_span(const char *s, size_t n, uint32_t *net_out,
 static bool parse_ip_span(const char *s, size_t n, v380_ip_addr *addr_out,
                           char *str_out, size_t str_cap)
 {
-    if (!V380_ASSERT(s != NULL) || !V380_ASSERT(addr_out != NULL) ||
-        !V380_ASSERT((str_out == NULL) || (str_cap > 0))) {
+    if (str_cap <= 0) {
         return false;
     }
-    if ((str_out != NULL) && (str_cap <= n)) {
+    if (str_out != NULL && str_cap <= n) {
         return false; /* fail closed rather than silently omit the text */
     }
     v380_ip_addr addr;
@@ -275,7 +259,7 @@ static bool parse_ip_span(const char *s, size_t n, v380_ip_addr *addr_out,
     }
     *addr_out = addr;
     if (str_out != NULL) {
-        (void)memcpy(str_out, s, n);
+        memcpy(str_out, s, n);
         str_out[n] = '\0';
     }
     return true;
@@ -283,14 +267,14 @@ static bool parse_ip_span(const char *s, size_t n, v380_ip_addr *addr_out,
 
 static bool valid_camera_name(const char *s, size_t n)
 {
-    if (!V380_ASSERT(s != NULL) || !V380_ASSERT(n > 0)) {
+    if (n <= 0) {
         return false;
     }
     if (!c_is_alnum(s[0])) {
         return false;
     }
     for (size_t i = 1; i < n; i++) {
-        if (!c_is_alnum(s[i]) && (s[i] != '_') && (s[i] != '-')) {
+        if (!c_is_alnum(s[i]) && s[i] != '_' && s[i] != '-') {
             return false;
         }
     }
@@ -300,8 +284,7 @@ static bool valid_camera_name(const char *s, size_t n)
 static v380_config_err parse_streams(parser_ctx *p, const char *s, size_t n,
                                      unsigned line)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(s != NULL) ||
-        !V380_ASSERT(line > 0) || !V380_ASSERT(p->cam != NULL)) {
+    if (line <= 0 || p->cam == NULL) {
         return V380_CONFIG_E_SYNTAX;
     }
     if ((n > 0) && (s[n - 1] == ',')) {
@@ -350,11 +333,11 @@ static v380_config_err parse_streams(parser_ctx *p, const char *s, size_t n,
 
 static void close_best_effort(int fd)
 {
-    if (!V380_ASSERT(fd >= 0)) {
+    if (fd < 0) {
         return;
     }
     /* No recovery path exists: the config load has already failed or the
-     * descriptor content has been fully consumed. close() cannot meaningfully
+     * descriptor content has been fully consumed. close cannot meaningfully
      * be retried here. */
     (void)close(fd);
 }
@@ -362,8 +345,7 @@ static void close_best_effort(int fd)
 static int open_password_file(parser_ctx *p, const char *pbuf, unsigned line,
                               const char *label)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(pbuf != NULL) ||
-        !V380_ASSERT(line > 0) || !V380_ASSERT(label != NULL)) {
+    if (line <= 0) {
         return -1;
     }
     /* O_NONBLOCK makes a FIFO path return immediately; the fstat check below
@@ -404,9 +386,7 @@ static v380_config_err decode_password(parser_ctx *p, const char *data,
                                        const char *label, char *out,
                                        size_t out_cap, size_t *out_len)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(data != NULL) ||
-        !V380_ASSERT(label != NULL) || !V380_ASSERT(out != NULL) ||
-        !V380_ASSERT(out_cap > 0) || !V380_ASSERT(out_len != NULL)) {
+    if (out_cap <= 0) {
         return V380_CONFIG_E_PASSWORD;
     }
     if (total >= V380_CONFIG_PASSWORD_READ_MAX) {
@@ -437,7 +417,7 @@ static v380_config_err decode_password(parser_ctx *p, const char *data,
                       "password must be 1..48 bytes after CR/LF trim");
         return V380_CONFIG_E_PASSWORD;
     }
-    (void)memcpy(out, data, plen);
+    memcpy(out, data, plen);
     out[plen] = '\0';
     *out_len = plen;
     return V380_CONFIG_OK;
@@ -449,9 +429,7 @@ static v380_config_err read_password(parser_ctx *p, int fd, unsigned line,
                                      const char *label, char *out,
                                      size_t out_cap, size_t *out_len)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(fd >= 0) ||
-        !V380_ASSERT(label != NULL) || !V380_ASSERT(out != NULL) ||
-        !V380_ASSERT(out_cap > 0) || !V380_ASSERT(out_len != NULL)) {
+    if (fd < 0 || out_cap <= 0) {
         return V380_CONFIG_E_PASSWORD;
     }
     char data[V380_CONFIG_PASSWORD_READ_MAX];
@@ -462,7 +440,7 @@ static v380_config_err read_password(parser_ctx *p, int fd, unsigned line,
         if (r < 0) {
             if ((errno == EINTR) && (retries < 100)) {
                 retries++;
-                continue; /* bounded retry (rule 2) */
+                continue; /* bounded retry */
             }
             v380_crypto_zero(data, sizeof(data));
             set_err_named(p, line, label, "read error");
@@ -487,10 +465,7 @@ static v380_config_err load_password_value(parser_ctx *p, const char *val,
                                            size_t path_cap, char *out,
                                            size_t out_cap, size_t *out_len)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(val != NULL) ||
-        !V380_ASSERT(label != NULL) || !V380_ASSERT(path_out != NULL) ||
-        !V380_ASSERT(out != NULL) || !V380_ASSERT(out_cap > 0) ||
-        !V380_ASSERT(out_len != NULL)) {
+    if (out_cap <= 0) {
         return V380_CONFIG_E_SYNTAX;
     }
     char pbuf[V380_CONFIG_PATH_MAX];
@@ -504,7 +479,7 @@ static v380_config_err load_password_value(parser_ctx *p, const char *val,
             return V380_CONFIG_E_VALUE;
         }
     }
-    (void)memcpy(pbuf, val, vlen);
+    memcpy(pbuf, val, vlen);
     pbuf[vlen] = '\0';
     size_t plen = 0;
     v380_config_err rc;
@@ -522,7 +497,7 @@ static v380_config_err load_password_value(parser_ctx *p, const char *val,
     if (rc != V380_CONFIG_OK) {
         return rc;
     }
-    (void)memcpy(path_out, pbuf, vlen + 1);
+    memcpy(path_out, pbuf, vlen + 1);
     *out_len = plen;
     return V380_CONFIG_OK;
 }
@@ -530,8 +505,7 @@ static v380_config_err load_password_value(parser_ctx *p, const char *val,
 static v380_config_err apply_password_file(parser_ctx *p, const char *val,
                                            size_t vlen, unsigned line)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(val != NULL) ||
-        !V380_ASSERT(p->cam != NULL)) {
+    if (p->cam == NULL) {
         return V380_CONFIG_E_SYNTAX;
     }
     return load_password_value(p, val, vlen, line, "password_file",
@@ -544,10 +518,6 @@ static v380_config_err apply_password_file(parser_ctx *p, const char *val,
 static v380_config_err dup_key(parser_ctx *p, const char *key, size_t klen,
                                unsigned line, bool *flag)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(key != NULL) ||
-        !V380_ASSERT(flag != NULL)) {
-        return V380_CONFIG_E_SYNTAX;
-    }
     if (*flag) {
         set_err_tok(p, line, "duplicate key", key, klen);
         return V380_CONFIG_E_DUPLICATE;
@@ -561,10 +531,6 @@ static v380_config_err apply_server_addr(parser_ctx *p, v380_server_config *srv,
                                          const char *val, size_t vlen,
                                          unsigned line, bool http)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(srv != NULL) ||
-        !V380_ASSERT(val != NULL) || !V380_ASSERT(key != NULL)) {
-        return V380_CONFIG_E_SYNTAX;
-    }
     v380_config_err rc =
         dup_key(p, key, klen, line, http ? &p->set_http_bind : &p->set_bind);
     if (rc != V380_CONFIG_OK) {
@@ -585,13 +551,12 @@ static v380_config_err apply_server_addr(parser_ctx *p, v380_server_config *srv,
 
 static bool valid_auth_user(const char *s, size_t n)
 {
-    if (!V380_ASSERT(s != NULL) || !V380_ASSERT(n > 0)) {
+    if (n <= 0) {
         return false;
     }
     for (size_t i = 0; i < n; i++) {
         char c = s[i];
-        if (!c_is_alnum(c) && (c != '.') && (c != '_') && (c != '-') &&
-            (c != '@')) {
+        if (!c_is_alnum(c) && c != '.' && c != '_' && c != '-' && c != '@') {
             return false;
         }
     }
@@ -602,20 +567,16 @@ static v380_config_err
 apply_server_auth_user(parser_ctx *p, v380_server_config *srv, const char *key,
                        size_t klen, const char *val, size_t vlen, unsigned line)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(srv != NULL) ||
-        !V380_ASSERT(key != NULL) || !V380_ASSERT(val != NULL)) {
-        return V380_CONFIG_E_SYNTAX;
-    }
     v380_config_err rc = dup_key(p, key, klen, line, &p->set_auth_user);
     if (rc != V380_CONFIG_OK) {
         return rc;
     }
-    if ((vlen == 0) || (vlen > V380_CONFIG_USERNAME_MAX) ||
+    if (vlen == 0 || vlen > V380_CONFIG_USERNAME_MAX ||
         !valid_auth_user(val, vlen)) {
         set_err(p, line, "auth_user must be 1..32 bytes of [A-Za-z0-9._@-]");
         return V380_CONFIG_E_VALUE;
     }
-    (void)memcpy(srv->auth_user, val, vlen);
+    memcpy(srv->auth_user, val, vlen);
     srv->auth_user[vlen] = '\0';
     return V380_CONFIG_OK;
 }
@@ -626,10 +587,6 @@ static v380_config_err apply_server_auth_password(parser_ctx *p,
                                                   const char *val, size_t vlen,
                                                   unsigned line)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(srv != NULL) ||
-        !V380_ASSERT(key != NULL) || !V380_ASSERT(val != NULL)) {
-        return V380_CONFIG_E_SYNTAX;
-    }
     v380_config_err rc =
         dup_key(p, key, klen, line, &p->set_auth_password_file);
     if (rc != V380_CONFIG_OK) {
@@ -647,10 +604,6 @@ static v380_config_err apply_server_ports(parser_ctx *p,
                                           const char *val, size_t vlen,
                                           unsigned line, bool rtsp)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(srv != NULL) ||
-        !V380_ASSERT(val != NULL)) {
-        return V380_CONFIG_E_SYNTAX;
-    }
     v380_config_err rc =
         dup_key(p, key, klen, line, rtsp ? &p->set_rtsp_port
                                          : &p->set_http_port);
@@ -676,10 +629,6 @@ static v380_config_err apply_server_level(parser_ctx *p,
                                           const char *val, size_t vlen,
                                           unsigned line)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(srv != NULL) ||
-        !V380_ASSERT(val != NULL)) {
-        return V380_CONFIG_E_SYNTAX;
-    }
     v380_config_err rc = dup_key(p, key, klen, line, &p->set_log_level);
     if (rc != V380_CONFIG_OK) {
         return rc;
@@ -689,7 +638,7 @@ static v380_config_err apply_server_level(parser_ctx *p,
         set_err(p, line, "log_level must be debug|info|warn|error");
         return V380_CONFIG_E_VALUE;
     }
-    (void)memcpy(lbuf, val, vlen);
+    memcpy(lbuf, val, vlen);
     lbuf[vlen] = '\0';
     if (!v380_log_parse_level(lbuf, &srv->log_level)) {
         set_err(p, line, "log_level must be debug|info|warn|error");
@@ -703,10 +652,6 @@ static v380_config_err apply_server_mode(parser_ctx *p, v380_server_config *srv,
                                          const char *val, size_t vlen,
                                          unsigned line)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(srv != NULL) ||
-        !V380_ASSERT(val != NULL)) {
-        return V380_CONFIG_E_SYNTAX;
-    }
     v380_config_err rc = dup_key(p, key, klen, line, &p->set_stream_mode);
     if (rc != V380_CONFIG_OK) {
         return rc;
@@ -726,8 +671,7 @@ static v380_config_err apply_server_key(parser_ctx *p, const char *key,
                                         size_t klen, const char *val,
                                         size_t vlen, unsigned line)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(key != NULL) ||
-        !V380_ASSERT(val != NULL) || !V380_ASSERT(p->in_server)) {
+    if (!p->in_server || p->cfg == NULL) {
         return V380_CONFIG_E_SYNTAX;
     }
     v380_server_config *srv = &p->cfg->server;
@@ -760,10 +704,6 @@ static v380_config_err apply_username(parser_ctx *p, v380_camera_config *cam,
                                       const char *val, size_t vlen,
                                       unsigned line)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(cam != NULL) ||
-        !V380_ASSERT(val != NULL)) {
-        return V380_CONFIG_E_SYNTAX;
-    }
     if ((vlen == 0) || (vlen > V380_CONFIG_USERNAME_MAX)) {
         set_err(p, line, "username must be 1..32 bytes");
         return V380_CONFIG_E_VALUE;
@@ -775,7 +715,7 @@ static v380_config_err apply_username(parser_ctx *p, v380_camera_config *cam,
             return V380_CONFIG_E_VALUE;
         }
     }
-    (void)memcpy(cam->username, val, vlen);
+    memcpy(cam->username, val, vlen);
     cam->username[vlen] = '\0';
     return V380_CONFIG_OK;
 }
@@ -788,10 +728,6 @@ static v380_config_err apply_camera_number(parser_ctx *p,
                                            const char *val, size_t vlen,
                                            unsigned line, bool is_id)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(cam != NULL) ||
-        !V380_ASSERT(key != NULL) || !V380_ASSERT(val != NULL)) {
-        return V380_CONFIG_E_SYNTAX;
-    }
     v380_config_err rc = dup_key(p, key, klen, line,
                                  is_id ? &p->cam_set_id : &p->cam_set_port);
     if (rc != V380_CONFIG_OK) {
@@ -818,10 +754,6 @@ static v380_config_err apply_camera_ip(parser_ctx *p, v380_camera_config *cam,
                                        const char *val, size_t vlen,
                                        unsigned line)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(cam != NULL) ||
-        !V380_ASSERT(key != NULL) || !V380_ASSERT(val != NULL)) {
-        return V380_CONFIG_E_SYNTAX;
-    }
     v380_config_err rc = dup_key(p, key, klen, line, &p->cam_set_ip);
     if (rc != V380_CONFIG_OK) {
         return rc;
@@ -840,10 +772,6 @@ static v380_config_err apply_camera_switch(parser_ctx *p, const char *key,
                                            size_t vlen, unsigned line,
                                            bool *dup, bool *target)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(val != NULL) ||
-        !V380_ASSERT(dup != NULL) || !V380_ASSERT(target != NULL)) {
-        return V380_CONFIG_E_SYNTAX;
-    }
     v380_config_err rc = dup_key(p, key, klen, line, dup);
     if (rc != V380_CONFIG_OK) {
         return rc;
@@ -866,8 +794,7 @@ static v380_config_err apply_camera_key(parser_ctx *p, const char *key,
                                         size_t klen, const char *val,
                                         size_t vlen, unsigned line)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(key != NULL) ||
-        !V380_ASSERT(val != NULL) || !V380_ASSERT(p->cam != NULL)) {
+    if (p->cam == NULL) {
         return V380_CONFIG_E_SYNTAX;
     }
     v380_camera_config *cam = p->cam;
@@ -915,8 +842,7 @@ static v380_config_err apply_camera_key(parser_ctx *p, const char *key,
 static v380_config_err parse_section(parser_ctx *p, const char *s, size_t n,
                                      unsigned line)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(s != NULL) ||
-        !V380_ASSERT(n > 0)) {
+    if (n <= 0) {
         return V380_CONFIG_E_SYNTAX;
     }
     if (span_is(s, n, "server")) {
@@ -951,7 +877,7 @@ static v380_config_err parse_section(parser_ctx *p, const char *s, size_t n,
             }
         }
         v380_camera_config *cam = &p->cfg->cameras[p->cfg->camera_count];
-        (void)memcpy(cam->name, nm.s, nm.n);
+        memcpy(cam->name, nm.s, nm.n);
         cam->name[nm.n] = '\0';
         cam->port = V380_CONFIG_CAMERA_PORT_DEFAULT;
         cam->audio = true; /* audio = on unless the section says otherwise */
@@ -975,8 +901,7 @@ static v380_config_err parse_section(parser_ctx *p, const char *s, size_t n,
 static v380_config_err parse_section_line(parser_ctx *p, const char *raw,
                                           size_t i, size_t len, unsigned line)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(raw != NULL) ||
-        !V380_ASSERT(i < len)) {
+    if (i >= len) {
         return V380_CONFIG_E_SYNTAX;
     }
     size_t j = i + 1;
@@ -1006,8 +931,7 @@ static v380_config_err parse_section_line(parser_ctx *p, const char *raw,
 static v380_config_err parse_key_value(parser_ctx *p, const char *raw,
                                        size_t i, size_t len, unsigned line)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(raw != NULL) ||
-        !V380_ASSERT(i < len)) {
+    if (i >= len) {
         return V380_CONFIG_E_SYNTAX;
     }
     size_t eq = i;
@@ -1041,8 +965,7 @@ static v380_config_err parse_key_value(parser_ctx *p, const char *raw,
 static v380_config_err parse_line(parser_ctx *p, const char *raw, size_t len,
                                   unsigned line)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(raw != NULL) ||
-        !V380_ASSERT(len <= V380_CONFIG_LINE_MAX)) {
+    if (len > V380_CONFIG_LINE_MAX) {
         return V380_CONFIG_E_SYNTAX;
     }
     size_t i = 0;
@@ -1070,14 +993,13 @@ static v380_config_err parse_line(parser_ctx *p, const char *raw, size_t len,
 }
 
 /* Reads one line without the terminator; rejects NUL bytes and lines longer
- * than cap so no input can silently truncate (rule 7). */
+ * than cap so no input can silently truncate (error handling). */
 static line_status read_line(FILE *f, char *buf, size_t cap, size_t *out_len)
 {
-    if (!V380_ASSERT(f != NULL) || !V380_ASSERT(buf != NULL) ||
-        !V380_ASSERT(cap > 0) || !V380_ASSERT(out_len != NULL)) {
+    if (cap <= 0) {
         return V380_LSTAT_IO;
     }
-    /* At most cap + 1 characters are examined (rule 2): cap are stored,
+    /* At most cap + 1 characters are examined : cap are stored,
      * and the next one only decides between a terminator and an overlong
      * line. */
     size_t len;
@@ -1112,12 +1034,10 @@ static line_status read_line(FILE *f, char *buf, size_t cap, size_t *out_len)
 
 static v380_config_err parse_file(parser_ctx *p, FILE *f)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(f != NULL)) {
-        return V380_CONFIG_E_READ;
-    }
     char line[V380_CONFIG_LINE_MAX];
     /* The loop reads one line past the limit so exactly 4096 lines are
-     * accepted and the 4097th is rejected (rule 2: the bound is explicit). */
+     * accepted and the 4097th is rejected (bounded iteration: the bound is
+     * explicit). */
     for (unsigned lineno = 1; lineno <= V380_CONFIG_MAX_LINES + 1; lineno++) {
         size_t len = 0;
         line_status st = read_line(f, line, sizeof(line), &len);
@@ -1151,10 +1071,6 @@ static v380_config_err parse_file(parser_ctx *p, FILE *f)
 static void set_cam_err(parser_ctx *p, const v380_camera_config *cam,
                         const char *what)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(cam != NULL) ||
-        !V380_ASSERT(what != NULL)) {
-        return;
-    }
     char msg[V380_CONFIG_MSG_MAX];
     (void)snprintf(msg, sizeof(msg), "camera '%.64s': %.96s", cam->name, what);
     set_err(p, 0, msg);
@@ -1163,8 +1079,7 @@ static void set_cam_err(parser_ctx *p, const v380_camera_config *cam,
 /* Rejects duplicate device ids across cameras (bounded 16x16 scan). */
 static v380_config_err validate_unique_ids(parser_ctx *p)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(p->cfg != NULL) ||
-        !V380_ASSERT(p->cfg->camera_count <= V380_CONFIG_MAX_CAMERAS)) {
+    if (p->cfg == NULL || p->cfg->camera_count > V380_CONFIG_MAX_CAMERAS) {
         return V380_CONFIG_E_SYNTAX;
     }
     for (size_t i = 0; i < p->cfg->camera_count; i++) {
@@ -1185,8 +1100,7 @@ static v380_config_err validate_unique_ids(parser_ctx *p)
 /* Validates one camera section and fills the username default. */
 static v380_config_err validate_camera(parser_ctx *p, v380_camera_config *cam)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(cam != NULL) ||
-        !V380_ASSERT(cam->name[0] != '\0')) {
+    if (cam->name[0] == '\0') {
         return V380_CONFIG_E_SYNTAX;
     }
     if (cam->id == 0) {
@@ -1201,7 +1115,7 @@ static v380_config_err validate_camera(parser_ctx *p, v380_camera_config *cam)
         set_cam_err(p, cam, "ip must be a unicast address");
         return V380_CONFIG_E_VALUE;
     }
-    if (!V380_ASSERT(cam->port != 0)) {
+    if (cam->port == 0) {
         return V380_CONFIG_E_SYNTAX;
     }
     if (cam->password_file[0] == '\0') {
@@ -1213,7 +1127,7 @@ static v380_config_err validate_camera(parser_ctx *p, v380_camera_config *cam)
         return V380_CONFIG_E_MISSING;
     }
     if (cam->username[0] == '\0') {
-        /* Username defaults to the device id (PLAN.md section 13.1). */
+        /* Username defaults to the device id. */
         (void)snprintf(cam->username, sizeof(cam->username), "%u",
                        (unsigned)cam->id);
     }
@@ -1222,18 +1136,17 @@ static v380_config_err validate_camera(parser_ctx *p, v380_camera_config *cam)
 
 static v380_config_err validate_config(parser_ctx *p)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(p->cfg != NULL) ||
-        !V380_ASSERT(p->cfg->camera_count <= V380_CONFIG_MAX_CAMERAS)) {
+    if (p->cfg == NULL || p->cfg->camera_count > V380_CONFIG_MAX_CAMERAS) {
         return V380_CONFIG_E_SYNTAX;
     }
     if (!p->set_http_bind) {
-        (void)memcpy(p->cfg->server.http_bind, p->cfg->server.bind,
-                     sizeof(p->cfg->server.http_bind));
+        memcpy(p->cfg->server.http_bind, p->cfg->server.bind,
+               sizeof(p->cfg->server.http_bind));
         p->cfg->server.http_bind_addr = p->cfg->server.bind_addr;
     }
     if (p->cfg->server.auth_password_file[0] != '\0') {
         if (p->cfg->server.auth_user[0] == '\0') {
-            (void)memcpy(p->cfg->server.auth_user, "v380", sizeof("v380"));
+            memcpy(p->cfg->server.auth_user, "v380", sizeof("v380"));
         }
     } else if (p->cfg->server.auth_user[0] != '\0') {
         set_err(p, 0, "auth_user requires auth_password_file");
@@ -1262,14 +1175,11 @@ static v380_config_err validate_config(parser_ctx *p)
 
 static void init_defaults(v380_config *cfg)
 {
-    if (!V380_ASSERT(cfg != NULL)) {
-        return;
-    }
-    (void)memcpy(cfg->server.bind, V380_CONFIG_DEFAULT_BIND,
-                 sizeof(V380_CONFIG_DEFAULT_BIND));
+    memcpy(cfg->server.bind, V380_CONFIG_DEFAULT_BIND,
+           sizeof(V380_CONFIG_DEFAULT_BIND));
     v380_net_ipv4(htonl(INADDR_LOOPBACK), &cfg->server.bind_addr);
-    (void)memcpy(cfg->server.http_bind, V380_CONFIG_DEFAULT_BIND,
-                 sizeof(V380_CONFIG_DEFAULT_BIND));
+    memcpy(cfg->server.http_bind, V380_CONFIG_DEFAULT_BIND,
+           sizeof(V380_CONFIG_DEFAULT_BIND));
     v380_net_ipv4(htonl(INADDR_LOOPBACK), &cfg->server.http_bind_addr);
     cfg->server.rtsp_port = 8554;
     cfg->server.http_port = 8080;
@@ -1282,9 +1192,6 @@ static void init_defaults(v380_config *cfg)
  * everything else before fprintf-based parsing starts. */
 static FILE *open_config_file(parser_ctx *p, const char *path)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(path != NULL)) {
-        return NULL;
-    }
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) {
         char msg[V380_CONFIG_MSG_MAX];
@@ -1316,11 +1223,10 @@ static FILE *open_config_file(parser_ctx *p, const char *path)
 v380_config_err v380_config_load(const char *path, v380_config *cfg, char *err,
                                  size_t errlen)
 {
-    if (!V380_ASSERT(cfg != NULL)) {
+    if (cfg == NULL) {
         return V380_CONFIG_E_READ;
     }
-    if (!V380_ASSERT(path != NULL) ||
-        !V380_ASSERT((err == NULL) || (errlen > 0))) {
+    if (path == NULL || (err != NULL && errlen <= 0)) {
         v380_config_zero(cfg); /* never leave stale secrets in the caller */
         return V380_CONFIG_E_READ;
     }
@@ -1330,7 +1236,7 @@ v380_config_err v380_config_load(const char *path, v380_config *cfg, char *err,
     }
 
     parser_ctx p;
-    (void)memset(&p, 0, sizeof(p));
+    memset(&p, 0, sizeof(p));
     p.path = path;
     p.err = err;
     p.errlen = errlen;
@@ -1359,15 +1265,10 @@ v380_config_err v380_config_load(const char *path, v380_config *cfg, char *err,
 }
 
 /* Reads one line from an in-memory buffer with the exact length, NUL, and
- * CRLF rules used by read_line(). */
+ * CRLF rules used by read_line. */
 static line_status read_mem_line(const char *src, size_t total, size_t *pos,
                                  char *buf, size_t cap, size_t *out_len)
 {
-    if (!V380_ASSERT((src != NULL) || (total == 0u)) ||
-        !V380_ASSERT(pos != NULL) || !V380_ASSERT(buf != NULL) ||
-        !V380_ASSERT(out_len != NULL)) {
-        return V380_LSTAT_IO;
-    }
     if (*pos >= total) {
         return V380_LSTAT_EOF;
     }
@@ -1394,9 +1295,6 @@ static line_status read_mem_line(const char *src, size_t total, size_t *pos,
 
 static v380_config_err parse_mem(parser_ctx *p, const char *buf, size_t len)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT((buf != NULL) || (len == 0u))) {
-        return V380_CONFIG_E_READ;
-    }
     char line[V380_CONFIG_LINE_MAX];
     size_t pos = 0u;
     for (unsigned lineno = 1u; lineno <= V380_CONFIG_MAX_LINES + 1u; lineno++) {
@@ -1431,12 +1329,11 @@ v380_config_err v380_config_parse_mem(const char *buf, size_t len,
                                       v380_config *cfg, char *err,
                                       size_t errlen)
 {
-    if (!V380_ASSERT(cfg != NULL)) {
+    if (cfg == NULL) {
         return V380_CONFIG_E_READ;
     }
-    if (!V380_ASSERT((buf != NULL) || (len == 0u)) ||
-        !V380_ASSERT((pw_buf != NULL) || (pw_len == 0u)) ||
-        !V380_ASSERT((err == NULL) || (errlen > 0u))) {
+    if ((buf == NULL && len != 0u) || (pw_buf == NULL && pw_len != 0u) ||
+        (err != NULL && errlen <= 0u)) {
         v380_config_zero(cfg);
         return V380_CONFIG_E_READ;
     }
@@ -1445,7 +1342,7 @@ v380_config_err v380_config_parse_mem(const char *buf, size_t len,
         err[0] = '\0';
     }
     parser_ctx p;
-    (void)memset(&p, 0, sizeof(p));
+    memset(&p, 0, sizeof(p));
     p.path = "<memory>";
     p.err = err;
     p.errlen = errlen;

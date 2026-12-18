@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 #
 # Integration test: IPv6 listeners and dual-stack "::" operation for
-# HTTP/ONVIF, RTSP TCP and RTSP unicast UDP (PLAN.md sections 7, 11, 12, 17).
+# HTTP/ONVIF, RTSP TCP and RTSP unicast UDP.
 # args: <service binary> <mock camera binary> <rtsp probe binary>
 
 set -eu

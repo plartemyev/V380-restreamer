@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* Video frame layer (PLAN.md sections 8 and 10, docs/PROTOCOL.md section 7):
+/* Video frame layer (docs/PROTOCOL.md section 7):
  * incremental fragment assembly, the media header, media-header skip,
  * strided decryption, H.264 Annex-B validation, and the SPS/PPS/keyframe
  * cache. All state is caller-owned and fixed; no allocation, no I/O. */
@@ -37,12 +37,11 @@ v380_frame_kind v380_frame_kind_of(uint8_t type)
 v380_frame_err v380_frame_media_header(const uint8_t *buf, size_t len,
                                        v380_media_header *out)
 {
-    if (!V380_ASSERT((buf != NULL) || (len == 0u)) ||
-        !V380_ASSERT(out != NULL)) {
+    if ((buf == NULL && len != 0u) || out == NULL) {
         return V380_FRAME_E_PARAM;
     }
-    (void)memset(out, 0, sizeof(*out));
-    if (len < (size_t)V380_FRAME_MEDIA_HEADER_SIZE) {
+    memset(out, 0, sizeof(*out));
+    if (len < V380_FRAME_MEDIA_HEADER_SIZE) {
         return V380_FRAME_E_MALFORMED;
     }
     out->frame_id = v380_rd_le32(buf);
@@ -60,25 +59,18 @@ static bool fields_valid(uint16_t total, uint16_t current)
 }
 
 /* Effective assembly capacity: the caller's cap limited by the protocol
- * bound (PLAN.md section 13.3). */
+ * bound. */
 static size_t effective_cap(const v380_frame_parser *p)
 {
-    if (!V380_ASSERT(p != NULL)) {
-        return 0;
-    }
     size_t cap = p->cap;
-    return (cap > (size_t)V380_FRAME_MAX_SIZE) ? (size_t)V380_FRAME_MAX_SIZE
-                                               : cap;
+    return (cap > V380_FRAME_MAX_SIZE) ? V380_FRAME_MAX_SIZE : cap;
 }
 
 /* True when add more bytes still fit the assembly buffer. */
 static bool frame_fits(const v380_frame_parser *p, size_t add)
 {
-    if (!V380_ASSERT(p != NULL)) {
-        return false;
-    }
     size_t cap = effective_cap(p);
-    if (!V380_ASSERT(p->len <= cap)) {
+    if (p->len > cap) {
         return false;
     }
     return add <= (cap - p->len);
@@ -88,9 +80,6 @@ static bool frame_fits(const v380_frame_parser *p, size_t add)
  * binding are preserved. */
 static void drop_partial(v380_frame_parser *p)
 {
-    if (!V380_ASSERT(p != NULL)) {
-        return;
-    }
     p->len = 0;
     p->total = 0;
     p->next = 0;
@@ -107,7 +96,7 @@ static void begin_frame(v380_frame_parser *p, uint16_t total, uint16_t current,
                         uint8_t type, uint8_t channel, uint16_t payload,
                         uint64_t now_ms)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(current == 0u)) {
+    if (current != 0u) {
         return;
     }
     drop_partial(p);
@@ -125,9 +114,6 @@ static void begin_frame(v380_frame_parser *p, uint16_t total, uint16_t current,
 static void skip_fragment(v380_frame_parser *p, uint16_t payload,
                           uint64_t now_ms)
 {
-    if (!V380_ASSERT(p != NULL)) {
-        return;
-    }
     drop_partial(p);
     if (payload > 0u) {
         p->discarding = true;
@@ -140,9 +126,6 @@ static void skip_fragment(v380_frame_parser *p, uint16_t payload,
  * (docs/PROTOCOL.md section 11). */
 static void expire_partial(v380_frame_parser *p, uint64_t now_ms)
 {
-    if (!V380_ASSERT(p != NULL)) {
-        return;
-    }
     bool partial = p->active || (p->hdr_len > 0u) || p->discarding;
     if (!partial) {
         return;
@@ -164,10 +147,6 @@ static void expire_partial(v380_frame_parser *p, uint64_t now_ms)
 static v380_frame_err frame_complete(v380_frame_parser *p, size_t pos,
                                      size_t *used, v380_frame *out)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(used != NULL) ||
-        !V380_ASSERT(out != NULL)) {
-        return V380_FRAME_E_PARAM;
-    }
     out->data = p->buf;
     out->len = p->len;
     out->type = p->type;
@@ -186,17 +165,17 @@ static void resync_rejected_header(v380_frame_parser *p,
                                    const uint8_t hdr[V380_FRAME_HEADER_SIZE],
                                    uint64_t now_ms)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(hdr != NULL)) {
+    if (hdr == NULL) {
         return;
     }
-    const uint8_t *next = memchr(hdr + 1u, V380_FRAME_MAGIC,
-                                 (size_t)V380_FRAME_HEADER_SIZE - 1u);
+    const uint8_t *next =
+        memchr(hdr + 1u, V380_FRAME_MAGIC, V380_FRAME_HEADER_SIZE - 1u);
     if (next == NULL) {
         return;
     }
     size_t off = (size_t)(next - hdr);
-    size_t rem = (size_t)V380_FRAME_HEADER_SIZE - off;
-    (void)memcpy(p->hdr, next, rem);
+    size_t rem = V380_FRAME_HEADER_SIZE - off;
+    memcpy(p->hdr, next, rem);
     p->hdr_len = (uint8_t)rem;
     p->started_ms = now_ms;
 }
@@ -206,8 +185,7 @@ static void resync_rejected_header(v380_frame_parser *p,
  * complete right away (the final fragment carried no payload). */
 static bool accept_header(v380_frame_parser *p, uint64_t now_ms)
 {
-    if (!V380_ASSERT(p != NULL) ||
-        !V380_ASSERT(p->hdr_len == (uint8_t)V380_FRAME_HEADER_SIZE)) {
+    if (p->hdr_len != (uint8_t)V380_FRAME_HEADER_SIZE) {
         return false;
     }
     uint16_t total = v380_rd_le16(p->hdr + 3u);
@@ -218,7 +196,7 @@ static bool accept_header(v380_frame_parser *p, uint64_t now_ms)
     p->hdr_len = 0;
     if (!fields_valid(total, current)) {
         uint8_t saved[V380_FRAME_HEADER_SIZE];
-        (void)memcpy(saved, p->hdr, sizeof(saved));
+        memcpy(saved, p->hdr, sizeof(saved));
         p->malformed++;
         drop_partial(p);
         resync_rejected_header(p, saved, now_ms);
@@ -231,7 +209,7 @@ static bool accept_header(v380_frame_parser *p, uint64_t now_ms)
         p->malformed++; /* lost the previous frame mid-assembly */
         drop_partial(p);
     }
-    if (!continuation && (current != 0u)) {
+    if (!continuation && current != 0u) {
         p->malformed++; /* fragment without its frame start */
         skip_fragment(p, payload, now_ms);
         return false;
@@ -252,19 +230,17 @@ static bool accept_header(v380_frame_parser *p, uint64_t now_ms)
 
 void v380_frame_parser_init(v380_frame_parser *p, uint8_t *buf, size_t cap)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(buf != NULL) ||
-        !V380_ASSERT(cap > 0)) {
+    if (p == NULL || buf == NULL || cap <= 0) {
         return;
     }
-    (void)memset(p, 0, sizeof(*p));
+    memset(p, 0, sizeof(*p));
     p->buf = buf;
-    p->cap =
-        (cap > (size_t)V380_FRAME_MAX_SIZE) ? (size_t)V380_FRAME_MAX_SIZE : cap;
+    p->cap = (cap > V380_FRAME_MAX_SIZE) ? V380_FRAME_MAX_SIZE : cap;
 }
 
 void v380_frame_parser_reset(v380_frame_parser *p)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(p->buf != NULL)) {
+    if (p == NULL || p->buf == NULL) {
         return;
     }
     drop_partial(p);
@@ -276,20 +252,16 @@ static bool consume_payload(v380_frame_parser *p, const uint8_t *data,
                             size_t len, size_t *pos, uint64_t now_ms,
                             v380_frame_err *err)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(data != NULL) ||
-        !V380_ASSERT(pos != NULL) || !V380_ASSERT(err != NULL)) {
-        return false;
-    }
     size_t take = len - *pos;
     if (take > (size_t)p->payload_left) {
         take = (size_t)p->payload_left;
     }
     if (!p->discarding) {
-        if (!V380_ASSERT(p->len + take <= effective_cap(p))) {
+        if (p->len + take > effective_cap(p)) {
             *err = V380_FRAME_E_PARAM;
             return false;
         }
-        (void)memcpy(p->buf + p->len, data + *pos, take);
+        memcpy(p->buf + p->len, data + *pos, take);
         p->len += take;
     }
     p->payload_left = (uint16_t)((size_t)p->payload_left - take);
@@ -306,13 +278,12 @@ static bool consume_payload(v380_frame_parser *p, const uint8_t *data,
 }
 
 /* Stages the next 12-byte header, scanning for the 0x7f magic first, and
- * applies it through accept_header(). Returns true when the frame is
+ * applies it through accept_header. Returns true when the frame is
  * complete right away (the final fragment carried no payload). */
 static bool stage_header(v380_frame_parser *p, const uint8_t *data, size_t len,
                          size_t *pos, uint64_t now_ms)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(data != NULL) ||
-        !V380_ASSERT(pos != NULL) || !V380_ASSERT(*pos < len)) {
+    if (*pos >= len) {
         return false;
     }
     if (p->hdr_len == 0u) {
@@ -336,11 +307,11 @@ static bool stage_header(v380_frame_parser *p, const uint8_t *data, size_t len,
             *pos += skip;
         }
     }
-    size_t take = (size_t)V380_FRAME_HEADER_SIZE - (size_t)p->hdr_len;
+    size_t take = V380_FRAME_HEADER_SIZE - (size_t)p->hdr_len;
     if (take > (len - *pos)) {
         take = len - *pos;
     }
-    (void)memcpy(p->hdr + p->hdr_len, data + *pos, take);
+    memcpy(p->hdr + p->hdr_len, data + *pos, take);
     p->hdr_len = (uint8_t)((size_t)p->hdr_len + take);
     *pos += take;
     return (p->hdr_len == (uint8_t)V380_FRAME_HEADER_SIZE) &&
@@ -351,17 +322,16 @@ v380_frame_err v380_frame_feed(v380_frame_parser *p, const uint8_t *data,
                                size_t len, uint64_t now_ms, size_t *used,
                                v380_frame *out)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(data != NULL) ||
-        !V380_ASSERT(used != NULL) || !V380_ASSERT(out != NULL) ||
-        !V380_ASSERT(len <= (size_t)V380_FRAME_FEED_MAX)) {
+    if (p == NULL || data == NULL || used == NULL || out == NULL ||
+        len > V380_FRAME_FEED_MAX) {
         return V380_FRAME_E_PARAM;
     }
     *used = 0;
-    (void)memset(out, 0, sizeof(*out));
+    memset(out, 0, sizeof(*out));
     expire_partial(p, now_ms);
     size_t pos = 0;
     /* Each iteration consumes at least one byte or returns, so the loop is
-     * bounded by len; the explicit step cap proves it statically (rule 2). */
+     * bounded by len; the explicit step cap proves it statically. */
     for (size_t step = 0; (pos < len) && (step < len); step++) {
         if (p->payload_left > 0u) {
             v380_frame_err err = V380_FRAME_OK;
@@ -377,7 +347,7 @@ v380_frame_err v380_frame_feed(v380_frame_parser *p, const uint8_t *data,
             return frame_complete(p, pos, used, out);
         }
     }
-    if (!V380_ASSERT(pos == len)) {
+    if (pos != len) {
         return V380_FRAME_E_PARAM;
     }
     *used = pos;
@@ -387,14 +357,13 @@ v380_frame_err v380_frame_feed(v380_frame_parser *p, const uint8_t *data,
 v380_frame_err v380_frame_decrypt(v380_crypto_ecb *ecb, uint8_t *data,
                                   size_t len)
 {
-    if (!V380_ASSERT(ecb != NULL) || !V380_ASSERT(data != NULL) ||
-        !V380_ASSERT(len <= (size_t)V380_FRAME_MAX_SIZE)) {
+    if (ecb == NULL || data == NULL || len > V380_FRAME_MAX_SIZE) {
         return V380_FRAME_E_PARAM;
     }
-    if (len <= (size_t)V380_FRAME_MEDIA_HEADER_SIZE) {
+    if (len <= V380_FRAME_MEDIA_HEADER_SIZE) {
         return V380_FRAME_E_MALFORMED;
     }
-    size_t payload = len - (size_t)V380_FRAME_MEDIA_HEADER_SIZE;
+    size_t payload = len - V380_FRAME_MEDIA_HEADER_SIZE;
     if (v380_crypto_ecb_decrypt_strided(ecb,
                                         data + V380_FRAME_MEDIA_HEADER_SIZE,
                                         payload) != V380_CRYPTO_OK) {
@@ -434,8 +403,7 @@ static size_t find_start_code(const uint8_t *p, size_t len)
  * rate-limited frame-drop logging). */
 static bool record_nal(v380_h264_info *info, const uint8_t *nal, size_t len)
 {
-    if (!V380_ASSERT(info != NULL) || !V380_ASSERT(nal != NULL) ||
-        (len == 0u)) {
+    if (len == 0u) {
         return false;
     }
     uint8_t header = nal[0];
@@ -465,10 +433,10 @@ static bool record_nal(v380_h264_info *info, const uint8_t *nal, size_t len)
 v380_frame_err v380_frame_h264_parse(const uint8_t *buf, size_t len,
                                      v380_h264_info *info)
 {
-    if (!V380_ASSERT(buf != NULL) || !V380_ASSERT(info != NULL)) {
+    if (buf == NULL || info == NULL) {
         return V380_FRAME_E_PARAM;
     }
-    (void)memset(info, 0, sizeof(*info));
+    memset(info, 0, sizeof(*info));
     size_t off = 0;
     for (uint32_t nal = 0; off < len; nal++) {
         if (nal >= V380_H264_MAX_NALS) {
@@ -496,7 +464,7 @@ v380_frame_err v380_frame_h264_parse(const uint8_t *buf, size_t len,
 
 bool v380_frame_looks_h265(const uint8_t *buf, size_t len)
 {
-    if (!V380_ASSERT((buf != NULL) || (len == 0u))) {
+    if (buf == NULL && len != 0u) {
         return false;
     }
     bool vps = false;
@@ -546,24 +514,23 @@ bool v380_frame_looks_h265(const uint8_t *buf, size_t len)
 void v380_h264_cache_update(v380_h264_cache *cache, const v380_h264_info *info,
                             size_t frame_len, uint64_t now_ms)
 {
-    if (!V380_ASSERT(cache != NULL) || !V380_ASSERT(info != NULL) ||
-        !V380_ASSERT(!info->has_sps || (info->sps != NULL)) ||
-        !V380_ASSERT(!info->has_pps || (info->pps != NULL)) ||
-        !V380_ASSERT(cache->sps_len <= (size_t)V380_H264_SPS_MAX) ||
-        !V380_ASSERT(cache->pps_len <= (size_t)V380_H264_PPS_MAX)) {
+    if (cache == NULL || info == NULL || (info->has_sps && info->sps == NULL) ||
+        (info->has_pps && info->pps == NULL) ||
+        cache->sps_len > V380_H264_SPS_MAX ||
+        cache->pps_len > V380_H264_PPS_MAX) {
         return;
     }
     if (info->has_sps && (info->sps_len >= 4u) &&
-        (info->sps_len <= (size_t)V380_H264_SPS_MAX)) {
-        (void)memcpy(cache->sps, info->sps, info->sps_len);
+        (info->sps_len <= V380_H264_SPS_MAX)) {
+        memcpy(cache->sps, info->sps, info->sps_len);
         cache->sps_len = info->sps_len;
         cache->profile_level_id = ((uint32_t)info->sps[1u] << 16u) |
                                   ((uint32_t)info->sps[2u] << 8u) |
                                   (uint32_t)info->sps[3u];
     }
     if (info->has_pps && (info->pps_len > 0u) &&
-        (info->pps_len <= (size_t)V380_H264_PPS_MAX)) {
-        (void)memcpy(cache->pps, info->pps, info->pps_len);
+        (info->pps_len <= V380_H264_PPS_MAX)) {
+        memcpy(cache->pps, info->pps, info->pps_len);
         cache->pps_len = info->pps_len;
     }
     cache->valid = (cache->sps_len > 0u) && (cache->pps_len > 0u);

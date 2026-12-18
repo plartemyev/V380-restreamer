@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* libFuzzer harness for the audio layer (PLAN.md sections 16 and 17, M5):
+/* libFuzzer harness for the audio layer :
  * 16-byte media-header parsing, contiguous AES-128-ECB decryption, tail
  * dropping, and PCMA RTP packetization. Inputs are arbitrary bytes; no real
  * camera data is committed (tests/fuzz/corpus_audio holds synthetic seeds

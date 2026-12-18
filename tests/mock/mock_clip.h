@@ -13,7 +13,7 @@
  * "repeat-headers=1:aud=1:keyint=10:min-keyint=10:scenecut=0:bframes=0"
  * and -f h264, then embedded as bytes.
  *
- * Harness data (PLAN.md section 17, "Synthetic H.264 fixtures"). */
+ * Harness data. */
 
 #ifndef V380_MOCK_CLIP_H
 #define V380_MOCK_CLIP_H
@@ -389,7 +389,7 @@ static const uint8_t mock_clip[] = {
     0x72, 0x40,
 };
 
-/* Access unit i is mock_clip[mock_clip_au_start[i] ..
+/* Access unit i is mock_clip[mock_clip_au_start[i]..
  * mock_clip_au_start[i + 1]); unit 0 is a keyframe. */
 static const uint16_t mock_clip_au_start[MOCK_CLIP_FRAMES + 1u] = {
     0,    1795, 1872, 1946, 2012, 2090, 2161, 2237, 2310, 2375, 2459,

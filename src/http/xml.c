@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* Bounded, zero-allocation iterative XML tokenizer (PLAN.md section 12.2).
+/* Bounded, zero-allocation iterative XML tokenizer.
  * Every loop is strictly bounded by the remaining input length or the XML
- * schema limits (rule 2); no recursion (rule 1); no heap allocation (rule 3);
+ * schema limits; no recursion; no heap allocation;
  * DTD and external/custom entities are rejected explicitly. */
 
 #include "v380/xml.h"
@@ -30,9 +30,6 @@ static bool is_name_char(unsigned char c)
 
 static bool hex_val(char c, uint32_t *out)
 {
-    if (!V380_ASSERT(out != NULL)) {
-        return false;
-    }
     if ((c >= '0') && (c <= '9')) {
         *out = (uint32_t)(c - '0');
         return true;
@@ -50,17 +47,17 @@ static bool hex_val(char c, uint32_t *out)
 
 void v380_xml_init(v380_xml_parser *p, const char *src, size_t len)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT((src != NULL) || (len == 0u))) {
+    if (p == NULL || (src == NULL && len != 0u)) {
         return;
     }
-    (void)memset(p, 0, sizeof(*p));
+    memset(p, 0, sizeof(*p));
     p->src = src;
     p->len = len;
 }
 
 const char *v380_xml_local_name(const char *qname)
 {
-    if (!V380_ASSERT(qname != NULL)) {
+    if (qname == NULL) {
         return "";
     }
     const char *colon = strchr(qname, ':');
@@ -69,8 +66,8 @@ const char *v380_xml_local_name(const char *qname)
 
 const char *v380_xml_attr(const v380_xml_token *tok, const char *local_name)
 {
-    if (!V380_ASSERT(tok != NULL) || !V380_ASSERT(local_name != NULL) ||
-        !V380_ASSERT(tok->attr_count <= V380_XML_MAX_ATTRS)) {
+    if (tok == NULL || local_name == NULL ||
+        tok->attr_count > V380_XML_MAX_ATTRS) {
         return NULL;
     }
     for (size_t i = 0u; i < tok->attr_count; i++) {
@@ -83,9 +80,6 @@ const char *v380_xml_attr(const v380_xml_token *tok, const char *local_name)
 
 static void skip_ws(v380_xml_parser *p)
 {
-    if (!V380_ASSERT(p != NULL)) {
-        return;
-    }
     while ((p->pos < p->len) && is_xml_ws(p->src[p->pos])) {
         p->pos++;
     }
@@ -95,10 +89,7 @@ static void skip_ws(v380_xml_parser *p)
  * oversized, or malformed names (including multiple colons). */
 static v380_xml_err read_name(v380_xml_parser *p, char *out)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(out != NULL)) {
-        return V380_XML_E_PARAM;
-    }
-    if ((p->pos >= p->len) || !is_name_start((unsigned char)p->src[p->pos])) {
+    if (p->pos >= p->len || !is_name_start((unsigned char)p->src[p->pos])) {
         return V380_XML_E_SYNTAX;
     }
     size_t n = 0u;
@@ -111,7 +102,7 @@ static v380_xml_err read_name(v380_xml_parser *p, char *out)
                 return V380_XML_E_SYNTAX;
             }
         }
-        if (n >= (size_t)V380_XML_MAX_NAME) {
+        if (n >= V380_XML_MAX_NAME) {
             return V380_XML_E_LIMIT;
         }
         out[n++] = c;
@@ -129,8 +120,7 @@ static v380_xml_err read_name(v380_xml_parser *p, char *out)
 static v380_xml_err decode_num_ref(const char *s, size_t n, char *dst,
                                    size_t dst_cap, size_t *dst_len)
 {
-    if (!V380_ASSERT(s != NULL) || !V380_ASSERT(dst != NULL) ||
-        !V380_ASSERT(dst_len != NULL) || !V380_ASSERT(n >= 2u)) {
+    if (n < 2u) {
         return V380_XML_E_SYNTAX;
     }
     bool hex = (s[1] == 'x');
@@ -154,7 +144,7 @@ static v380_xml_err decode_num_ref(const char *s, size_t n, char *dst,
         }
     }
     bool valid_ctrl = (cp == 0x09u) || (cp == 0x0au) || (cp == 0x0du);
-    if (!valid_ctrl && ((cp < 0x20u) || (cp > 0x7eu))) {
+    if (!valid_ctrl && (cp < 0x20u || cp > 0x7eu)) {
         return V380_XML_E_SYNTAX; /* ONVIF tokens/numbers are ASCII */
     }
     if ((*dst_len + 1u) >= dst_cap) {
@@ -170,10 +160,6 @@ static v380_xml_err decode_num_ref(const char *s, size_t n, char *dst,
 static v380_xml_err decode_entity(v380_xml_parser *p, char *dst, size_t dst_cap,
                                   size_t *dst_len)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(dst != NULL) ||
-        !V380_ASSERT(dst_len != NULL)) {
-        return V380_XML_E_PARAM;
-    }
     size_t start = p->pos;
     size_t max_end = ((p->pos + 12u) < p->len) ? (p->pos + 12u) : p->len;
     while ((p->pos < max_end) && (p->src[p->pos] != ';')) {
@@ -217,8 +203,7 @@ static v380_xml_err decode_entity(v380_xml_parser *p, char *dst, size_t dst_cap,
 static v380_xml_err read_attr_value(v380_xml_parser *p, char *dst,
                                     size_t dst_cap)
 {
-    if (!V380_ASSERT((p != NULL) && (dst != NULL)) ||
-        !V380_ASSERT(dst_cap > 0u)) {
+    if (dst_cap <= 0u) {
         return V380_XML_E_PARAM;
     }
     if ((p->pos >= p->len) ||
@@ -252,13 +237,10 @@ static v380_xml_err read_attr_value(v380_xml_parser *p, char *dst,
     return V380_XML_E_SYNTAX; /* unclosed quote */
 }
 
-/* Skips a comment ("<!-- ... -->") starting right after "<!". Every other
+/* Skips a comment ("<!--... -->") starting right after "<!". Every other
  * "<!" construct (DOCTYPE, ENTITY, ATTLIST, CDATA) is rejected explicitly. */
 static v380_xml_err skip_bang(v380_xml_parser *p)
 {
-    if (!V380_ASSERT(p != NULL)) {
-        return V380_XML_E_PARAM;
-    }
     if (((p->len - p->pos) < 2u) || (p->src[p->pos] != '-') ||
         (p->src[p->pos + 1u] != '-')) {
         return V380_XML_E_DTD;
@@ -280,12 +262,9 @@ static v380_xml_err skip_bang(v380_xml_parser *p)
     return V380_XML_E_SYNTAX;
 }
 
-/* Skips a processing instruction ("<?xml ... ?>") starting right after "<?". */
+/* Skips a processing instruction ("<?xml... ?>") starting right after "<?". */
 static v380_xml_err skip_pi(v380_xml_parser *p)
 {
-    if (!V380_ASSERT(p != NULL)) {
-        return V380_XML_E_PARAM;
-    }
     while ((p->pos + 1u) < p->len) {
         if (p->src[p->pos] == '\0') {
             return V380_XML_E_SYNTAX;
@@ -302,9 +281,6 @@ static v380_xml_err skip_pi(v380_xml_parser *p)
 /* Parses one "name = value" attribute into *a. */
 static v380_xml_err parse_attr(v380_xml_parser *p, v380_xml_attr_t *a)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(a != NULL)) {
-        return V380_XML_E_PARAM;
-    }
     v380_xml_err rc = read_name(p, a->name);
     if (rc != V380_XML_OK) {
         return rc;
@@ -321,20 +297,17 @@ static v380_xml_err parse_attr(v380_xml_parser *p, v380_xml_attr_t *a)
 /* Parses an opening or self-closing tag starting right after '<'. */
 static v380_xml_err parse_start_tag(v380_xml_parser *p, v380_xml_token *out)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(out != NULL)) {
-        return V380_XML_E_PARAM;
-    }
     if (p->root_closed) {
         return V380_XML_E_SYNTAX; /* content after the root element */
     }
-    if (p->depth >= (size_t)V380_XML_MAX_DEPTH) {
+    if (p->depth >= V380_XML_MAX_DEPTH) {
         return V380_XML_E_LIMIT;
     }
     v380_xml_err rc = read_name(p, out->name);
     if (rc != V380_XML_OK) {
         return rc;
     }
-    for (size_t step = 0u; step <= (size_t)V380_XML_MAX_ATTRS; step++) {
+    for (size_t step = 0u; step <= V380_XML_MAX_ATTRS; step++) {
         skip_ws(p);
         if (p->pos >= p->len) {
             return V380_XML_E_SYNTAX;
@@ -349,7 +322,7 @@ static v380_xml_err parse_start_tag(v380_xml_parser *p, v380_xml_token *out)
             out->self_closing = true;
             break;
         }
-        if (out->attr_count >= (size_t)V380_XML_MAX_ATTRS) {
+        if (out->attr_count >= V380_XML_MAX_ATTRS) {
             return V380_XML_E_LIMIT;
         }
         rc = parse_attr(p, &out->attrs[out->attr_count]);
@@ -367,7 +340,7 @@ static v380_xml_err parse_start_tag(v380_xml_parser *p, v380_xml_token *out)
         }
         return V380_XML_OK;
     }
-    (void)memcpy(p->stack[p->depth], out->name, sizeof(out->name));
+    memcpy(p->stack[p->depth], out->name, sizeof(out->name));
     p->depth++;
     return V380_XML_OK;
 }
@@ -375,9 +348,6 @@ static v380_xml_err parse_start_tag(v380_xml_parser *p, v380_xml_token *out)
 /* Parses a closing tag starting right after "</". */
 static v380_xml_err parse_end_tag(v380_xml_parser *p, v380_xml_token *out)
 {
-    if (!V380_ASSERT((p != NULL) && (out != NULL))) {
-        return V380_XML_E_PARAM;
-    }
     if (p->depth == 0u) {
         return V380_XML_E_SYNTAX;
     }
@@ -405,9 +375,6 @@ static v380_xml_err parse_end_tag(v380_xml_parser *p, v380_xml_token *out)
 /* Reads decoded text between tags up to '<' (bounded to V380_XML_MAX_TEXT). */
 static v380_xml_err parse_text(v380_xml_parser *p, v380_xml_token *out)
 {
-    if (!V380_ASSERT((p != NULL) && (out != NULL))) {
-        return V380_XML_E_PARAM;
-    }
     size_t out_len = 0u;
     while ((p->pos < p->len) && (p->src[p->pos] != '<')) {
         char c = p->src[p->pos++];
@@ -436,17 +403,16 @@ static v380_xml_err parse_text(v380_xml_parser *p, v380_xml_token *out)
 
 v380_xml_err v380_xml_next(v380_xml_parser *p, v380_xml_token *out)
 {
-    if (!V380_ASSERT(p != NULL) || !V380_ASSERT(out != NULL) ||
-        !V380_ASSERT((p->src != NULL) || (p->len == 0u))) {
+    if (p == NULL || out == NULL || (p->src == NULL && p->len != 0u)) {
         return V380_XML_E_PARAM;
     }
-    (void)memset(out, 0, sizeof(*out));
+    memset(out, 0, sizeof(*out));
     for (size_t step = 0u; step <= p->len; step++) {
         if (p->depth == 0u) {
             skip_ws(p);
         }
         if (p->pos >= p->len) {
-            if (!p->saw_root || (p->depth != 0u)) {
+            if (!p->saw_root || p->depth != 0u) {
                 return V380_XML_E_SYNTAX;
             }
             out->kind = V380_XML_TOK_EOF;
@@ -494,8 +460,7 @@ v380_xml_err v380_xml_next(v380_xml_parser *p, v380_xml_token *out)
 bool v380_xml_escape(const char *src, char *dst, size_t dst_cap,
                      size_t *out_len)
 {
-    if (!V380_ASSERT((src != NULL) && (dst != NULL) && (out_len != NULL)) ||
-        !V380_ASSERT(dst_cap > 0u)) {
+    if ((src == NULL || dst == NULL || out_len == NULL) || dst_cap <= 0u) {
         return false;
     }
     size_t n = 0u;
@@ -524,7 +489,7 @@ bool v380_xml_escape(const char *src, char *dst, size_t dst_cap,
             return false;
         }
         if (rep != NULL) {
-            (void)memcpy(dst + n, rep, rlen);
+            memcpy(dst + n, rep, rlen);
         } else {
             dst[n] = c;
         }

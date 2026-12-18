@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* libFuzzer harness for the frame layer (PLAN.md sections 16 and 17, M3):
+/* libFuzzer harness for the frame layer :
  * fragment assembly, media-header skip and strided decryption, and H.264
  * Annex-B validation. Inputs are arbitrary bytes; no real camera data is
  * committed (tests/fuzz/corpus holds synthetic seeds only). Harness code is

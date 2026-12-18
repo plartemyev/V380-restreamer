@@ -1,8 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* Audio frame layer (PLAN.md sections 8 step 7 and 10.3; docs/PROTOCOL.md
- * section 8): the type-0x1a frame of the tested v31 firmware, G.711 A-law
- * (PCMA), 8 kHz mono, in 60 ms frames.
+/* Audio frame layer (docs/PROTOCOL.md section 8): the type-0x1a frame of the
+ * tested v31 firmware, G.711 A-law (PCMA), 8 kHz mono, in 60 ms frames.
  *
  * A frame is the 16-byte plaintext media header followed by one contiguous
  * AES-128-ECB run under the stream's media key, never the 64/80-byte video
@@ -23,18 +22,18 @@
 #include <stdint.h>
 
 /* Largest accepted audio frame, media header included: the tested firmware
- * sends 496 bytes and PLAN.md section 7 asks for at least 1 KiB. */
-#define V380_AUDIO_FRAME_MAX 1024u
+ * sends 496 bytes and asks for at least 1 KiB. */
+#define V380_AUDIO_FRAME_MAX ((size_t)1024u)
 /* One RTP packet: 20 ms of G.711 at 8 kHz (docs/PROTOCOL.md section 8.3). */
-#define V380_AUDIO_PACKET_BYTES 160u
+#define V380_AUDIO_PACKET_BYTES ((size_t)160u)
 /* Packets the largest frame holds; a remainder below one packet is a
  * dropped tail, as a partial AES block is. */
-#define V380_AUDIO_MAX_PACKETS                                           \
-    ((V380_AUDIO_FRAME_MAX - (size_t)V380_FRAME_MEDIA_HEADER_SIZE) /     \
-     (size_t)V380_AUDIO_PACKET_BYTES)
+#define V380_AUDIO_MAX_PACKETS                                                 \
+    ((V380_AUDIO_FRAME_MAX - V380_FRAME_MEDIA_HEADER_SIZE) /                   \
+     V380_AUDIO_PACKET_BYTES)
 /* Smallest frame that still carries one whole packet. */
-#define V380_AUDIO_FRAME_MIN \
-    ((size_t)V380_FRAME_MEDIA_HEADER_SIZE + (size_t)V380_AUDIO_PACKET_BYTES)
+#define V380_AUDIO_FRAME_MIN                                                   \
+    (V380_FRAME_MEDIA_HEADER_SIZE + V380_AUDIO_PACKET_BYTES)
 
 typedef enum {
     V380_AUDIO_OK = 0, /* decrypted; *out describes the A-law payload */

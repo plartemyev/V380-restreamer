@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* Unit tests for the strict config parser (PLAN.md section 17).
+/* Unit tests for the strict config parser.
  * Scratch files are created in the test working directory only; no real
  * device data, only RFC 5737 documentation addresses and synthetic values. */
 

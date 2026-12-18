@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* Nonblocking TCP helpers for camera connections (PLAN.md sections 5.2, 7):
+/* Nonblocking TCP helpers for camera connections:
  * IPv4 literal connects, incremental exact read/write with WOULD_BLOCK
  * returns (no blocking, no MSG_WAITALL), TCP_NODELAY. The caller integrates
  * with the epoll loop; timeouts are enforced by loop timers, not here. */
@@ -92,9 +92,9 @@ typedef enum {
 [[nodiscard]] v380_net_err v380_net_read(int fd, uint8_t *buf, size_t cap,
                                          size_t *len);
 
-/* close() exactly once: on Linux the descriptor is closed even when close
+/* close exactly once: on Linux the descriptor is closed even when close
  * reports EINTR, so no retry is attempted; other failures are reported so no
- * return value is silently discarded (rule 7). */
+ * return value is silently discarded (error handling). */
 [[nodiscard]] v380_net_err v380_net_close(int fd);
 
 #endif /* V380_NET_H */

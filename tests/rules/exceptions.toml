@@ -1,0 +1,141 @@
+# Reviewed Power-of-Ten exceptions for the coding-rules gate.
+#
+# Each row names one exemption and is keyed by the emitted item and its
+# source location. A row that exempts nothing anymore fails the gate as
+# stale. An optional `count` (default 1) states how many uses the row
+# exempts.
+
+[[directives]]
+directive = "#if"
+location = "include/v380/log.h"
+justification = "format checking is a compiler extension (V380_PRINTF_FMT)"
+
+[[directives]]
+directive = "#if"
+location = "include/v380/util.h"
+justification = "checked-arithmetic backend: C23 <stdckdint.h> vs compiler builtins for libc portability; landed with M4"
+
+[[directives]]
+directive = "#ifdef"
+location = "src/assert.c"
+justification = "V380_ASSERT_ABORT: debug/fuzz builds abort after logging an assertion failure"
+
+[[allocation]]
+function = "open_config_file"
+location = "src/config.c"
+justification = "startup and SIGHUP reload: the configuration stream"
+
+[[allocation]]
+function = "v380_config_load"
+location = "src/config.c"
+justification = "startup and SIGHUP reload: closes the configuration stream"
+
+[[allocation]]
+function = "v380_loop_new"
+location = "src/loop.c"
+justification = "startup: the reactor and its tables"
+
+[[allocation]]
+function = "v380_loop_free"
+location = "src/loop.c"
+justification = "shutdown"
+
+[[allocation]]
+function = "v380_camera_init"
+location = "src/camera.c"
+justification = "startup: frame buffers and one cipher context per stream"
+
+[[allocation]]
+function = "free_frame_pipeline"
+location = "src/camera.c"
+justification = "shutdown and the init error path"
+
+[[allocation]]
+function = "v380_rtsp_init"
+location = "src/rtsp/rtsp.c"
+justification = "startup: the client table and the packet pool"
+
+[[allocation]]
+function = "v380_rtsp_shutdown"
+location = "src/rtsp/rtsp.c"
+justification = "shutdown"
+
+[[allocation]]
+function = "v380_http_init"
+location = "src/http/http.c"
+justification = "startup: the HTTP/ONVIF client table"
+
+[[allocation]]
+function = "v380_http_shutdown"
+location = "src/http/http.c"
+justification = "shutdown"
+
+[[allocation]]
+function = "v380_crypto_ecb_new"
+location = "src/crypto.c"
+justification = "startup: one cipher context per stream"
+
+[[allocation]]
+function = "v380_crypto_ecb_free"
+location = "src/crypto.c"
+justification = "shutdown"
+
+[[allocation]]
+function = "aes128_ecb"
+location = "src/crypto.c"
+justification = "the reviewed exception: libcrypto's per-call context for the one-shot password envelope"
+
+[[objects]]
+object = "v380_log_cur_level"
+location = "src/log.c"
+justification = "the logging configuration (level)"
+
+[[objects]]
+object = "v380_log_sink"
+location = "src/log.c"
+justification = "the logging configuration (sink)"
+
+[[objects]]
+object = "v380_log_state"
+location = "src/log.c"
+justification = "bounded log rate-limit table and stderr drop counter"
+
+[[objects]]
+object = "v380_svc"
+location = "src/service.c"
+justification = "the single service instance"
+
+[[callbacks]]
+callback = "publish_frame"
+location = "include/v380/camera.h"
+justification = "camera output sink supplied by the service or a test harness (issue #31)"
+
+[[callbacks]]
+callback = "publish_audio"
+location = "include/v380/camera.h"
+justification = "camera output sink supplied by the service or a test harness (issue #31)"
+
+[[callbacks]]
+callback = "stream_down"
+location = "include/v380/camera.h"
+justification = "camera output sink supplied by the service or a test harness (issue #31)"
+
+[[callbacks]]
+callback = "stream_demand"
+location = "include/v380/rtsp.h"
+justification = "RTSP demand sink supplied by the service or a test harness (issue #31)"
+
+[[callbacks]]
+callback = "stream_touch"
+location = "include/v380/rtsp.h"
+justification = "RTSP touch sink supplied by the service or a test harness (issue #31)"
+
+[[callbacks]]
+callback = "move"
+location = "include/v380/onvif.h"
+justification = "ONVIF PTZ sink supplied by the service or a test harness (issue #31)"
+
+[[callbacks]]
+callback = "stop"
+location = "include/v380/onvif.h"
+justification = "ONVIF PTZ sink supplied by the service or a test harness (issue #31)"

@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* Event loop (PLAN.md sections 5.2, 7): epoll + signalfd reactor with a
+/* Event loop: epoll + signalfd reactor with a
  * fixed-capacity watcher table and an iterative timer min-heap. Readiness,
  * timer expiry, and shutdown signals are routed through exactly one static
- * call, v380_service_dispatch() (no function pointers, rule 9), which the
+ * call, v380_service_dispatch (no function pointers), which the
  * service module implements. Watcher slots and timer handles are integers;
  * epoll data carries (generation, slot), never a pointer. */
 
@@ -15,14 +15,13 @@
 
 typedef struct v380_loop v380_loop;
 
-/* Closed event-kind enum for dispatch routing (PLAN.md section 16.1
- * rule 9). A camera stream (per quality) uses one watcher for its media
- * socket, one for its control channel, and at most one outstanding timer of
- * each kind; its id is the stream slot: camera index *
- * V380_STREAM_COUNT + quality. An RTSP client uses one watcher for its
- * control connection, up to two for its UDP RTCP sockets (one per set-up
- * track under UDP transport), and at most one timer; its id is the client
- * slot. */
+/* Closed event-kind enum for dispatch routing (* no function pointers). A
+ * camera stream (per quality) uses one watcher for its media socket, one for
+ * its control channel, and at most one outstanding timer of each kind; its id
+ * is the stream slot: camera index * V380_STREAM_COUNT + quality. An RTSP
+ * client uses one watcher for its control connection, up to two for its UDP
+ * RTCP sockets (one per set-up track under UDP transport), and at most one
+ * timer; its id is the client slot. */
 typedef enum {
     V380_LK_CAMERA = 1,     /* camera socket readiness; id = stream slot */
     V380_LK_TIMER,          /* camera timer expiry; id = stream slot */
@@ -41,14 +40,14 @@ typedef enum {
     V380_LK_WATCHDOG_TIMER  /* systemd watchdog ping; id = 0 */
 } v380_loop_kind;
 
-/* Readiness interest flags passed to v380_loop_watch()/watch_set() and
+/* Readiness interest flags passed to v380_loop_watch/watch_set and
  * reported to dispatch; error/hangup conditions are always reported with
  * V380_LO_ERROR regardless of the requested interest. */
 #define V380_LO_IN 0x1u
 #define V380_LO_OUT 0x2u
 #define V380_LO_ERROR 0x4u
 
-/* Capacities sized from the PLAN.md section 13.3 limits: 16 cameras x 2
+/* Capacities sized from the section 13.3 limits: 16 cameras x 2
  * stream sockets (32) + 32 control channels + 64 RTSP clients with a control
  * socket and up to two UDP RTCP sockets for video and audio (192) + 32 HTTP
  * connections + 2 listeners = 290 watchers, with headroom. 256 timer slots
@@ -79,10 +78,10 @@ void v380_loop_free(v380_loop *loop);
 void v380_loop_stop(v380_loop *loop);
 
 /* Requests shutdown with a failure code: the run loop stops after the
- * current dispatch and v380_loop_run() returns rc. Used for fatal resource
+ * current dispatch and v380_loop_run returns rc. Used for fatal resource
  * conditions (for example a timer-table exhaustion on a liveness-critical
  * retry) so the process exits non-zero instead of stalling silently. rc
- * must be non-zero; use v380_loop_stop() for a clean shutdown. */
+ * must be non-zero; use v380_loop_stop for a clean shutdown. */
 void v380_loop_abort(v380_loop *loop, int rc);
 
 /* First signal number received in the last v380_loop_run, 0 if none. A
@@ -117,8 +116,8 @@ void v380_loop_unwatch(v380_loop *loop, int slot);
  * can cancel unconditionally. */
 void v380_loop_timer_cancel(v380_loop *loop, int handle);
 
-/* The single static dispatch target (rule 9): called by the loop for socket
- * readiness and timer expiry; implemented by src/service.c. */
+/* The single static dispatch target (no function pointers): called by the loop
+ * for socket readiness and timer expiry; implemented by src/service.c. */
 void v380_service_dispatch(v380_loop_kind kind, uint32_t id, uint32_t events);
 
 #endif /* V380_LOOP_H */

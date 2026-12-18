@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
 /* libFuzzer harness for the bounded XML tokenizer and ONVIF SOAP 1.2 handler
- * (PLAN.md sections 12.2, 16, and 17, M7). Feeds arbitrary bytes through both
- * v380_xml_next() and v380_onvif_handle(). */
+ *. Feeds arbitrary bytes through both
+ * v380_xml_next and v380_onvif_handle. */
 
 #include "v380/onvif.h"
 #include "v380/xml.h"

@@ -1,16 +1,15 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* Test-only RTSP client (PLAN.md section 17: "an in-tree RTSP test
- * client"). It runs one session against the service over TCP interleaved
- * or unicast UDP and checks what it receives: the DESCRIBE answer, the
- * SETUP parameters, the RTP-Info sequence number, keyframe gating (the
+/* Test-only RTSP client. It runs one session against the service over TCP
+ * interleaved or unicast UDP and checks what it receives: the DESCRIBE answer,
+ * the SETUP parameters, the RTP-Info sequence number, keyframe gating (the
  * first access unit must carry parameter sets and an IDR slice), sequence
  * continuity, FU-A framing, marker bits, sender reports, and a clean
  * TEARDOWN.
  *
  * usage: rtsp_probe <rtsp-url> [tcp|udp] [seconds] [expect-describe=<code>]
- *                   [video-only] [expect-audio=yes|no|0] [slow=<seconds>]
- *        rtsp_probe --free-port        print a free TCP port and exit
+ *         [video-only] [expect-audio=yes|no|0] [slow=<seconds>]
+ *    rtsp_probe --free-port    print a free TCP port and exit
  *
  * Prints one summary line and exits 0 when every check passed. Harness
  * code: it uses blocking sockets and may exit from anywhere. */

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* Low-level helper unit tests (PLAN.md section 17, "overflow checks"):
+/* Low-level helper unit tests :
  * checked size addition and RFC 4648 base64. */
 
 #include "test_util.h"

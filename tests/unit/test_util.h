@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* Minimal in-tree test harness for unit tests (PLAN.md section 17).
+/* Minimal in-tree test harness for unit tests.
  * Harness code is exempt from the Power-of-Ten service rules; each check
  * failing aborts the current case with return code 1. */
 

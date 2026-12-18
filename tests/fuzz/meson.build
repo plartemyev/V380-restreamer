@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-# libFuzzer harnesses (PLAN.md sections 16 and 17): one per text/byte
+# libFuzzer harnesses: one per text/byte
 # parser or state machine, each with its own seed corpus. clang-only: the
 # service sources are compiled into the harness with fuzzer+ASan
 # instrumentation so parser overflows are caught in the instrumented code.

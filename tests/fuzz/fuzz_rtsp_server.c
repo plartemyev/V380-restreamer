@@ -1,16 +1,15 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* libFuzzer harness for the RTSP server state machine (PLAN.md sections 11,
- * 16, and 17): drives a real loopback client connection through
- * v380_rtsp_accept(), v380_rtsp_on_event(), and v380_rtsp_on_timer() while
- * publishing synthetic video and audio units between input chunks. The
- * input is split into variable-sized chunks and fed to the client socket as
- * raw RTSP/interleaved bytes, so SETUP/PLAY/TEARDOWN transitions, partial
- * request heads, interleaved channels, transport negotiation, queues, and
- * backpressure are all reachable from a mutated seed corpus. The server is
- * allocated once and reset between inputs so runs stay fast. Inputs are
- * arbitrary bytes; no real camera data is committed. Harness code is exempt
- * from the Power-of-Ten service rules. */
+/* libFuzzer harness for the RTSP server state machine : drives a real loopback
+ * client connection through v380_rtsp_accept, v380_rtsp_on_event, and
+ * v380_rtsp_on_timer while publishing synthetic video and audio units between
+ * input chunks. The input is split into variable-sized chunks and fed to the
+ * client socket as raw RTSP/interleaved bytes, so SETUP/PLAY/TEARDOWN
+ * transitions, partial request heads, interleaved channels, transport
+ * negotiation, queues, and backpressure are all reachable from a mutated seed
+ * corpus. The server is allocated once and reset between inputs so runs stay
+ * fast. Inputs are arbitrary bytes; no real camera data is committed. Harness
+ * code is exempt from the Power-of-Ten service rules. */
 
 #include "v380/camera.h"
 #include "v380/config.h"
@@ -102,6 +101,25 @@ static void cache_params(v380_camera_stream *st)
     st->h264.valid = true;
 }
 
+static void sink_stream_demand(uint32_t camera_index, v380_stream_kind quality,
+                               uint32_t demand)
+{
+    (void)camera_index;
+    (void)quality;
+    (void)demand;
+}
+
+static void sink_stream_touch(uint32_t camera_index, v380_stream_kind quality)
+{
+    (void)camera_index;
+    (void)quality;
+}
+
+static const v380_rtsp_sink g_rtsp_sink = {
+    .stream_demand = sink_stream_demand,
+    .stream_touch = sink_stream_touch,
+};
+
 static bool harness_init(void)
 {
     if (g_ready) {
@@ -138,7 +156,7 @@ static bool harness_init(void)
     srv.rtsp_port = 0u; /* ephemeral loopback listener */
     (void)memcpy(srv.bind, "127.0.0.1", sizeof("127.0.0.1"));
     g_rs = &g_server;
-    if (v380_rtsp_init(g_rs, g_loop, &srv, &g_cam, 1u) != 0) {
+    if (v380_rtsp_init(g_rs, g_loop, &srv, &g_cam, 1u, &g_rtsp_sink) != 0) {
         return false;
     }
     g_capture_ms = 1000000u;

@@ -17,12 +17,11 @@ v380_media_err v380_media_build_request(uint32_t device_id, uint32_t ticket,
                                         v380_stream_kind quality,
                                         uint8_t out[V380_MEDIA_REQ_SIZE])
 {
-    if (!V380_ASSERT(out != NULL) ||
-        !V380_ASSERT((quality == V380_STREAM_SD) ||
-                     (quality == V380_STREAM_HD))) {
+    if (out == NULL ||
+        (quality != V380_STREAM_SD && quality != V380_STREAM_HD)) {
         return V380_MEDIA_E_PARAM;
     }
-    (void)memset(out, 0, V380_MEDIA_REQ_SIZE);
+    memset(out, 0, V380_MEDIA_REQ_SIZE);
     v380_wr_le32(out + 0, 301u);
     v380_wr_le32(out + 4, device_id);
     /* +8: reserved zero. */
@@ -74,8 +73,7 @@ v380_media_err v380_media_parse_response(const uint8_t *buf, size_t len,
                                          v380_media_response *resp,
                                          size_t *consumed)
 {
-    if (!V380_ASSERT(buf != NULL) || !V380_ASSERT(resp != NULL) ||
-        !V380_ASSERT(consumed != NULL)) {
+    if (buf == NULL || resp == NULL || consumed == NULL) {
         return V380_MEDIA_E_PARAM;
     }
     if (len < V380_MEDIA_RESP_SIZE) {
@@ -92,7 +90,7 @@ v380_media_err v380_media_parse_response(const uint8_t *buf, size_t len,
         return V380_MEDIA_E_SHORT;
     }
     if (!ack_prefix_zeroed(buf) ||
-        (v380_rd_le32(buf + V380_MEDIA_ACK_SIZE) != 401u)) {
+        v380_rd_le32(buf + V380_MEDIA_ACK_SIZE) != 401u) {
         return V380_MEDIA_E_PARSE;
     }
     parse_401(buf + V380_MEDIA_ACK_SIZE, resp);
@@ -102,10 +100,10 @@ v380_media_err v380_media_parse_response(const uint8_t *buf, size_t len,
 
 v380_media_err v380_media_build_start(uint8_t out[V380_MEDIA_REQ_SIZE])
 {
-    if (!V380_ASSERT(out != NULL)) {
+    if (out == NULL) {
         return V380_MEDIA_E_PARAM;
     }
-    (void)memset(out, 0, V380_MEDIA_REQ_SIZE);
+    memset(out, 0, V380_MEDIA_REQ_SIZE);
     v380_wr_le32(out + 0, 303u);
     v380_wr_le32(out + 4, V380_MEDIA_START_TOKEN);
     return V380_MEDIA_E_OK;
@@ -114,10 +112,10 @@ v380_media_err v380_media_build_start(uint8_t out[V380_MEDIA_REQ_SIZE])
 void v380_media_build_audio_enable(bool audio_on,
                                    uint8_t out[V380_MEDIA_CMD_SIZE])
 {
-    if (!V380_ASSERT(out != NULL)) {
+    if (out == NULL) {
         return;
     }
-    (void)memset(out, 0, V380_MEDIA_CMD_SIZE);
+    memset(out, 0, V380_MEDIA_CMD_SIZE);
     v380_wr_le32(out + 0, V380_MEDIA_CMD_AUDIO);
     /* +4: channel 0. */
     v380_wr_le16(out + 8,

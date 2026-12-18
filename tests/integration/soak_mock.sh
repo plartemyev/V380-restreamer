@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 #
-# Mock soak test harness (PLAN.md sections 17 and 19, M6 acceptance):
+# Mock soak test harness:
 #   4 mock cameras x 2 streams (SD + HD = 8 concurrent streams), audio enabled,
 #   and 8 concurrent RTSP clients (TCP + UDP mix with periodic client churn).
 # Monitors VmRSS, open file descriptors, CPU ticks, and service logs at a

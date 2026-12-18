@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 #
-# Optional M4 acceptance test (PLAN.md section 19: "ffprobe/VLC play mock
+# Optional M4 acceptance test ( 19: "ffprobe/VLC play mock
 # stream"): VLC's live555 client plays the mock camera through the service
 # over TCP interleaved and over UDP and remuxes what it demuxes into a
 # file. live555 sends its RTCP receiver report behind its requests on the

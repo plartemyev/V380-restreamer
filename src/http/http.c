@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
 /* Nonblocking HTTP/1.1 server for /healthz, /readyz, /metrics (Prometheus),
- * and ONVIF SOAP 1.2 POST endpoints (PLAN.md sections 12.1, 12.2, 13.3, 15).
+ * and ONVIF SOAP 1.2 POST endpoints.
  * Content-Length only (chunked Transfer-Encoding rejected with 501),
  * Connection: close, fixed 32-slot client table allocated once at startup. */
 
@@ -33,7 +33,7 @@
  * unread request input for a bounded time and byte count so the kernel does
  * not reset the connection before the client reads the response. */
 #define V380_HTTP_DRAIN_MS 1000u
-#define V380_HTTP_DRAIN_MAX (1024u * 1024u)
+#define V380_HTTP_DRAIN_MAX ((size_t)1024u * 1024u)
 
 typedef struct {
     char *buf;
@@ -54,9 +54,6 @@ static char ascii_lower(char c)
 
 static bool ci_eq(const char *s, size_t n, const char *lit)
 {
-    if (!V380_ASSERT(s != NULL) || !V380_ASSERT(lit != NULL)) {
-        return false;
-    }
     size_t ln = strlen(lit);
     if (n != ln) {
         return false;
@@ -78,9 +75,6 @@ static bool is_host_char(char c)
 /* True when v[n] starts an optional ":port" tail through the end of v. */
 static bool host_port_tail(const char *v, size_t n)
 {
-    if (!V380_ASSERT(v != NULL)) {
-        return false;
-    }
     return (n == 0u) || ((v[0] == ':') && (n >= 2u) &&
                          (memchr(v + 1u, ':', n - 1u) == NULL));
 }
@@ -89,13 +83,12 @@ static bool host_port_tail(const char *v, size_t n)
  * ":port" into out[0..cap). */
 static void parse_host_header(const char *v, size_t n, char *out, size_t cap)
 {
-    if (!V380_ASSERT(v != NULL) || !V380_ASSERT(out != NULL) ||
-        !V380_ASSERT(cap > 0u)) {
+    if (cap <= 0u) {
         return;
     }
     if ((n > 0u) && (v[0] == '[')) {
         const char *close = memchr(v + 1u, ']', n - 1u);
-        if ((close == NULL) ||
+        if (close == NULL ||
             !host_port_tail(close + 1u, (size_t)((v + n) - (close + 1u)))) {
             out[0] = '\0';
             return;
@@ -106,14 +99,14 @@ static void parse_host_header(const char *v, size_t n, char *out, size_t cap)
             out[0] = '\0';
             return;
         }
-        (void)memcpy(buf, v + 1u, hlen);
+        memcpy(buf, v + 1u, hlen);
         buf[hlen] = '\0';
         struct in6_addr a6;
         if (inet_pton(AF_INET6, buf, &a6) != 1) {
             out[0] = '\0';
             return;
         }
-        (void)memcpy(out, buf, hlen + 1u);
+        memcpy(out, buf, hlen + 1u);
         return;
     }
     size_t hlen = 0u;
@@ -128,7 +121,7 @@ static void parse_host_header(const char *v, size_t n, char *out, size_t cap)
         out[0] = '\0';
         return;
     }
-    (void)memcpy(out, v, hlen);
+    memcpy(out, v, hlen);
     out[hlen] = '\0';
 }
 
@@ -136,9 +129,6 @@ static void parse_host_header(const char *v, size_t n, char *out, size_t cap)
 static v380_http_parse_err parse_content_length(const char *v, size_t n,
                                                 size_t *out)
 {
-    if (!V380_ASSERT(v != NULL) || !V380_ASSERT(out != NULL)) {
-        return V380_HTTP_PARSE_BAD;
-    }
     if ((n == 0u) || (n > 10u)) {
         return V380_HTTP_PARSE_BAD;
     }
@@ -160,14 +150,11 @@ static v380_http_parse_err parse_content_length(const char *v, size_t n,
 static v380_http_parse_err parse_request_line(const char *line, size_t n,
                                               v380_http_req *out)
 {
-    if (!V380_ASSERT(line != NULL) || !V380_ASSERT(out != NULL)) {
-        return V380_HTTP_PARSE_BAD;
-    }
     if ((n == 0u) || (n > V380_HTTP_REQ_LINE_MAX)) {
         return V380_HTTP_PARSE_BAD;
     }
     const char *sp1 = memchr(line, ' ', n);
-    if ((sp1 == NULL) || (sp1 == line)) {
+    if (sp1 == NULL || sp1 == line) {
         return V380_HTTP_PARSE_BAD;
     }
     size_t mlen = (size_t)(sp1 - line);
@@ -183,7 +170,7 @@ static v380_http_parse_err parse_request_line(const char *line, size_t n,
     bool ver_ok = (vlen == 8u) &&
                   ((memcmp(ver, "HTTP/1.1", 8u) == 0) ||
                    (memcmp(ver, "HTTP/1.0", 8u) == 0));
-    if (!ver_ok || (rest[0] != '/')) {
+    if (!ver_ok || rest[0] != '/') {
         return V380_HTTP_PARSE_BAD;
     }
     if ((mlen == 3u) && (memcmp(line, "GET", 3u) == 0)) {
@@ -199,7 +186,7 @@ static v380_http_parse_err parse_request_line(const char *line, size_t n,
     if ((plen == 0u) || (plen >= sizeof(out->path))) {
         return V380_HTTP_PARSE_BAD;
     }
-    (void)memcpy(out->path, rest, plen);
+    memcpy(out->path, rest, plen);
     out->path[plen] = '\0';
     return V380_HTTP_PARSE_OK;
 }
@@ -208,9 +195,6 @@ static v380_http_parse_err parse_request_line(const char *line, size_t n,
  * parameters (the type token is compared case-insensitively). */
 static bool is_soap_xml_content_type(const char *v, size_t vlen)
 {
-    if (!V380_ASSERT(v != NULL)) {
-        return false;
-    }
     const char *semi = memchr(v, ';', vlen);
     size_t mlen = (semi != NULL) ? (size_t)(semi - v) : vlen;
     while ((mlen > 0u) && ((v[mlen - 1u] == ' ') || (v[mlen - 1u] == '\t'))) {
@@ -223,11 +207,8 @@ static bool is_soap_xml_content_type(const char *v, size_t vlen)
 static v380_http_parse_err parse_header_line(const char *line, size_t n,
                                              v380_http_req *out)
 {
-    if (!V380_ASSERT(line != NULL) || !V380_ASSERT(out != NULL)) {
-        return V380_HTTP_PARSE_BAD;
-    }
     const char *colon = memchr(line, ':', n);
-    if ((colon == NULL) || (colon == line)) {
+    if (colon == NULL || colon == line) {
         return V380_HTTP_PARSE_BAD;
     }
     size_t klen = (size_t)(colon - line);
@@ -256,7 +237,7 @@ static v380_http_parse_err parse_header_line(const char *line, size_t n,
         if (out->has_authorization || (vlen > V380_DIGEST_HEADER_MAX)) {
             return V380_HTTP_PARSE_BAD;
         }
-        (void)memcpy(out->authorization, v, vlen);
+        memcpy(out->authorization, v, vlen);
         out->authorization[vlen] = '\0';
         out->has_authorization = true;
     } else if (ci_eq(line, klen, "Host")) {
@@ -268,9 +249,6 @@ static v380_http_parse_err parse_header_line(const char *line, size_t n,
 /* Finds the CRLFCRLF terminator within cap bytes; returns 0 if incomplete. */
 static size_t find_head_end(const char *buf, size_t len, size_t cap)
 {
-    if (!V380_ASSERT((buf != NULL) || (len == 0u))) {
-        return 0u;
-    }
     size_t lim = (len < cap) ? len : cap;
     for (size_t i = 0u; (i + 3u) < lim; i++) {
         if ((buf[i] == '\r') && (buf[i + 1u] == '\n') &&
@@ -284,11 +262,10 @@ static size_t find_head_end(const char *buf, size_t len, size_t cap)
 v380_http_parse_err v380_http_parse_head(const char *buf, size_t len,
                                          v380_http_req *out)
 {
-    if (!V380_ASSERT(out != NULL) ||
-        !V380_ASSERT((buf != NULL) || (len == 0u))) {
+    if (out == NULL || (buf == NULL && len != 0u)) {
         return V380_HTTP_PARSE_BAD;
     }
-    (void)memset(out, 0, sizeof(*out));
+    memset(out, 0, sizeof(*out));
     size_t scan = (len < V380_HTTP_HEAD_MAX) ? len : V380_HTTP_HEAD_MAX;
     if ((scan > 0u) && (memchr(buf, '\0', scan) != NULL)) {
         return V380_HTTP_PARSE_BAD;
@@ -337,8 +314,7 @@ static bool tx_printf(tx_buf *b, const char *fmt, ...) V380_PRINTF_FMT(2, 3);
 
 static bool tx_printf(tx_buf *b, const char *fmt, ...)
 {
-    if (!V380_ASSERT((b != NULL) && (fmt != NULL)) ||
-        !V380_ASSERT((b->buf != NULL) && (b->cap > 0u))) {
+    if (b->buf == NULL || b->cap <= 0u) {
         return false;
     }
     if (b->overflow || (b->len >= b->cap)) {
@@ -391,10 +367,6 @@ static void build_response(v380_http_client *c, unsigned code,
                            const char *ctype, const char *extra_hdr,
                            const char *body, size_t body_len)
 {
-    if (!V380_ASSERT((c != NULL) && (ctype != NULL)) ||
-        !V380_ASSERT((body != NULL) || (body_len == 0u))) {
-        return;
-    }
     tx_buf b = {(char *)c->tx, sizeof(c->tx), 0u, false};
     bool ok = tx_printf(
         &b,
@@ -406,7 +378,7 @@ static void build_response(v380_http_client *c, unsigned code,
     if (ok && v380_util_size_add(b.len, body_len, &total) &&
         (total <= sizeof(c->tx))) {
         if (body_len > 0u) {
-            (void)memcpy(c->tx + b.len, body, body_len);
+            memcpy(c->tx + b.len, body, body_len);
         }
         c->tx_off = 0u;
         c->tx_len = total;
@@ -416,7 +388,7 @@ static void build_response(v380_http_client *c, unsigned code,
     static const char fallback[] =
         "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\n"
         "Content-Length: 9\r\nConnection: close\r\n\r\noverflow\n";
-    (void)memcpy(c->tx, fallback, sizeof(fallback) - 1u);
+    memcpy(c->tx, fallback, sizeof(fallback) - 1u);
     c->tx_off = 0u;
     c->tx_len = sizeof(fallback) - 1u;
     c->sending = true;
@@ -426,13 +398,11 @@ static void build_response(v380_http_client *c, unsigned code,
 
 static bool any_stream_streaming(const v380_http_server *hs)
 {
-    if (!V380_ASSERT(hs != NULL)) {
-        return false;
-    }
     for (size_t i = 0u; i < hs->cam_count; i++) {
         for (size_t qi = 0u; qi < V380_STREAM_COUNT; qi++) {
-            const v380_camera_stream *st = &hs->cams[i].streams[qi];
-            if (st->configured && (st->state == V380_CAM_STREAMING)) {
+            v380_stream_info si;
+            v380_stream_info_get(&hs->cams[i], qi, &si);
+            if (si.configured && si.streaming) {
                 return true;
             }
         }
@@ -444,13 +414,12 @@ static bool any_stream_streaming(const v380_http_server *hs)
 static bool append_stream_metrics(tx_buf *b, const v380_http_server *hs,
                                   size_t ci, size_t qi)
 {
-    if (!V380_ASSERT((b != NULL) && (hs != NULL)) ||
-        !V380_ASSERT((ci < hs->cam_count) && (qi < V380_STREAM_COUNT))) {
+    if (ci >= hs->cam_count || qi >= V380_STREAM_COUNT) {
         return false;
     }
-    const v380_camera *cam = &hs->cams[ci];
-    const v380_camera_stream *st = &cam->streams[qi];
-    const char *n = cam->cfg->name;
+    v380_stream_info si;
+    v380_stream_info_get(&hs->cams[ci], qi, &si);
+    const char *n = v380_camera_name(&hs->cams[ci]);
     const char *q = v380_stream_name((v380_stream_kind)qi);
     uint32_t subs = (hs->rtsp != NULL)
                         ? v380_rtsp_stream_clients(hs->rtsp, (uint32_t)ci,
@@ -463,34 +432,39 @@ static bool append_stream_metrics(tx_buf *b, const v380_http_server *hs,
         "v380_camera_stream_up{camera=\"%s\",stream=\"%s\"} %d\n"
         "v380_camera_connects_total{camera=\"%s\",stream=\"%s\"} %llu\n"
         "v380_camera_reconnects_total{camera=\"%s\",stream=\"%s\"} %llu\n"
-        "v380_camera_auth_failures_total{camera=\"%s\",stream=\"%s\",code=\"1011\"} %llu\n"
-        "v380_camera_auth_failures_total{camera=\"%s\",stream=\"%s\",code=\"1012\"} %llu\n"
-        "v380_camera_auth_failures_total{camera=\"%s\",stream=\"%s\",code=\"1018\"} %llu\n"
-        "v380_camera_auth_failures_total{camera=\"%s\",stream=\"%s\",code=\"other\"} %llu\n"
+        "v380_camera_auth_failures_total{camera=\"%s\",stream=\"%s\",code="
+        "\"1011\"} %llu\n"
+        "v380_camera_auth_failures_total{camera=\"%s\",stream=\"%s\",code="
+        "\"1012\"} %llu\n"
+        "v380_camera_auth_failures_total{camera=\"%s\",stream=\"%s\",code="
+        "\"1018\"} %llu\n"
+        "v380_camera_auth_failures_total{camera=\"%s\",stream=\"%s\",code="
+        "\"other\"} %llu\n"
         "v380_camera_video_frames_total{camera=\"%s\",stream=\"%s\"} %llu\n"
         "v380_camera_video_dropped_total{camera=\"%s\",stream=\"%s\"} %llu\n"
         "v380_camera_audio_frames_total{camera=\"%s\",stream=\"%s\"} %llu\n"
         "v380_camera_audio_dropped_total{camera=\"%s\",stream=\"%s\"} %llu\n"
-        "v380_camera_audio_unsupported_total{camera=\"%s\",stream=\"%s\"} %llu\n"
-        "v380_camera_malformed_fragments_total{camera=\"%s\",stream=\"%s\"} %llu\n"
+        "v380_camera_audio_unsupported_total{camera=\"%s\",stream=\"%s\"} "
+        "%llu\n"
+        "v380_camera_malformed_fragments_total{camera=\"%s\",stream=\"%s\"} "
+        "%llu\n"
         "v380_rtsp_stream_subscribers{camera=\"%s\",stream=\"%s\"} %u\n"
         "v380_rtsp_video_packets_total{camera=\"%s\",stream=\"%s\"} %llu\n"
         "v380_rtsp_video_dropped_total{camera=\"%s\",stream=\"%s\"} %llu\n"
         "v380_rtsp_audio_packets_total{camera=\"%s\",stream=\"%s\"} %llu\n"
         "v380_rtsp_audio_dropped_total{camera=\"%s\",stream=\"%s\"} %llu\n",
-        n, q, (st->state == V380_CAM_STREAMING) ? 1 : 0, n, q,
-        (unsigned long long)st->stats.connects, n, q,
-        (unsigned long long)st->stats.reconnects, n, q,
-        (unsigned long long)st->stats.auth_fail_user, n, q,
-        (unsigned long long)st->stats.auth_fail_pass, n, q,
-        (unsigned long long)st->stats.auth_fail_device, n, q,
-        (unsigned long long)st->stats.auth_fail_other, n, q,
-        (unsigned long long)st->stats.video_frames, n, q,
-        (unsigned long long)st->stats.video_dropped, n, q,
-        (unsigned long long)st->stats.audio_frames, n, q,
-        (unsigned long long)st->stats.audio_dropped, n, q,
-        (unsigned long long)st->stats.audio_unsupported, n, q,
-        (unsigned long long)st->parser.malformed, n, q, subs, n, q,
+        n, q, si.streaming ? 1 : 0, n, q, (unsigned long long)si.stats.connects,
+        n, q, (unsigned long long)si.stats.reconnects, n, q,
+        (unsigned long long)si.stats.auth_fail_user, n, q,
+        (unsigned long long)si.stats.auth_fail_pass, n, q,
+        (unsigned long long)si.stats.auth_fail_device, n, q,
+        (unsigned long long)si.stats.auth_fail_other, n, q,
+        (unsigned long long)si.stats.video_frames, n, q,
+        (unsigned long long)si.stats.video_dropped, n, q,
+        (unsigned long long)si.stats.audio_frames, n, q,
+        (unsigned long long)si.stats.audio_dropped, n, q,
+        (unsigned long long)si.stats.audio_unsupported, n, q,
+        (unsigned long long)si.malformed, n, q, subs, n, q,
         (unsigned long long)((rss != NULL) ? rss->video_packets : 0u), n, q,
         (unsigned long long)((rss != NULL) ? rss->video_dropped : 0u), n, q,
         (unsigned long long)((rss != NULL) ? rss->audio_packets : 0u), n, q,
@@ -499,9 +473,6 @@ static bool append_stream_metrics(tx_buf *b, const v380_http_server *hs,
 
 static void handle_metrics(v380_http_server *hs, v380_http_client *c)
 {
-    if (!V380_ASSERT(hs != NULL) || !V380_ASSERT(c != NULL)) {
-        return;
-    }
     tx_buf b = {hs->scratch, sizeof(hs->scratch) - 512u, 0u, false};
     uint32_t clients =
         (hs->rtsp != NULL) ? v380_rtsp_client_count(hs->rtsp) : 0u;
@@ -534,15 +505,17 @@ static void handle_metrics(v380_http_server *hs, v380_http_client *c)
         (unsigned long long)hs->stats.rejected_full,
         (unsigned long long)hs->stats.rejected_ip);
     for (size_t i = 0u; ok && (i < hs->cam_count); i++) {
-        const v380_camera *cam = &hs->cams[i];
-        ok = tx_printf(
-            &b,
-            "v380_camera_ptz_commands_total{camera=\"%s\"} %llu\n"
-            "v380_camera_ptz_dropped_total{camera=\"%s\"} %llu\n",
-            cam->cfg->name, (unsigned long long)cam->ptz.commands_total,
-            cam->cfg->name, (unsigned long long)cam->ptz.dropped_total);
+        v380_camera_info ci;
+        v380_camera_info_get(&hs->cams[i], &ci);
+        ok = tx_printf(&b,
+                       "v380_camera_ptz_commands_total{camera=\"%s\"} %llu\n"
+                       "v380_camera_ptz_dropped_total{camera=\"%s\"} %llu\n",
+                       ci.name, (unsigned long long)ci.ptz_commands_total,
+                       ci.name, (unsigned long long)ci.ptz_dropped_total);
         for (size_t qi = 0u; ok && (qi < V380_STREAM_COUNT); qi++) {
-            if (cam->streams[qi].configured) {
+            v380_stream_info si;
+            v380_stream_info_get(&hs->cams[i], qi, &si);
+            if (si.configured) {
                 ok = append_stream_metrics(&b, hs, i, qi);
             }
         }
@@ -558,9 +531,6 @@ static void handle_metrics(v380_http_server *hs, v380_http_client *c)
 
 static bool is_onvif_path(const char *path)
 {
-    if (!V380_ASSERT(path != NULL)) {
-        return false;
-    }
     return (strcmp(path, "/onvif/device_service") == 0) ||
            (strcmp(path, "/onvif/media_service") == 0) ||
            (strcmp(path, "/onvif/ptz_service") == 0);
@@ -569,10 +539,6 @@ static bool is_onvif_path(const char *path)
 static void handle_onvif(v380_http_server *hs, v380_http_client *c,
                          const v380_http_req *req)
 {
-    if (!V380_ASSERT(hs != NULL) || !V380_ASSERT(c != NULL) ||
-        !V380_ASSERT(req != NULL)) {
-        return;
-    }
     if (req->method != V380_HTTP_M_POST) {
         build_response(c, 405u, "text/plain; charset=utf-8", "Allow: POST\r\n",
                        "method not allowed\n", 19u);
@@ -595,6 +561,7 @@ static void handle_onvif(v380_http_server *hs, v380_http_client *c,
     v380_onvif_ctx ctx = {
         .cams = hs->cams,
         .cam_count = hs->cam_count,
+        .ptz = hs->ptz,
         .host = (req->host[0] != '\0') ? req->host : c->local_ip,
         .http_port = hs->port,
         .rtsp_port = hs->rtsp_port,
@@ -616,9 +583,6 @@ static void handle_onvif(v380_http_server *hs, v380_http_client *c,
 
 static void handle_readyz(const v380_http_server *hs, v380_http_client *c)
 {
-    if (!V380_ASSERT(hs != NULL) || !V380_ASSERT(c != NULL)) {
-        return;
-    }
     if (any_stream_streaming(hs)) {
         build_response(c, 200u, "text/plain; charset=utf-8", NULL, "ready\n",
                        6u);
@@ -634,9 +598,6 @@ static void handle_readyz(const v380_http_server *hs, v380_http_client *c)
 static bool http_host_allowed(const v380_http_client *c,
                               const v380_http_req *req)
 {
-    if (!V380_ASSERT(c != NULL) || !V380_ASSERT(req != NULL)) {
-        return false;
-    }
     if (req->host[0] == '\0') {
         return false;
     }
@@ -650,9 +611,6 @@ static bool http_host_allowed(const v380_http_client *c,
 static bool http_request_authorized(const v380_http_server *hs,
                                     const v380_http_req *req)
 {
-    if (!V380_ASSERT(hs != NULL) || !V380_ASSERT(req != NULL)) {
-        return false;
-    }
     if (!hs->auth.enabled) {
         return true;
     }
@@ -668,9 +626,6 @@ static bool http_request_authorized(const v380_http_server *hs,
 
 static void respond_http_unauthorized(v380_http_server *hs, v380_http_client *c)
 {
-    if (!V380_ASSERT(hs != NULL) || !V380_ASSERT(c != NULL)) {
-        return;
-    }
     char challenge[V380_DIGEST_HEADER_MAX];
     size_t clen = 0u;
     if (!v380_digest_challenge(&hs->auth, true, challenge, sizeof(challenge),
@@ -682,7 +637,7 @@ static void respond_http_unauthorized(v380_http_server *hs, v380_http_client *c)
     char extra[V380_DIGEST_HEADER_MAX + 32u];
     int n =
         snprintf(extra, sizeof(extra), "WWW-Authenticate: %s\r\n", challenge);
-    if (!V380_ASSERT((n >= 0) && ((size_t)n < sizeof(extra)))) {
+    if (n < 0 || (size_t)n >= sizeof(extra)) {
         return;
     }
     static const char body[] = "authentication required\n";
@@ -693,10 +648,6 @@ static void respond_http_unauthorized(v380_http_server *hs, v380_http_client *c)
 static void dispatch_request(v380_http_server *hs, v380_http_client *c,
                              const v380_http_req *req)
 {
-    if (!V380_ASSERT(hs != NULL) || !V380_ASSERT(c != NULL) ||
-        !V380_ASSERT(req != NULL)) {
-        return;
-    }
     hs->stats.requests++;
     if (req->host[0] == '\0') {
         static const char msg[] = "missing Host header\n";
@@ -744,9 +695,6 @@ static void dispatch_request(v380_http_server *hs, v380_http_client *c,
 
 static void client_reset(v380_http_client *c)
 {
-    if (!V380_ASSERT(c != NULL)) {
-        return;
-    }
     c->active = false;
     c->sending = false;
     c->draining = false;
@@ -757,17 +705,15 @@ static void client_reset(v380_http_client *c)
     c->drain_bytes = 0u;
     c->tx_off = 0u;
     c->tx_len = 0u;
-    (void)memset(&c->peer_addr, 0, sizeof(c->peer_addr));
-    (void)memset(&c->local_addr, 0, sizeof(c->local_addr));
+    memset(&c->peer_addr, 0, sizeof(c->peer_addr));
+    memset(&c->local_addr, 0, sizeof(c->local_addr));
     c->peer_ip[0] = '\0';
     c->local_ip[0] = '\0';
 }
 
 static void client_close(v380_http_server *hs, uint32_t id, v380_loop *loop)
 {
-    if (!V380_ASSERT((hs != NULL) && (loop != NULL) &&
-                     (hs->clients != NULL)) ||
-        !V380_ASSERT(id < V380_HTTP_MAX_CLIENTS)) {
+    if (hs->clients == NULL || id >= V380_HTTP_MAX_CLIENTS) {
         return;
     }
     v380_http_client *c = &hs->clients[id];
@@ -781,18 +727,18 @@ static void client_close(v380_http_server *hs, uint32_t id, v380_loop *loop)
         v380_loop_unwatch(loop, c->watch);
     }
     if (c->fd >= 0) {
-        /* Teardown path: a failed close has no recovery action (rule 7). */
+        /* Teardown path: a failed close has no recovery action (error
+         * handling). */
         (void)v380_net_close(c->fd);
     }
     client_reset(c);
 }
 
 /* The response is on the wire: send FIN, then discard unread input briefly
- * so close() does not turn the response into a TCP reset. */
+ * so close does not turn the response into a TCP reset. */
 static void begin_drain(v380_http_server *hs, uint32_t id, v380_loop *loop)
 {
-    if (!V380_ASSERT((hs != NULL) && (loop != NULL)) ||
-        !V380_ASSERT(id < V380_HTTP_MAX_CLIENTS)) {
+    if (id >= V380_HTTP_MAX_CLIENTS) {
         return;
     }
     v380_http_client *c = &hs->clients[id];
@@ -823,15 +769,14 @@ static void begin_drain(v380_http_server *hs, uint32_t id, v380_loop *loop)
  * cap, or the drain timer. */
 static void drain_input(v380_http_server *hs, uint32_t id, v380_loop *loop)
 {
-    if (!V380_ASSERT((hs != NULL) && (loop != NULL)) ||
-        !V380_ASSERT(id < V380_HTTP_MAX_CLIENTS)) {
+    if (id >= V380_HTTP_MAX_CLIENTS) {
         return;
     }
     v380_http_client *c = &hs->clients[id];
     for (int i = 0; (i < V380_HTTP_MAX_READS_PER_WAKE) && c->active &&
                     c->draining;
          i++) {
-        size_t room = (size_t)V380_HTTP_DRAIN_MAX - c->drain_bytes;
+        size_t room = V380_HTTP_DRAIN_MAX - c->drain_bytes;
         if (room == 0u) {
             client_close(hs, id, loop);
             return;
@@ -845,7 +790,7 @@ static void drain_input(v380_http_server *hs, uint32_t id, v380_loop *loop)
         }
         c->drain_bytes += c->rx_len;
         c->rx_len = 0u;
-        if (c->drain_bytes >= (size_t)V380_HTTP_DRAIN_MAX) {
+        if (c->drain_bytes >= V380_HTTP_DRAIN_MAX) {
             client_close(hs, id, loop);
             return;
         }
@@ -857,8 +802,7 @@ static void drain_input(v380_http_server *hs, uint32_t id, v380_loop *loop)
 
 static void flush_tx(v380_http_server *hs, uint32_t id, v380_loop *loop)
 {
-    if (!V380_ASSERT((hs != NULL) && (loop != NULL)) ||
-        !V380_ASSERT(id < V380_HTTP_MAX_CLIENTS)) {
+    if (id >= V380_HTTP_MAX_CLIENTS) {
         return;
     }
     v380_http_client *c = &hs->clients[id];
@@ -886,8 +830,7 @@ static void flush_tx(v380_http_server *hs, uint32_t id, v380_loop *loop)
 
 static void try_process_rx(v380_http_server *hs, uint32_t id, v380_loop *loop)
 {
-    if (!V380_ASSERT((hs != NULL) && (loop != NULL)) ||
-        !V380_ASSERT(id < V380_HTTP_MAX_CLIENTS)) {
+    if (id >= V380_HTTP_MAX_CLIENTS) {
         return;
     }
     v380_http_client *c = &hs->clients[id];
@@ -912,7 +855,7 @@ static void try_process_rx(v380_http_server *hs, uint32_t id, v380_loop *loop)
     }
     size_t need = 0u;
     if (!v380_util_size_add(req.head_len, req.content_length, &need) ||
-        (need > sizeof(c->rx))) {
+        need > sizeof(c->rx)) {
         hs->stats.bad_requests++;
         build_response(c, 413u, "text/plain; charset=utf-8", NULL,
                        "payload too large\n", 18u);
@@ -929,9 +872,8 @@ static void try_process_rx(v380_http_server *hs, uint32_t id, v380_loop *loop)
 void v380_http_on_event(v380_http_server *hs, uint32_t id, v380_loop *loop,
                         uint32_t events)
 {
-    if (!V380_ASSERT((hs != NULL) && (loop != NULL) &&
-                     (hs->clients != NULL)) ||
-        !V380_ASSERT(id < V380_HTTP_MAX_CLIENTS)) {
+    if ((hs == NULL || loop == NULL || hs->clients == NULL) ||
+        id >= V380_HTTP_MAX_CLIENTS) {
         return;
     }
     v380_http_client *c = &hs->clients[id];
@@ -988,9 +930,8 @@ void v380_http_on_event(v380_http_server *hs, uint32_t id, v380_loop *loop,
 
 void v380_http_on_timer(v380_http_server *hs, uint32_t id, v380_loop *loop)
 {
-    if (!V380_ASSERT((hs != NULL) && (loop != NULL) &&
-                     (hs->clients != NULL)) ||
-        !V380_ASSERT(id < V380_HTTP_MAX_CLIENTS)) {
+    if ((hs == NULL || loop == NULL || hs->clients == NULL) ||
+        id >= V380_HTTP_MAX_CLIENTS) {
         return;
     }
     hs->clients[id].timer = -1;
@@ -1001,7 +942,7 @@ void v380_http_on_timer(v380_http_server *hs, uint32_t id, v380_loop *loop)
 
 static bool set_socket_flags(int fd)
 {
-    if (!V380_ASSERT(fd >= 0)) {
+    if (fd < 0) {
         return false;
     }
     int fl = fcntl(fd, F_GETFL, 0);
@@ -1020,8 +961,7 @@ static bool set_socket_flags(int fd)
 static bool pick_client_slot(v380_http_server *hs, const v380_ip_addr *peer,
                              uint32_t *slot_out)
 {
-    if (!V380_ASSERT((hs != NULL) && (peer != NULL) && (slot_out != NULL)) ||
-        !V380_ASSERT(hs->clients != NULL)) {
+    if (hs->clients == NULL) {
         return false;
     }
     uint32_t idx = V380_HTTP_MAX_CLIENTS;
@@ -1054,8 +994,7 @@ static bool pick_client_slot(v380_http_server *hs, const v380_ip_addr *peer,
 static void client_add(v380_http_server *hs, v380_loop *loop, int fd,
                        const struct sockaddr_storage *peer, socklen_t plen)
 {
-    if (!V380_ASSERT((hs != NULL) && (loop != NULL) && (peer != NULL)) ||
-        !V380_ASSERT((fd >= 0) && (hs->clients != NULL))) {
+    if (fd < 0 || hs->clients == NULL) {
         return;
     }
     v380_ip_addr pip;
@@ -1063,7 +1002,7 @@ static void client_add(v380_http_server *hs, v380_loop *loop, int fd,
     struct sockaddr_storage local;
     socklen_t llen = sizeof(local);
     if (!v380_net_from_sockaddr((const struct sockaddr *)peer, plen, &pip) ||
-        (getsockname(fd, (struct sockaddr *)&local, &llen) != 0) ||
+        getsockname(fd, (struct sockaddr *)&local, &llen) != 0 ||
         !v380_net_from_sockaddr((const struct sockaddr *)&local, llen, &lip)) {
         (void)v380_net_close(fd);
         return;
@@ -1099,8 +1038,7 @@ static void client_add(v380_http_server *hs, v380_loop *loop, int fd,
 
 void v380_http_accept(v380_http_server *hs, v380_loop *loop)
 {
-    if (!V380_ASSERT((hs != NULL) && (loop != NULL)) ||
-        !V380_ASSERT(hs->lfd >= 0)) {
+    if ((hs == NULL || loop == NULL) || hs->lfd < 0) {
         return;
     }
     for (int i = 0; i < V380_HTTP_MAX_ACCEPTS_PER_WAKE; i++) {
@@ -1124,9 +1062,6 @@ void v380_http_accept(v380_http_server *hs, v380_loop *loop)
 
 static int open_listener(v380_http_server *hs, const v380_server_config *cfg)
 {
-    if (!V380_ASSERT(hs != NULL) || !V380_ASSERT(cfg != NULL)) {
-        return -EINVAL;
-    }
     int family = (int)cfg->http_bind_addr.family;
     if ((family != AF_INET) && (family != AF_INET6)) {
         return -EINVAL;
@@ -1169,17 +1104,20 @@ static int open_listener(v380_http_server *hs, const v380_server_config *cfg)
 
 int v380_http_init(v380_http_server *hs, v380_loop *loop,
                    const v380_server_config *cfg, const v380_camera *cams,
-                   size_t cam_count, const v380_rtsp_server *rtsp)
+                   size_t cam_count, const v380_rtsp_server *rtsp,
+                   const v380_onvif_ptz_sink *ptz)
 {
-    if (!V380_ASSERT((hs != NULL) && (loop != NULL) && (cfg != NULL)) ||
-        !V380_ASSERT(cam_count <= V380_CONFIG_MAX_CAMERAS) ||
-        !V380_ASSERT((cams != NULL) || (cam_count == 0u))) {
+    if ((hs == NULL || loop == NULL || cfg == NULL) ||
+        cam_count > V380_CONFIG_MAX_CAMERAS ||
+        (cams == NULL && cam_count != 0u) || ptz == NULL || ptz->move == NULL ||
+        ptz->stop == NULL) {
         return -EINVAL;
     }
-    (void)memset(hs, 0, sizeof(*hs));
+    memset(hs, 0, sizeof(*hs));
     hs->cams = cams;
     hs->cam_count = cam_count;
     hs->rtsp = rtsp;
+    hs->ptz = ptz;
     hs->rtsp_port =
         ((rtsp != NULL) && (rtsp->port > 0u)) ? rtsp->port : cfg->rtsp_port;
     hs->lfd = -1;
@@ -1190,7 +1128,7 @@ int v380_http_init(v380_http_server *hs, v380_loop *loop,
     if (drc != V380_DIGEST_OK) {
         return -EIO;
     }
-    /* Startup-only allocation (rule 3): fixed 32-slot client table. */
+    /* Startup-only allocation: fixed 32-slot client table. */
     hs->clients = calloc(V380_HTTP_MAX_CLIENTS, sizeof(*hs->clients));
     if (hs->clients == NULL) {
         v380_digest_auth_zero(&hs->auth);
@@ -1228,7 +1166,7 @@ int v380_http_init(v380_http_server *hs, v380_loop *loop,
 
 void v380_http_shutdown(v380_http_server *hs, v380_loop *loop)
 {
-    if (!V380_ASSERT(hs != NULL) || !V380_ASSERT(loop != NULL)) {
+    if (hs == NULL || loop == NULL) {
         return;
     }
     if (hs->lwatch >= 0) {

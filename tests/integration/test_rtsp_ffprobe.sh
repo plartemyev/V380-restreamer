@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 #
-# Optional M4/M5 acceptance test (PLAN.md section 19: "ffprobe shows
+# Optional M4/M5 acceptance test ( 19: "ffprobe shows
 # H.264 + PCMA 8 kHz mono; audio plays in ffmpeg/VLC and stays aligned with
 # video"): a real FFmpeg client plays the mock camera through the service
 # over TCP interleaved and over UDP. ffprobe must recognise both tracks,

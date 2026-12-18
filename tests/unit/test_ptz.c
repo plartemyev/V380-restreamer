@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
 /* Unit tests for PTZ framing, velocity mapping, bounded queue, and 5 cmd/s
- * sliding-window rate limiter (docs/PROTOCOL.md section 9, PLAN.md 12.3). */
+ * sliding-window rate limiter (docs/PROTOCOL.md section 9, 12.3). */
 
 #include "test_util.h"
 #include "v380/ptz.h"

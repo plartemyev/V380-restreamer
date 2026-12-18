@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* Crypto primitives for the V380 protocol (PLAN.md section 9): AES-128-ECB
+/* Crypto primitives for the V380 protocol: AES-128-ECB
  * through libcrypto EVP (no padding; the protocol uses fixed 16-byte blocks),
  * the per-stream media decryptor, cryptographically strong random bytes, and
  * unbiased bounded random values. No custom AES is implemented here. */
@@ -17,8 +17,8 @@
 #define V380_CRYPTO_MEDIA_KEY_LEN 16
 /* Media payload layout: 64 encrypted bytes followed by 16 plaintext bytes,
  * repeated, starting after the 16-byte media header. */
-#define V380_CRYPTO_MEDIA_BLOCK 64
-#define V380_CRYPTO_MEDIA_STRIDE 80
+#define V380_CRYPTO_MEDIA_BLOCK ((size_t)64u)
+#define V380_CRYPTO_MEDIA_STRIDE ((size_t)80u)
 
 typedef enum {
     V380_CRYPTO_OK = 0,
@@ -47,23 +47,23 @@ typedef enum {
 [[nodiscard]] v380_crypto_err v380_crypto_aes128_ecb_decrypt(
     const uint8_t key[16], const uint8_t *in, size_t len, uint8_t *out);
 
-/* Secret wiping via OpenSSL OPENSSL_cleanse() (no C23 libc symbol needed). */
+/* Secret wiping via OpenSSL OPENSSL_cleanse (no C23 libc symbol needed). */
 void v380_crypto_zero(void *p, size_t n);
 
 /* Builds the 16-byte media key from the auth ticket returned by cmd 1168
  * (docs/PROTOCOL.md section 7). The key is secret camera material: zeroize
- * *out after handing it to v380_crypto_ecb_set_key(). */
+ * *out after handing it to v380_crypto_ecb_set_key. */
 [[nodiscard]] v380_crypto_err v380_crypto_media_key(uint32_t ticket,
                                                    uint8_t out[16]);
 
-/* Reusable AES-128-ECB decryptor for the media path (PLAN.md section 9).
+/* Reusable AES-128-ECB decryptor for the media path.
  * One context is created per configured stream during initialization and
- * reused for every frame; v380_crypto_ecb_set_key() re-keys it after each
+ * reused for every frame; v380_crypto_ecb_set_key re-keys it after each
  * media login without reallocating. Media data is not secret, but the
- * context holds key material and is zeroized by v380_crypto_ecb_free(). */
+ * context holds key material and is zeroized by v380_crypto_ecb_free. */
 typedef struct v380_crypto_ecb v380_crypto_ecb;
 
-/* Allocates and initializes the context. Startup-only allocation (rule 3);
+/* Allocates and initializes the context. Startup-only allocation;
  * returns NULL on failure. */
 [[nodiscard]] v380_crypto_ecb *v380_crypto_ecb_new(void);
 

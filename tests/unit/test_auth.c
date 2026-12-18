@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* Auth unit tests (PLAN.md sections 8, 9, 17): request layout, the
+/* Auth unit tests : request layout, the
  * deterministic password-envelope vector (independently computed with the
  * openssl CLI from the spec in docs/PROTOCOL.md section 3.1), response
  * parsing, capability decode, and result classification. All inputs are
@@ -42,7 +42,7 @@ static int envelope_vector(void)
     CHECK(v380_auth_build_envelope("pw", 2, (const uint8_t *)vec_key, NULL) ==
           V380_AUTH_E_PARAM);
     /* 49 bytes exceed the envelope block and must be rejected, not
-     * truncated (PLAN.md section 13.1). */
+     * truncated. */
     char big[V380_AUTH_CT_LEN + 1];
     (void)memset(big, 'x', sizeof(big));
     CHECK(v380_auth_build_envelope(big, sizeof(big), (const uint8_t *)vec_key, env) ==

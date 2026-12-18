@@ -1,9 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* Service singleton and event routing (PLAN.md sections 5.2, 5.3). The
- * single static instance is the rule 6 exception (section 16.1); dispatch
- * is a bounded switch over the closed loop-kind enum (rule 9: no function
- * pointers anywhere in the dispatch path). */
+/* Service singleton and event routing. The single static instance is the
+ * reviewed mutable-global exception; dispatch is a bounded switch over the
+ * closed loop-kind enum and uses no function pointers. */
 
 #include "v380/service.h"
 
@@ -17,7 +16,7 @@
 #include <errno.h>
 #include <string.h>
 
-/* Worst-case demands on the fixed event-loop tables (rule 2). Every constant
+/* Worst-case demands on the fixed event-loop tables. Every constant
  * below is part of the capacity contract; a change that would outgrow the
  * tables fails to compile instead of exhausting them at runtime. */
 static_assert(((size_t)V380_CONFIG_MAX_CAMERAS *
@@ -43,16 +42,87 @@ typedef struct {
     v380_http_server http;
 } v380_service;
 
-/* The single service instance owned by main (rule 6 exception, PLAN.md
- * section 16.1). */
+/* The single service instance owned by main (reviewed mutable-global
+ * exception). */
 static v380_service v380_svc;
 
+/* Callback tables wired into the camera, RTSP and ONVIF modules. They are
+ * the only place that reaches across modules, so the modules depend on
+ * their small sink interfaces rather than on the service global (reviewed
+ * callback-table exception, tests/rules/exceptions.toml). */
+static void camera_sink_publish_frame(uint32_t camera_index,
+                                      v380_stream_kind quality,
+                                      const uint8_t *au, size_t len,
+                                      const v380_h264_info *info, bool key_hint,
+                                      uint64_t capture_ms)
+{
+    v380_rtsp_publish(&v380_svc.rtsp, v380_svc.loop, camera_index, quality, au,
+                      len, info, key_hint, capture_ms);
+}
+
+static void camera_sink_publish_audio(uint32_t camera_index,
+                                      v380_stream_kind quality,
+                                      const uint8_t *pcm, size_t packets,
+                                      uint64_t capture_ms)
+{
+    v380_rtsp_publish_audio(&v380_svc.rtsp, v380_svc.loop, camera_index,
+                            quality, pcm, packets, capture_ms);
+}
+
+static void camera_sink_stream_down(uint32_t camera_index,
+                                    v380_stream_kind quality)
+{
+    v380_rtsp_stream_down(&v380_svc.rtsp, v380_svc.loop, camera_index, quality);
+}
+
+static const v380_camera_sink service_camera_sink = {
+    .publish_frame = camera_sink_publish_frame,
+    .publish_audio = camera_sink_publish_audio,
+    .stream_down = camera_sink_stream_down,
+};
+
+static void rtsp_sink_stream_demand(uint32_t camera_index,
+                                    v380_stream_kind quality, uint32_t demand)
+{
+    v380_camera_set_demand(&v380_svc.cameras[camera_index], (size_t)quality,
+                           v380_svc.loop, demand);
+}
+
+static void rtsp_sink_stream_touch(uint32_t camera_index,
+                                   v380_stream_kind quality)
+{
+    v380_camera_touch(&v380_svc.cameras[camera_index], (size_t)quality,
+                      v380_svc.loop);
+}
+
+static const v380_rtsp_sink service_rtsp_sink = {
+    .stream_demand = rtsp_sink_stream_demand,
+    .stream_touch = rtsp_sink_stream_touch,
+};
+
+static v380_ptz_err onvif_ptz_sink_move(uint32_t camera_index, v380_ptz_cmd cmd,
+                                        uint32_t stop_ms)
+{
+    return v380_camera_ptz_move(&v380_svc.cameras[camera_index], v380_svc.loop,
+                                cmd, stop_ms);
+}
+
+static v380_ptz_err onvif_ptz_sink_stop(uint32_t camera_index)
+{
+    return v380_camera_ptz_stop(&v380_svc.cameras[camera_index], v380_svc.loop);
+}
+
+static const v380_onvif_ptz_sink service_onvif_ptz_sink = {
+    .move = onvif_ptz_sink_move,
+    .stop = onvif_ptz_sink_stop,
+};
+
 /* Logs one server summary line and one per-stream line for every configured
- * quality (PLAN.md section 15, M6). Uses camera names, never device IDs. */
+ * quality. Uses camera names, never device IDs. */
 static void log_stats(void)
 {
-    if (!V380_ASSERT(v380_svc.cfg != NULL) ||
-        !V380_ASSERT(v380_svc.cfg->camera_count <= V380_CONFIG_MAX_CAMERAS)) {
+    if (v380_svc.cfg == NULL ||
+        v380_svc.cfg->camera_count > V380_CONFIG_MAX_CAMERAS) {
         return;
     }
     const v380_rtsp_server *rs = &v380_svc.rtsp;
@@ -105,8 +175,7 @@ static void log_stats(void)
 
 static void shutdown_cameras(size_t count, v380_loop *loop)
 {
-    if (!V380_ASSERT(loop != NULL) ||
-        !V380_ASSERT(count <= V380_CONFIG_MAX_CAMERAS)) {
+    if (count > V380_CONFIG_MAX_CAMERAS) {
         return;
     }
     for (size_t i = 0; i < count; i++) {
@@ -116,17 +185,16 @@ static void shutdown_cameras(size_t count, v380_loop *loop)
 
 static int init_servers(v380_loop *loop, const v380_config *cfg)
 {
-    if (!V380_ASSERT((loop != NULL) && (cfg != NULL))) {
-        return -EINVAL;
-    }
-    int rc = v380_rtsp_init(&v380_svc.rtsp, loop, &cfg->server,
-                            v380_svc.cameras, cfg->camera_count);
+    int rc =
+        v380_rtsp_init(&v380_svc.rtsp, loop, &cfg->server, v380_svc.cameras,
+                       cfg->camera_count, &service_rtsp_sink);
     if (rc != 0) {
         v380_log(V380_LOG_ERROR, "service", "rtsp_init_failed", "rc=%d", rc);
         return rc;
     }
     rc = v380_http_init(&v380_svc.http, loop, &cfg->server, v380_svc.cameras,
-                        cfg->camera_count, &v380_svc.rtsp);
+                        cfg->camera_count, &v380_svc.rtsp,
+                        &service_onvif_ptz_sink);
     if (rc != 0) {
         v380_svc.started = false;
         v380_rtsp_shutdown(&v380_svc.rtsp, loop);
@@ -152,9 +220,6 @@ static int init_servers(v380_loop *loop, const v380_config *cfg)
  * service down again and returns the negative errno. */
 static int start_notify(v380_loop *loop, const v380_config *cfg)
 {
-    if (!V380_ASSERT(loop != NULL) || !V380_ASSERT(cfg != NULL)) {
-        return -EINVAL;
-    }
     int nrc = v380_notify_init(&v380_svc.notify);
     if (nrc != 0) {
         v380_log(V380_LOG_WARN, "service", "notify_init_failed", "rc=%d", nrc);
@@ -179,21 +244,21 @@ static int start_notify(v380_loop *loop, const v380_config *cfg)
     v380_http_shutdown(&v380_svc.http, loop);
     v380_rtsp_shutdown(&v380_svc.rtsp, loop);
     shutdown_cameras(cfg->camera_count, loop);
-    (void)memset(&v380_svc, 0, sizeof(v380_svc));
+    memset(&v380_svc, 0, sizeof(v380_svc));
     v380_log(V380_LOG_ERROR, "service", "watchdog_timer_failed", "rc=%d", rc);
     return rc;
 }
 
 int v380_service_init(v380_loop *loop, const v380_config *cfg)
 {
-    if (!V380_ASSERT(loop != NULL) || !V380_ASSERT(cfg != NULL) ||
-        !V380_ASSERT(cfg->camera_count <= V380_CONFIG_MAX_CAMERAS)) {
+    if (loop == NULL || cfg == NULL ||
+        cfg->camera_count > V380_CONFIG_MAX_CAMERAS) {
         return -EINVAL;
     }
-    if (!V380_ASSERT(!v380_svc.started)) {
+    if (!(!v380_svc.started)) {
         return -EINVAL;
     }
-    (void)memset(&v380_svc, 0, sizeof(v380_svc));
+    memset(&v380_svc, 0, sizeof(v380_svc));
     v380_svc.loop = loop;
     v380_svc.cfg = cfg;
     v380_svc.stats_timer = -1;
@@ -202,11 +267,11 @@ int v380_service_init(v380_loop *loop, const v380_config *cfg)
     bool on_demand = !cfg->server.always_on;
     for (size_t i = 0; i < cfg->camera_count; i++) {
         v380_camera *cam = &v380_svc.cameras[i];
-        int rc = v380_camera_init(cam, &cfg->cameras[i], (uint32_t)i,
-                                  on_demand);
+        int rc = v380_camera_init(cam, &cfg->cameras[i], (uint32_t)i, on_demand,
+                                  &service_camera_sink);
         if (rc != 0) {
             shutdown_cameras(i, loop);
-            (void)memset(&v380_svc, 0, sizeof(v380_svc));
+            memset(&v380_svc, 0, sizeof(v380_svc));
             v380_log(V380_LOG_ERROR, "service", "camera_init_failed",
                      "index=%zu rc=%d", i, rc);
             return rc;
@@ -216,7 +281,7 @@ int v380_service_init(v380_loop *loop, const v380_config *cfg)
     int rc = init_servers(loop, cfg);
     if (rc != 0) {
         shutdown_cameras(cfg->camera_count, loop);
-        (void)memset(&v380_svc, 0, sizeof(v380_svc));
+        memset(&v380_svc, 0, sizeof(v380_svc));
         return rc;
     }
     rc = start_notify(loop, cfg);
@@ -231,11 +296,11 @@ int v380_service_init(v380_loop *loop, const v380_config *cfg)
 
 void v380_service_shutdown(bool stopping)
 {
-    if (!V380_ASSERT(v380_svc.started)) {
+    if (!v380_svc.started) {
         return;
     }
-    if (!V380_ASSERT(v380_svc.cfg != NULL) ||
-        !V380_ASSERT(v380_svc.cfg->camera_count <= V380_CONFIG_MAX_CAMERAS)) {
+    if (v380_svc.cfg == NULL ||
+        v380_svc.cfg->camera_count > V380_CONFIG_MAX_CAMERAS) {
         v380_svc.started = false;
         return;
     }
@@ -251,7 +316,7 @@ void v380_service_shutdown(bool stopping)
         v380_svc.watchdog_timer = -1;
     }
     log_stats();
-    /* Prevent client_close() from pushing demand updates to cameras that are
+    /* Prevent client_close from pushing demand updates to cameras that are
      * about to shut down. */
     v380_svc.started = false;
     /* Servers first: nothing is published or commanded once cameras stop. */
@@ -259,7 +324,7 @@ void v380_service_shutdown(bool stopping)
     v380_rtsp_shutdown(&v380_svc.rtsp, v380_svc.loop);
     shutdown_cameras(v380_svc.cfg->camera_count, v380_svc.loop);
     v380_notify_close(&v380_svc.notify);
-    (void)memset(&v380_svc, 0, sizeof(v380_svc));
+    memset(&v380_svc, 0, sizeof(v380_svc));
 }
 
 /* Routes one camera event. The loop id is the stream slot: camera index *
@@ -269,7 +334,7 @@ static void dispatch_camera(v380_loop_kind kind, uint32_t id,
 {
     uint32_t camera_index = id / (uint32_t)V380_STREAM_COUNT;
     size_t qi = (size_t)(id % (uint32_t)V380_STREAM_COUNT);
-    if (!V380_ASSERT(camera_index < (uint32_t)v380_svc.cfg->camera_count)) {
+    if (camera_index >= (uint32_t)v380_svc.cfg->camera_count) {
         return;
     }
     v380_camera *cam = &v380_svc.cameras[camera_index];
@@ -288,11 +353,10 @@ static void dispatch_camera(v380_loop_kind kind, uint32_t id,
 
 void v380_service_dispatch(v380_loop_kind kind, uint32_t id, uint32_t events)
 {
-    if (!V380_ASSERT(v380_svc.started)) {
+    if (!v380_svc.started) {
         return;
     }
-    if (!V380_ASSERT(v380_svc.cfg != NULL) ||
-        !V380_ASSERT(v380_svc.loop != NULL)) {
+    if (v380_svc.cfg == NULL || v380_svc.loop == NULL) {
         return;
     }
     switch (kind) {
@@ -321,7 +385,7 @@ void v380_service_dispatch(v380_loop_kind kind, uint32_t id, uint32_t events)
         v380_notify_watchdog(&v380_svc.notify);
         break;
     case V380_LK_PTZ_TIMER:
-        if (V380_ASSERT(id < (uint32_t)v380_svc.cfg->camera_count)) {
+        if ((id < (uint32_t)v380_svc.cfg->camera_count)) {
             v380_camera_on_ptz_timer(&v380_svc.cameras[id], v380_svc.loop);
         }
         break;
@@ -336,128 +400,10 @@ void v380_service_dispatch(v380_loop_kind kind, uint32_t id, uint32_t events)
         log_stats();
         break;
     default:
-        /* The enum is closed; this is unreachable (rule 5 documents it). */
+        /* The enum is closed; this is unreachable. */
         if (!V380_ASSERT(false)) {
             return;
         }
         break;
     }
-}
-
-void v380_service_publish_frame(uint32_t camera_index, v380_stream_kind quality,
-                                const uint8_t *au, size_t len,
-                                const v380_h264_info *info, bool key_hint,
-                                uint64_t capture_ms)
-{
-    /* Unit tests drive camera streams without a started service: there
-     * are no subscribers to fan out to. */
-    if (!v380_svc.started) {
-        return;
-    }
-    if (!V380_ASSERT(v380_svc.loop != NULL) ||
-        !V380_ASSERT(camera_index < (uint32_t)v380_svc.cfg->camera_count)) {
-        return;
-    }
-    v380_rtsp_publish(&v380_svc.rtsp, v380_svc.loop, camera_index, quality, au,
-                      len, info, key_hint, capture_ms);
-}
-
-void v380_service_stream_down(uint32_t camera_index,
-                              v380_stream_kind quality)
-{
-    /* Unit tests drive camera streams without a started service: no RTSP
-     * subscribers exist to re-arm. */
-    if (!v380_svc.started) {
-        return;
-    }
-    if (!V380_ASSERT(v380_svc.loop != NULL) ||
-        !V380_ASSERT(v380_svc.cfg != NULL) ||
-        !V380_ASSERT(camera_index < (uint32_t)v380_svc.cfg->camera_count) ||
-        !V380_ASSERT((quality == V380_STREAM_SD) ||
-                     (quality == V380_STREAM_HD))) {
-        return;
-    }
-    v380_rtsp_stream_down(&v380_svc.rtsp, v380_svc.loop, camera_index,
-                          quality);
-}
-
-void v380_service_publish_audio(uint32_t camera_index, v380_stream_kind quality,
-                                const uint8_t *pcm, size_t packets,
-                                uint64_t capture_ms)
-{
-    /* Unit tests drive camera streams without a started service: there
-     * are no subscribers to fan out to. */
-    if (!v380_svc.started) {
-        return;
-    }
-    if (!V380_ASSERT(v380_svc.loop != NULL) || !V380_ASSERT(pcm != NULL) ||
-        !V380_ASSERT(camera_index < (uint32_t)v380_svc.cfg->camera_count)) {
-        return;
-    }
-    v380_rtsp_publish_audio(&v380_svc.rtsp, v380_svc.loop, camera_index,
-                            quality, pcm, packets, capture_ms);
-}
-
-void v380_service_stream_demand(uint32_t camera_index,
-                                v380_stream_kind quality, uint32_t demand)
-{
-    /* Unit tests drive the RTSP server without a started service. */
-    if (!v380_svc.started) {
-        return;
-    }
-    if (!V380_ASSERT(v380_svc.loop != NULL) ||
-        !V380_ASSERT(v380_svc.cfg != NULL) ||
-        !V380_ASSERT(camera_index < (uint32_t)v380_svc.cfg->camera_count) ||
-        !V380_ASSERT((quality == V380_STREAM_SD) ||
-                     (quality == V380_STREAM_HD))) {
-        return;
-    }
-    v380_camera_set_demand(&v380_svc.cameras[camera_index], (size_t)quality,
-                           v380_svc.loop, demand);
-}
-
-void v380_service_stream_touch(uint32_t camera_index,
-                               v380_stream_kind quality)
-{
-    /* Unit tests drive the RTSP server without a started service. */
-    if (!v380_svc.started) {
-        return;
-    }
-    if (!V380_ASSERT(v380_svc.loop != NULL) ||
-        !V380_ASSERT(v380_svc.cfg != NULL) ||
-        !V380_ASSERT(camera_index < (uint32_t)v380_svc.cfg->camera_count) ||
-        !V380_ASSERT((quality == V380_STREAM_SD) ||
-                     (quality == V380_STREAM_HD))) {
-        return;
-    }
-    v380_camera_touch(&v380_svc.cameras[camera_index], (size_t)quality,
-                      v380_svc.loop);
-}
-
-v380_ptz_err v380_service_ptz_move(uint32_t camera_index, v380_ptz_cmd cmd,
-                                   uint32_t stop_ms)
-{
-    if (!v380_svc.started) {
-        return V380_PTZ_E_NO_STREAM;
-    }
-    if (!V380_ASSERT(v380_svc.loop != NULL) ||
-        !V380_ASSERT(v380_svc.cfg != NULL) ||
-        !V380_ASSERT(camera_index < (uint32_t)v380_svc.cfg->camera_count)) {
-        return V380_PTZ_E_PARAM;
-    }
-    return v380_camera_ptz_move(&v380_svc.cameras[camera_index], v380_svc.loop,
-                                cmd, stop_ms);
-}
-
-v380_ptz_err v380_service_ptz_stop(uint32_t camera_index)
-{
-    if (!v380_svc.started) {
-        return V380_PTZ_E_NO_STREAM;
-    }
-    if (!V380_ASSERT(v380_svc.loop != NULL) ||
-        !V380_ASSERT(v380_svc.cfg != NULL) ||
-        !V380_ASSERT(camera_index < (uint32_t)v380_svc.cfg->camera_count)) {
-        return V380_PTZ_E_PARAM;
-    }
-    return v380_camera_ptz_stop(&v380_svc.cameras[camera_index], v380_svc.loop);
 }

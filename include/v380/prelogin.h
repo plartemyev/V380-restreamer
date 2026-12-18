@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
 /* Prelogin: cmd 377 request / cmd 477 response (docs/PROTOCOL.md section 4,
- * PLAN.md section 8 step 3). The exchange runs on its own TCP connection
+ * prelogin). The exchange runs on its own TCP connection
  * after a successful auth; that connection then stays open for the live
  * session as the control channel and carries only the 0xbc heartbeat. Like
  * auth, this module performs no I/O; the camera state machine drives it. */
@@ -9,12 +9,13 @@
 #ifndef V380_PRELOGIN_H
 #define V380_PRELOGIN_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #define V380_PRELOGIN_REQ_SIZE 256
 #define V380_PRELOGIN_RESP_SIZE 16
 /* Control-channel heartbeat frame: 0xbc followed by 15 zero bytes. */
-#define V380_PRELOGIN_CTRL_FRAME_SIZE 16
+#define V380_PRELOGIN_CTRL_FRAME_SIZE ((size_t)16u)
 
 /* Result codes (docs/PROTOCOL.md section 4). */
 #define V380_PRELOGIN_RESULT_OK 1001u

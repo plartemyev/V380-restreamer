@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 #
 # Integration test: full login handshake and frame pipeline against the mock
-# camera (PLAN.md sections 17 and 19, M2/M3 acceptance). Scenarios:
+# camera. Scenarios:
 # per-quality success with negotiated parameters and decrypted H.264 ready,
 # the optional 6-byte ack, parallel SD+HD on one camera, two cameras in
 # parallel, a prelogin failure result, a missing prelogin response, a media

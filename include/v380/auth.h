@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
 /* Authentication: cmd 1167 request / cmd 1168 response (docs/PROTOCOL.md
- * section 3, PLAN.md section 8 step 1). The module builds the password
+ * section 3, auth). The module builds the password
  * envelope, lays out the 520-byte request, parses the 256-byte response,
  * decodes capabilities, and classifies result codes. It performs no I/O;
  * the camera state machine drives it. */
@@ -110,7 +110,7 @@ typedef enum {
 /* Maps a wire result code to its classification. */
 v380_auth_class v380_auth_classify(uint32_t result);
 
-/* Stable snake_case name for log fields ("ok", "invalid_username", ...). */
+/* Stable snake_case name for log fields ("ok", "invalid_username",...). */
 const char *v380_auth_class_name(v380_auth_class cls);
 
 #endif /* V380_AUTH_H */

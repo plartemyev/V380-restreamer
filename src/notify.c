@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* systemd sd_notify client (PLAN.md sections 6.3 and 14): one datagram to
+/* systemd sd_notify client: one datagram to
  * $NOTIFY_SOCKET, no libsystemd dependency. The socket is nonblocking and
  * every send failure is ignored because notification is best effort. */
 
@@ -18,9 +18,6 @@
 /* Parses a positive decimal u64 with no sign, spaces or trailing text. */
 static bool parse_u64(const char *s, uint64_t *out)
 {
-    if (!V380_ASSERT(s != NULL) || !V380_ASSERT(out != NULL)) {
-        return false;
-    }
     if ((s[0] == '\0') || (s[0] < '0') || (s[0] > '9')) {
         return false;
     }
@@ -47,14 +44,11 @@ static bool parse_u64(const char *s, uint64_t *out)
  * pathname sockets and Linux abstract sockets written with a leading '@'. */
 static int parse_socket_path(v380_notify *n, const char *path)
 {
-    if (!V380_ASSERT(n != NULL) || !V380_ASSERT(path != NULL)) {
-        return -EINVAL;
-    }
     size_t len = strlen(path);
     if (len == 0u) {
         return 0; /* disabled */
     }
-    (void)memset(&n->addr, 0, sizeof(n->addr));
+    memset(&n->addr, 0, sizeof(n->addr));
     n->addr.sun_family = AF_UNIX;
     size_t max = sizeof(n->addr.sun_path);
     if (path[0] == '@') {
@@ -62,14 +56,14 @@ static int parse_socket_path(v380_notify *n, const char *path)
             return -EINVAL;
         }
         n->addr.sun_path[0] = '\0';
-        (void)memcpy(n->addr.sun_path + 1, path + 1, len - 1u);
+        memcpy(n->addr.sun_path + 1, path + 1, len - 1u);
         n->addrlen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len);
         return 0;
     }
     if ((path[0] != '/') || (len >= max)) {
         return -EINVAL;
     }
-    (void)memcpy(n->addr.sun_path, path, len + 1u);
+    memcpy(n->addr.sun_path, path, len + 1u);
     n->addrlen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len + 1u);
     return 0;
 }
@@ -85,12 +79,12 @@ static uint32_t watchdog_interval_ms(void)
     const char *pid_s = getenv("WATCHDOG_PID");
     if ((pid_s != NULL) && (pid_s[0] != '\0')) {
         uint64_t pid = 0;
-        if (!parse_u64(pid_s, &pid) || (pid != (uint64_t)getpid())) {
+        if (!parse_u64(pid_s, &pid) || pid != (uint64_t)getpid()) {
             return 0u;
         }
     }
     uint64_t value = 0;
-    if (!parse_u64(usec, &value) || (value == 0u)) {
+    if (!parse_u64(usec, &value) || value == 0u) {
         return 0u;
     }
     uint64_t half_ms = value / 2000u;
@@ -105,7 +99,7 @@ static uint32_t watchdog_interval_ms(void)
 
 int v380_notify_init(v380_notify *n)
 {
-    if (!V380_ASSERT(n != NULL)) {
+    if (n == NULL) {
         return -EINVAL;
     }
     n->fd = -1;
@@ -132,9 +126,6 @@ int v380_notify_init(v380_notify *n)
 /* Sends one preformatted state datagram; best effort. */
 static void send_state(const v380_notify *n, const char *msg)
 {
-    if (!V380_ASSERT(n != NULL) || !V380_ASSERT(msg != NULL)) {
-        return;
-    }
     if (n->fd < 0) {
         return;
     }
@@ -150,7 +141,7 @@ static void send_state(const v380_notify *n, const char *msg)
 
 void v380_notify_ready(const v380_notify *n)
 {
-    if (!V380_ASSERT(n != NULL)) {
+    if (n == NULL) {
         return;
     }
     send_state(n, "READY=1");
@@ -158,7 +149,7 @@ void v380_notify_ready(const v380_notify *n)
 
 void v380_notify_watchdog(const v380_notify *n)
 {
-    if (!V380_ASSERT(n != NULL)) {
+    if (n == NULL) {
         return;
     }
     send_state(n, "WATCHDOG=1");
@@ -166,7 +157,7 @@ void v380_notify_watchdog(const v380_notify *n)
 
 void v380_notify_stopping(const v380_notify *n)
 {
-    if (!V380_ASSERT(n != NULL)) {
+    if (n == NULL) {
         return;
     }
     send_state(n, "STOPPING=1");
@@ -174,7 +165,7 @@ void v380_notify_stopping(const v380_notify *n)
 
 void v380_notify_close(v380_notify *n)
 {
-    if (!V380_ASSERT(n != NULL)) {
+    if (n == NULL) {
         return;
     }
     if (n->fd >= 0) {
@@ -187,7 +178,7 @@ void v380_notify_close(v380_notify *n)
 
 uint32_t v380_notify_watchdog_ms(const v380_notify *n)
 {
-    if (!V380_ASSERT(n != NULL)) {
+    if (n == NULL) {
         return 0u;
     }
     return (n->fd >= 0) ? n->watchdog_ms : 0u;

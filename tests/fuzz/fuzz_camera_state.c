@@ -1,12 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* libFuzzer harness for the camera read paths (PLAN.md sections 8, 16, and
- * 17): drives v380_camera_on_event over a socketpair in AUTH_RX, PRELOGIN_RX,
- * MEDIA_RX and STREAMING. The first input byte selects the state; the rest
- * is fed to the media socket. The camera pipeline is allocated once and
- * reset between inputs so runs stay fast. Inputs are arbitrary bytes; no
- * real camera data is committed. Harness code is exempt from the Power-of-Ten
- * service rules. */
+/* libFuzzer harness for the camera read paths : drives v380_camera_on_event
+ * over a socketpair in AUTH_RX, PRELOGIN_RX, MEDIA_RX and STREAMING. The first
+ * input byte selects the state; the rest is fed to the media socket. The camera
+ * pipeline is allocated once and reset between inputs so runs stay fast. Inputs
+ * are arbitrary bytes; no real camera data is committed. Harness code is exempt
+ * from the Power-of-Ten service rules. */
 
 #include "v380/camera.h"
 #include "v380/log.h"
@@ -99,6 +98,43 @@ static void reset_camera(void)
     }
 }
 
+static void sink_publish_frame(uint32_t camera_index, v380_stream_kind quality,
+                               const uint8_t *au, size_t len,
+                               const v380_h264_info *info, bool key_hint,
+                               uint64_t capture_ms)
+{
+    (void)camera_index;
+    (void)quality;
+    (void)au;
+    (void)len;
+    (void)info;
+    (void)key_hint;
+    (void)capture_ms;
+}
+
+static void sink_publish_audio(uint32_t camera_index, v380_stream_kind quality,
+                               const uint8_t *pcm, size_t packets,
+                               uint64_t capture_ms)
+{
+    (void)camera_index;
+    (void)quality;
+    (void)pcm;
+    (void)packets;
+    (void)capture_ms;
+}
+
+static void sink_stream_down(uint32_t camera_index, v380_stream_kind quality)
+{
+    (void)camera_index;
+    (void)quality;
+}
+
+static const v380_camera_sink g_camera_sink = {
+    .publish_frame = sink_publish_frame,
+    .publish_audio = sink_publish_audio,
+    .stream_down = sink_stream_down,
+};
+
 static bool harness_init(void)
 {
     if (g_ready) {
@@ -119,7 +155,7 @@ static bool harness_init(void)
     (void)memset(&g_cam, 0, sizeof(g_cam));
     g_cam.ptz_timer = -1;
     g_cam.ptz_stream = -1;
-    if (v380_camera_init(&g_cam, &g_cfg, 0u, false) != 0) {
+    if (v380_camera_init(&g_cam, &g_cfg, 0u, false, &g_camera_sink) != 0) {
         return false;
     }
     g_ready = true;

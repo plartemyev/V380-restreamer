@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* Structured key=value logging to stderr (PLAN.md section 15). */
+/* Structured key=value logging to stderr. */
 
 #ifndef V380_LOG_H
 #define V380_LOG_H
@@ -43,8 +43,8 @@ void v380_log(v380_log_level level, const char *component, const char *event,
 
 /* Low-level single-line sink writer. It performs no level filtering and no
  * assertions, so the assertion facility can use it without creating a
- * recursive call graph (rule 1). component, event and fields are optional;
- * it applies the same per-key rate limit as v380_log(). */
+ * recursive call graph. component, event and fields are optional;
+ * it applies the same per-key rate limit as v380_log. */
 void v380_log_emit(v380_log_level level, const char *component,
                    const char *event, const char *fields);
 

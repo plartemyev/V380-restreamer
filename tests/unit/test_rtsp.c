@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* RTSP server unit tests (PLAN.md sections 6.2, 10.4, 11, and 17). The
+/* RTSP server unit tests. The
  * server runs on a real loop on loopback against one synthetic camera
  * stream; the test supplies the dispatch the service module performs.
  * Covered: the request flow and its error answers, TCP interleaved and
@@ -79,8 +79,8 @@ void v380_service_dispatch(v380_loop_kind kind, uint32_t id, uint32_t events)
     }
 }
 
-void v380_service_stream_demand(uint32_t camera_index,
-                                v380_stream_kind quality, uint32_t demand)
+static void sink_stream_demand(uint32_t camera_index, v380_stream_kind quality,
+                               uint32_t demand)
 {
     (void)camera_index;
     (void)quality;
@@ -88,13 +88,17 @@ void v380_service_stream_demand(uint32_t camera_index,
     g_demand_calls++;
 }
 
-void v380_service_stream_touch(uint32_t camera_index,
-                               v380_stream_kind quality)
+static void sink_stream_touch(uint32_t camera_index, v380_stream_kind quality)
 {
     (void)camera_index;
     (void)quality;
     g_touch_calls++;
 }
+
+static const v380_rtsp_sink g_rtsp_sink = {
+    .stream_demand = sink_stream_demand,
+    .stream_touch = sink_stream_touch,
+};
 
 /* --- server and stream fixture -------------------------------------------- */
 
@@ -141,7 +145,7 @@ static void server_start_full(bool with_params, bool audio,
     (void)memcpy(st->h264.pps, pps, sizeof(pps));
     st->h264.pps_len = sizeof(pps);
     st->h264.profile_level_id = 0x42c00cu;
-    CHECKV(v380_rtsp_init(g_rs, g_loop, &srv, &g_cam, 1u) == 0);
+    CHECKV(v380_rtsp_init(g_rs, g_loop, &srv, &g_cam, 1u, &g_rtsp_sink) == 0);
     CHECKV(g_rs->port != 0u);
 }
 
@@ -626,7 +630,7 @@ static int tc_request(tclient *tc, const char *req)
 }
 
 /* First occurrence of text in a binary buffer, or NULL. The receive buffer
- * holds interleaved media (which may contain NUL bytes), so strstr() is not
+ * holds interleaved media (which may contain NUL bytes), so strstr is not
  * usable there. */
 static const uint8_t *find_bytes(const uint8_t *buf, size_t len,
                                  const char *text)
@@ -1283,7 +1287,7 @@ static int udp_resetup_failure_clears_track(void)
     slot = active_slot();
     CHECK(g_rs->clients[slot].track[V380_RTSP_TRACK_VIDEO].set_up);
     CHECK(getsockname(tc->rtp, (struct sockaddr *)&ca, &calen) == 0);
-    /* An address that cannot be bound makes open_udp() fail. */
+    /* An address that cannot be bound makes open_udp fail. */
     saved_bind = g_rs->bind_addr;
     CHECK(v380_net_ip_parse("192.0.2.1", 9u, &g_rs->bind_addr));
     (void)snprintf(
@@ -1405,7 +1409,7 @@ static int rtsp_digest_auth(void)
     return 0;
 }
 
-/* PLAN.md section 11.3: a DESCRIBE waits for SPS/PPS, is answered as soon
+/* SDP: a DESCRIBE waits for SPS/PPS, is answered as soon
  * as they arrive, and goes without sprop when the wait runs out. */
 static int describe_waits_for_params(void)
 {
@@ -1633,7 +1637,7 @@ static int response_while_backlogged(void)
     return 0;
 }
 
-/* PLAN.md section 10.4: a queue busy for more than two seconds loses
+/* backpressure: a queue busy for more than two seconds loses
  * non-keyframes but still gets keyframes, and a client that cannot drain
  * for ten seconds is disconnected. */
 static int backpressure(void)
@@ -1739,7 +1743,7 @@ static int liveness_and_limits(void)
                                  "OPTIONS * RTSP/1.0\r\nCSeq: %u\r\n\r\n", i);
     }
     CHECK(tc_exchange(tc, flood, used) == 200); /* answers come until then */
-    wait_active_count(0u); /* ...and then the client is dropped */
+    wait_active_count(0u); /*...and then the client is dropped */
     tc_close(tc);
     /* One address can hold at most V380_RTSP_MAX_NONPLAYING_PER_IP sessions
      * that have not reached PLAY; once they play, the larger overall per-IP
@@ -1864,7 +1868,7 @@ static int framing(void)
     return 0;
 }
 
-/* Request limits (PLAN.md section 11.5) as the receive loop applies them:
+/* Request limits as the receive loop applies them:
  * a head of exactly the limit is served and one byte more is refused,
  * and a body of the largest size is skipped in the stream. */
 static int request_limits(void)
@@ -2613,12 +2617,12 @@ static int audio_timeline(void)
     return 0;
 }
 
-/* The run's log capture (assert_log_open() below): a test that needs the
+/* The run's log capture (assert_log_open below): a test that needs the
  * log to itself hands the lines back to it afterwards. */
 static FILE *g_assert_log;
 
 /* M9: the units reach the subscribers with their capture time, not their
- * publish time (PLAN.md section 11.4). A frame the link delivers long after
+ * publish time (RTP/RTCP). A frame the link delivers long after
  * the previous one but stamped one frame later follows one frame later on the
  * timeline, audio takes the video timeline, and a camera session that went
  * down starts a new one. */

@@ -7,7 +7,7 @@ auth_services_mock_test = find_program('test_auth_services_mock.sh')
 reload_mock_test = find_program('test_reload_mock.sh')
 ipv6_mock_test = find_program('test_ipv6_mock.sh')
 
-# In-tree RTSP test client (PLAN.md section 17). It checks the RTP a
+# In-tree RTSP test client. It checks the RTP a
 # session receives and doubles as the free-port helper that lets every
 # test bind the service's listener to a private loopback port, so the
 # integration tests can run in parallel.
@@ -47,7 +47,7 @@ foreach t : [
 endforeach
 
 # M4 acceptance ("ffprobe/VLC play the mock stream") wherever the players
-# exist. They are external, optional tools (PLAN.md section 3), so CI does
+# exist. They are external, optional tools, so CI does
 # not require them; a host runs them when the binaries are found. The VLC
 # test is the only one whose client (live555) sends RTCP receiver reports
 # behind its requests on the control connection.

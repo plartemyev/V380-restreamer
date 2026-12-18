@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* RTP packetization and RTCP (PLAN.md section 11.4): H.264 and PCMA. The
+/* RTP packetization and RTCP (RTP/RTCP): H.264 and PCMA. The
  * wire conventions are documented in include/v380/rtp.h; this file is pure
  * buffer code. */
 
@@ -85,10 +85,10 @@ static int64_t sat_sub(int64_t a, int64_t b)
 
 void v380_rtp_timeline_reset(v380_rtp_timeline *tl)
 {
-    if (!V380_ASSERT(tl != NULL)) {
+    if (tl == NULL) {
         return;
     }
-    (void)memset(tl, 0, sizeof(*tl));
+    memset(tl, 0, sizeof(*tl));
 }
 
 /* Moves the anchor by shift, the difference between the publish and the
@@ -98,7 +98,7 @@ void v380_rtp_timeline_reset(v380_rtp_timeline *tl)
 static void timeline_correct(v380_rtp_timeline *tl, unsigned other,
                              int64_t shift)
 {
-    if (!V380_ASSERT(tl != NULL) || !V380_ASSERT(other <= V380_RTP_TL_AUDIO)) {
+    if (other > V380_RTP_TL_AUDIO) {
         return;
     }
     int64_t anchor = tl->anchor;
@@ -122,7 +122,7 @@ static void timeline_correct(v380_rtp_timeline *tl, unsigned other,
 static int64_t timeline_map(v380_rtp_timeline *tl, unsigned track,
                             int64_t capture_us, int64_t now)
 {
-    if (!V380_ASSERT((tl != NULL) && (track <= V380_RTP_TL_AUDIO))) {
+    if (track > V380_RTP_TL_AUDIO) {
         return now;
     }
     if (!tl->anchored) {
@@ -155,9 +155,6 @@ static int64_t timeline_map(v380_rtp_timeline *tl, unsigned track,
  * and re-anchors one that trails it for good. */
 static void timeline_window(v380_rtp_timeline *tl, int64_t *mapped, int64_t now)
 {
-    if (!V380_ASSERT((tl != NULL) && (mapped != NULL))) {
-        return;
-    }
     int64_t lead = sat_sub(*mapped, now);
     if (lead > (int64_t)V380_RTP_TL_LEAD_US) {
         /* Ahead of the publish clock: the timeline comes down to the limit.
@@ -200,9 +197,8 @@ static void timeline_window(v380_rtp_timeline *tl, int64_t *mapped, int64_t now)
 uint32_t v380_rtp_timeline_video(v380_rtp_timeline *tl, uint64_t capture_ms,
                                  uint64_t now_us)
 {
-    if (!V380_ASSERT(tl != NULL) ||
-        !V380_ASSERT(capture_ms <= ((uint64_t)INT64_MAX / 1000u)) ||
-        !V380_ASSERT(now_us <= (uint64_t)INT64_MAX)) {
+    if (tl == NULL || capture_ms > ((uint64_t)INT64_MAX / 1000u) ||
+        now_us > (uint64_t)INT64_MAX) {
         return v380_rtp_ts_from_us(now_us);
     }
     int64_t capture_us = (int64_t)(capture_ms * 1000u);
@@ -228,11 +224,10 @@ uint32_t v380_rtp_timeline_video(v380_rtp_timeline *tl, uint64_t capture_ms,
 bool v380_rtp_timeline_audio(v380_rtp_timeline *tl, uint64_t capture_ms,
                              uint64_t now_us, uint32_t packets, uint32_t *start)
 {
-    if (!V380_ASSERT((tl != NULL) && (start != NULL)) ||
-        !V380_ASSERT((packets > 0u) &&
-                     (packets <= (uint32_t)V380_AUDIO_MAX_PACKETS)) ||
-        !V380_ASSERT(capture_ms <= ((uint64_t)INT64_MAX / 1000u)) ||
-        !V380_ASSERT(now_us <= (uint64_t)INT64_MAX)) {
+    if ((tl == NULL || start == NULL) ||
+        (packets <= 0u || packets > (uint32_t)V380_AUDIO_MAX_PACKETS) ||
+        capture_ms > ((uint64_t)INT64_MAX / 1000u) ||
+        now_us > (uint64_t)INT64_MAX) {
         return false;
     }
     int64_t capture_us = (int64_t)(capture_ms * 1000u);
@@ -272,9 +267,6 @@ bool v380_rtp_timeline_audio(v380_rtp_timeline *tl, uint64_t capture_ms,
  * zeros followed by 0x01), or 0 when there is none. */
 static size_t start_code_len(const uint8_t *p, size_t len)
 {
-    if (!V380_ASSERT((p != NULL) || (len == 0u))) {
-        return 0;
-    }
     size_t zeros = 0;
     while ((zeros < len) && (p[zeros] == 0u)) {
         zeros++;
@@ -288,9 +280,6 @@ static size_t start_code_len(const uint8_t *p, size_t len)
 /* Offset of the next 00 00 01 from the buffer start, or len. */
 static size_t find_start_code(const uint8_t *p, size_t len)
 {
-    if (!V380_ASSERT((p != NULL) || (len == 0u))) {
-        return len; /* nothing to scan: no next unit */
-    }
     for (size_t i = 0; (i + 3u) <= len; i++) {
         if ((p[i] == 0u) && (p[i + 1u] == 0u) && (p[i + 2u] == 1u)) {
             return i;
@@ -304,8 +293,7 @@ static size_t find_start_code(const uint8_t *p, size_t len)
  * (or len), so every call advances by at least the start code length. */
 static bool next_nal(const uint8_t *au, size_t len, size_t *pos, v380_nal *nal)
 {
-    if (!V380_ASSERT(au != NULL) || !V380_ASSERT(pos != NULL) ||
-        !V380_ASSERT(nal != NULL) || !V380_ASSERT(*pos < len)) {
+    if (*pos >= len) {
         return false;
     }
     size_t sc = start_code_len(au + *pos, len - *pos);
@@ -329,20 +317,17 @@ static bool next_nal(const uint8_t *au, size_t len, size_t *pos, v380_nal *nal)
 /* Interleaved bytes of one NAL unit. */
 static bool nal_bytes(size_t nal_len, size_t *out)
 {
-    if (!V380_ASSERT(out != NULL) || !V380_ASSERT(nal_len > 0u)) {
+    if (nal_len <= 0u) {
         return false;
     }
-    const size_t fixed =
-        (size_t)V380_RTP_INTERLEAVED_HEADER + (size_t)V380_RTP_HEADER_LEN;
-    if (nal_len <= (size_t)V380_RTP_NAL_SINGLE_MAX) {
+    const size_t fixed = V380_RTP_INTERLEAVED_HEADER + V380_RTP_HEADER_LEN;
+    if (nal_len <= V380_RTP_NAL_SINGLE_MAX) {
         return v380_util_size_add(fixed, nal_len, out);
     }
     /* The NAL header byte travels in the FU headers, not in the payload. */
     size_t payload = nal_len - 1u;
-    size_t fragments = ((payload - 1u) / (size_t)V380_RTP_FU_CHUNK) + 1u;
-    if (!V380_ASSERT(
-            fragments <=
-            ((size_t)V380_FRAME_MAX_SIZE / (size_t)V380_RTP_FU_CHUNK + 2u))) {
+    size_t fragments = ((payload - 1u) / V380_RTP_FU_CHUNK) + 1u;
+    if (fragments > (V380_FRAME_MAX_SIZE / V380_RTP_FU_CHUNK + 2u)) {
         return false;
     }
     return v380_util_size_add(payload, fragments * (fixed + 2u), out);
@@ -350,14 +335,13 @@ static bool nal_bytes(size_t nal_len, size_t *out)
 
 bool v380_rtp_au_bytes(const uint8_t *au, size_t len, size_t *out)
 {
-    if (!V380_ASSERT((au != NULL) || (len == 0u)) ||
-        !V380_ASSERT(out != NULL)) {
+    if ((au == NULL && len != 0u) || out == NULL) {
         return false;
     }
     size_t total = 0;
     size_t pos = 0;
     for (uint32_t n = 0; pos < len; n++) {
-        if (!V380_ASSERT(n < (uint32_t)V380_H264_MAX_NALS)) {
+        if (n >= (uint32_t)V380_H264_MAX_NALS) {
             return false;
         }
         v380_nal nal;
@@ -381,11 +365,8 @@ bool v380_rtp_params_bytes(size_t sps_len, size_t pps_len, size_t *out)
 {
     size_t sps_bytes = 0;
     size_t pps_bytes = 0;
-    if (!V380_ASSERT(out != NULL) ||
-        !V380_ASSERT((sps_len > 0u) &&
-                     (sps_len <= (size_t)V380_RTP_NAL_SINGLE_MAX)) ||
-        !V380_ASSERT((pps_len > 0u) &&
-                     (pps_len <= (size_t)V380_RTP_NAL_SINGLE_MAX))) {
+    if (out == NULL || (sps_len <= 0u || sps_len > V380_RTP_NAL_SINGLE_MAX) ||
+        (pps_len <= 0u || pps_len > V380_RTP_NAL_SINGLE_MAX)) {
         return false;
     }
     if (!nal_bytes(sps_len, &sps_bytes) || !nal_bytes(pps_len, &pps_bytes)) {
@@ -399,17 +380,14 @@ bool v380_rtp_params_bytes(size_t sps_len, size_t pps_len, size_t *out)
 static bool put_frame(v380_rtp_buf *b, uint8_t channel, const uint8_t *head,
                       size_t head_len, const uint8_t *body, size_t body_len)
 {
-    if (!V380_ASSERT(b != NULL) || !V380_ASSERT(b->buf != NULL) ||
-        !V380_ASSERT(b->len <= b->cap) ||
-        !V380_ASSERT((head != NULL) || (head_len == 0u)) ||
-        !V380_ASSERT((body != NULL) || (body_len == 0u))) {
+    if (b->buf == NULL || b->len > b->cap) {
         return false;
     }
     size_t packet_len = 0;
     size_t total = 0;
     if (!v380_util_size_add(head_len, body_len, &packet_len) ||
         !v380_util_size_add(V380_RTP_INTERLEAVED_HEADER, packet_len, &total) ||
-        !V380_ASSERT(packet_len <= (size_t)UINT16_MAX)) {
+        packet_len > (size_t)UINT16_MAX) {
         return false;
     }
     if (total > (b->cap - b->len)) {
@@ -419,10 +397,9 @@ static bool put_frame(v380_rtp_buf *b, uint8_t channel, const uint8_t *head,
     p[0] = V380_RTP_MAGIC;
     p[1] = channel;
     put_u16(p + 2u, (uint16_t)packet_len);
-    (void)memcpy(p + V380_RTP_INTERLEAVED_HEADER, head, head_len);
+    memcpy(p + V380_RTP_INTERLEAVED_HEADER, head, head_len);
     if (body_len > 0u) {
-        (void)memcpy(p + V380_RTP_INTERLEAVED_HEADER + head_len, body,
-                     body_len);
+        memcpy(p + V380_RTP_INTERLEAVED_HEADER + head_len, body, body_len);
     }
     b->len += total;
     return true;
@@ -431,9 +408,6 @@ static bool put_frame(v380_rtp_buf *b, uint8_t channel, const uint8_t *head,
 static void rtp_header(uint8_t *h, const v380_rtp_stream *s, bool marker,
                        uint8_t pt)
 {
-    if (!V380_ASSERT((h != NULL) && (s != NULL))) {
-        return;
-    }
     h[0] = (uint8_t)(2u << 6u); /* V=2, P=0, X=0, CC=0 */
     h[1] = (uint8_t)((marker ? V380_RTP_MARKER : 0u) | pt);
     put_u16(h + 2u, v380_rtp_seq16(s->seq));
@@ -444,10 +418,8 @@ static void rtp_header(uint8_t *h, const v380_rtp_stream *s, bool marker,
 bool v380_rtp_put_single(v380_rtp_buf *out, v380_rtp_stream *s,
                          const uint8_t *nal, size_t nal_len, bool marker)
 {
-    if (!V380_ASSERT(out != NULL) || !V380_ASSERT(s != NULL) ||
-        !V380_ASSERT(nal != NULL) ||
-        !V380_ASSERT((nal_len > 0u) &&
-                     (nal_len <= (size_t)V380_RTP_NAL_SINGLE_MAX))) {
+    if (out == NULL || s == NULL || nal == NULL ||
+        (nal_len <= 0u || nal_len > V380_RTP_NAL_SINGLE_MAX)) {
         return false;
     }
     uint8_t h[V380_RTP_HEADER_LEN];
@@ -462,8 +434,8 @@ bool v380_rtp_put_single(v380_rtp_buf *out, v380_rtp_stream *s,
 bool v380_rtp_put_pcma(v380_rtp_buf *out, v380_rtp_stream *s,
                        const uint8_t *pcm, size_t len)
 {
-    if (!V380_ASSERT((out != NULL) && (s != NULL) && (pcm != NULL)) ||
-        !V380_ASSERT(len == (size_t)V380_AUDIO_PACKET_BYTES)) {
+    if ((out == NULL || s == NULL || pcm == NULL) ||
+        len != V380_AUDIO_PACKET_BYTES) {
         return false;
     }
     uint8_t h[V380_RTP_HEADER_LEN];
@@ -477,11 +449,11 @@ bool v380_rtp_put_pcma(v380_rtp_buf *out, v380_rtp_stream *s,
 
 void v380_rtp_enc_init(v380_rtp_enc *enc, const uint8_t *au, size_t len)
 {
-    if (!V380_ASSERT(enc != NULL)) {
+    if (enc == NULL) {
         return;
     }
-    (void)memset(enc, 0, sizeof(*enc));
-    if (!V380_ASSERT((au != NULL) || (len == 0u))) {
+    memset(enc, 0, sizeof(*enc));
+    if (au == NULL && len != 0u) {
         return;
     }
     enc->au = au;
@@ -491,9 +463,6 @@ void v380_rtp_enc_init(v380_rtp_enc *enc, const uint8_t *au, size_t len)
 /* Moves to the next NAL unit that has payload. */
 static v380_rtp_step enc_advance(v380_rtp_enc *enc)
 {
-    if (!V380_ASSERT(enc != NULL)) {
-        return V380_RTP_STEP_BAD;
-    }
     while (enc->pos < enc->len) {
         v380_nal nal;
         if (!next_nal(enc->au, enc->len, &enc->pos, &nal)) {
@@ -518,16 +487,14 @@ static v380_rtp_step enc_advance(v380_rtp_enc *enc)
 static v380_rtp_step enc_fragment(v380_rtp_enc *enc, v380_rtp_buf *out,
                                   v380_rtp_stream *s)
 {
-    if (!V380_ASSERT((enc != NULL) && (out != NULL) && (s != NULL)) ||
-        !V380_ASSERT(enc->nal_len > (size_t)V380_RTP_NAL_SINGLE_MAX) ||
-        !V380_ASSERT((enc->nal != NULL) &&
-                     (enc->nal_off < enc->nal_len - 1u))) {
+    if (enc->nal_len <= V380_RTP_NAL_SINGLE_MAX ||
+        (enc->nal == NULL || enc->nal_off >= enc->nal_len - 1u)) {
         return V380_RTP_STEP_BAD;
     }
     size_t payload = enc->nal_len - 1u;
     size_t n = payload - enc->nal_off;
-    if (n > (size_t)V380_RTP_FU_CHUNK) {
-        n = (size_t)V380_RTP_FU_CHUNK;
+    if (n > V380_RTP_FU_CHUNK) {
+        n = V380_RTP_FU_CHUNK;
     }
     bool first = (enc->nal_off == 0u);
     bool last = ((enc->nal_off + n) == payload);
@@ -552,10 +519,10 @@ static bool enc_exhausted(const v380_rtp_enc *enc)
 {
     /* Before the first unit, and after the last one, there is nothing
      * left to emit: step to the next unit (which may not exist). */
-    if (!V380_ASSERT(enc != NULL) || (enc->nal_len == enc->nal_off)) {
+    if (enc->nal_len == enc->nal_off) {
         return true;
     }
-    size_t payload = (enc->nal_len <= (size_t)V380_RTP_NAL_SINGLE_MAX)
+    size_t payload = (enc->nal_len <= V380_RTP_NAL_SINGLE_MAX)
                          ? enc->nal_len
                          : enc->nal_len - 1u;
     return enc->nal_off == payload;
@@ -564,9 +531,8 @@ static bool enc_exhausted(const v380_rtp_enc *enc)
 v380_rtp_step v380_rtp_next(v380_rtp_enc *enc, v380_rtp_buf *out,
                             v380_rtp_stream *s)
 {
-    if (!V380_ASSERT(enc != NULL) || !V380_ASSERT(out != NULL) ||
-        !V380_ASSERT(s != NULL) ||
-        !V380_ASSERT((enc->au != NULL) || (enc->len == 0u))) {
+    if (enc == NULL || out == NULL || s == NULL ||
+        (enc->au == NULL && enc->len != 0u)) {
         return V380_RTP_STEP_BAD;
     }
     if (enc_exhausted(enc)) {
@@ -575,7 +541,7 @@ v380_rtp_step v380_rtp_next(v380_rtp_enc *enc, v380_rtp_buf *out,
             return st;
         }
     }
-    if (enc->nal_len > (size_t)V380_RTP_NAL_SINGLE_MAX) {
+    if (enc->nal_len > V380_RTP_NAL_SINGLE_MAX) {
         return enc_fragment(enc, out, s);
     }
     if (!v380_rtp_put_single(out, s, enc->nal, enc->nal_len, enc->nal_last)) {
@@ -589,7 +555,7 @@ bool v380_rtp_rtcp_sr(v380_rtp_buf *out, uint32_t ssrc, uint8_t channel,
                       uint64_t ntp_ms, uint32_t rtp_ts, uint32_t packets,
                       uint32_t octets)
 {
-    if (!V380_ASSERT(out != NULL)) {
+    if (out == NULL) {
         return false;
     }
     uint8_t pkt[V380_RTCP_SR_BYTES];
@@ -607,7 +573,7 @@ bool v380_rtp_rtcp_sr(v380_rtp_buf *out, uint32_t ssrc, uint8_t channel,
 
 bool v380_rtp_rtcp_bye(v380_rtp_buf *out, uint32_t ssrc, uint8_t channel)
 {
-    if (!V380_ASSERT(out != NULL)) {
+    if (out == NULL) {
         return false;
     }
     uint8_t pkt[V380_RTCP_BYE_BYTES];

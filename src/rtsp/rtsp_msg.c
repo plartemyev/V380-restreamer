@@ -3,7 +3,7 @@
 /* RTSP text parsing (RFC 2326): the request line, the headers this
  * server needs (CSeq, Session, Transport, Content-Length), and the stream
  * URL shape. Pure functions over caller buffers; no I/O. Every scan is
- * bounded by the buffer length and an explicit cap (rule 2). */
+ * bounded by the buffer length and an explicit cap. */
 
 #include "v380/rtsp.h"
 
@@ -32,7 +32,7 @@ static const struct {
 /* Offset of the next CRLF at or after pos, or V380_RTSP_NPOS. */
 static size_t find_crlf(const char *s, size_t len, size_t pos)
 {
-    if (!V380_ASSERT((s != NULL) || (len == 0u)) || !V380_ASSERT(pos <= len)) {
+    if (pos > len) {
         return V380_RTSP_NPOS;
     }
     for (size_t i = pos; (i + 1u) < len; i++) {
@@ -60,7 +60,7 @@ static bool is_tchar(char c)
 
 static v380_rtsp_span span_trim(v380_rtsp_span in)
 {
-    if (!V380_ASSERT((in.s != NULL) || (in.n == 0u))) {
+    if (in.s == NULL && in.n != 0u) {
         in.s = NULL;
         in.n = 0u;
     }
@@ -77,8 +77,7 @@ static v380_rtsp_span span_trim(v380_rtsp_span in)
 static bool span_is(v380_rtsp_span s, const char *text)
 {
     /* An empty span carries a null pointer, which memcmp never sees. */
-    if (!V380_ASSERT(text != NULL) ||
-        !V380_ASSERT((s.n == 0u) || (s.s != NULL))) {
+    if (s.n != 0u && s.s == NULL) {
         return false;
     }
     return (s.n == strlen(text)) && (memcmp(s.s, text, s.n) == 0);
@@ -91,8 +90,7 @@ static char lower(char c)
 
 static bool span_icase(v380_rtsp_span s, const char *text)
 {
-    if (!V380_ASSERT(text != NULL) ||
-        !V380_ASSERT((s.n == 0u) || (s.s != NULL))) {
+    if (s.n != 0u && s.s == NULL) {
         return false;
     }
     if (s.n != strlen(text)) {
@@ -109,8 +107,7 @@ static bool span_icase(v380_rtsp_span s, const char *text)
 /* Unsigned decimal token, at most ten digits and at most max. */
 static bool parse_number(v380_rtsp_span s, uint32_t max, uint32_t *out)
 {
-    if (!V380_ASSERT(out != NULL) ||
-        !V380_ASSERT((s.n == 0u) || (s.s != NULL))) {
+    if (s.n != 0u && s.s == NULL) {
         return false;
     }
     if ((s.n == 0u) || (s.n > V380_RTSP_MAX_NUMBER_DIGITS)) {
@@ -135,8 +132,7 @@ static bool parse_number(v380_rtsp_span s, uint32_t max, uint32_t *out)
 static bool parse_port_pair(v380_rtsp_span s, uint32_t max, uint32_t *lo,
                             uint32_t *hi)
 {
-    if (!V380_ASSERT((lo != NULL) && (hi != NULL)) ||
-        !V380_ASSERT((s.n == 0u) || (s.s != NULL))) {
+    if (s.n != 0u && s.s == NULL) {
         return false;
     }
     size_t dash = 0;
@@ -171,8 +167,7 @@ typedef struct {
 /* One "name[=value]" parameter of a transport alternative. */
 static void parse_transport_param(v380_rtsp_span tok, transport_params *p)
 {
-    if (!V380_ASSERT(p != NULL) ||
-        !V380_ASSERT((tok.n == 0u) || (tok.s != NULL))) {
+    if (tok.n != 0u && tok.s == NULL) {
         return; /* nothing to record */
     }
     size_t eq = 0;
@@ -200,12 +195,11 @@ static void parse_transport_param(v380_rtsp_span tok, transport_params *p)
 static void parse_transport_item(v380_rtsp_span item,
                                  v380_rtsp_transport_req *sel)
 {
-    if (!V380_ASSERT(sel != NULL) ||
-        !V380_ASSERT((item.n == 0u) || (item.s != NULL))) {
+    if (item.n != 0u && item.s == NULL) {
         return; /* an empty alternative offers nothing */
     }
     transport_params p;
-    (void)memset(&p, 0, sizeof(p));
+    memset(&p, 0, sizeof(p));
     v380_rtsp_span id = {NULL, 0};
     size_t pos = 0;
     while (pos < item.n) {
@@ -239,8 +233,7 @@ static void parse_transport_item(v380_rtsp_span item,
 static void parse_transport_list(v380_rtsp_span list,
                                  v380_rtsp_transport_req *sel)
 {
-    if (!V380_ASSERT(sel != NULL) ||
-        !V380_ASSERT((list.n == 0u) || (list.s != NULL))) {
+    if (list.n != 0u && list.s == NULL) {
         return;
     }
     size_t pos = 0;
@@ -266,8 +259,7 @@ static void parse_transport_list(v380_rtsp_span list,
  * ("<id>;timeout=..."): only the identifier token is kept. */
 static bool parse_session(v380_rtsp_span value, v380_rtsp_span *out)
 {
-    if (!V380_ASSERT(out != NULL) ||
-        !V380_ASSERT((value.n == 0u) || (value.s != NULL))) {
+    if (value.n != 0u && value.s == NULL) {
         return false;
     }
     size_t semi = 0;
@@ -286,10 +278,6 @@ static bool parse_session(v380_rtsp_span value, v380_rtsp_span *out)
  * headers that are used are rejected. */
 static bool parse_header(const char *line, size_t len, v380_rtsp_request *out)
 {
-    if (!V380_ASSERT(out != NULL) ||
-        !V380_ASSERT((line != NULL) || (len == 0u))) {
-        return false;
-    }
     size_t colon = 0;
     while ((colon < len) && (line[colon] != ':')) {
         colon++;
@@ -309,7 +297,7 @@ static bool parse_header(const char *line, size_t len, v380_rtsp_request *out)
         }
         out->has_cseq = true;
     } else if (span_icase(name, "session")) {
-        if ((out->session.n != 0u) || !parse_session(value, &out->session)) {
+        if (out->session.n != 0u || !parse_session(value, &out->session)) {
             return false;
         }
     } else if (span_icase(name, "transport")) {
@@ -327,7 +315,7 @@ static bool parse_header(const char *line, size_t len, v380_rtsp_request *out)
             return false;
         }
         if (value.n > 0u) {
-            (void)memcpy(out->authorization, value.s, value.n);
+            memcpy(out->authorization, value.s, value.n);
         }
         out->authorization[value.n] = '\0';
         out->has_authorization = true;
@@ -339,10 +327,6 @@ static bool parse_header(const char *line, size_t len, v380_rtsp_request *out)
 static bool parse_request_line(const char *line, size_t len,
                                v380_rtsp_request *out)
 {
-    if (!V380_ASSERT(out != NULL) ||
-        !V380_ASSERT((line != NULL) || (len == 0u))) {
-        return false;
-    }
     size_t method_len = 0;
     while ((method_len < len) && (line[method_len] != ' ')) {
         if (!is_tchar(line[method_len])) {
@@ -380,8 +364,7 @@ static bool parse_request_line(const char *line, size_t len,
  * does, so this is garbage and not an unfinished request. */
 static bool has_nul(const char *head, size_t pos, size_t end)
 {
-    if (!V380_ASSERT((head != NULL) || (end == 0u)) ||
-        !V380_ASSERT(pos <= end)) {
+    if (pos > end) {
         return true; /* a range that cannot be read is not request text */
     }
     return memchr(head + pos, '\0', end - pos) != NULL;
@@ -390,11 +373,10 @@ static bool has_nul(const char *head, size_t pos, size_t end)
 v380_rtsp_req_err v380_rtsp_parse_request(const char *head, size_t len,
                                           size_t cap, v380_rtsp_request *out)
 {
-    if (!V380_ASSERT((head != NULL) || (len == 0u)) ||
-        !V380_ASSERT(out != NULL) || !V380_ASSERT(cap > 0u)) {
+    if ((head == NULL && len != 0u) || out == NULL || cap <= 0u) {
         return V380_RTSP_REQ_BAD;
     }
-    (void)memset(out, 0, sizeof(*out));
+    memset(out, 0, sizeof(*out));
     if (len == 0u) {
         return V380_RTSP_REQ_PARTIAL;
     }
@@ -437,7 +419,7 @@ v380_rtsp_req_err v380_rtsp_parse_request(const char *head, size_t len,
  * plain host[:port] characters. */
 static bool authority_plain(v380_rtsp_span a)
 {
-    if (!V380_ASSERT((a.n == 0u) || (a.s != NULL))) {
+    if (a.n != 0u && a.s == NULL) {
         return false; /* nothing valid to echo */
     }
     for (size_t i = 0; i < a.n; i++) {
@@ -459,7 +441,7 @@ static bool parse_stream_path(v380_rtsp_span url, size_t pos,
 {
     /* A position past the target ("/cam/") names no stream: input-derived,
      * so it is a normal rejection, not an assertion. */
-    if (!V380_ASSERT((out != NULL) && (url.s != NULL)) || (pos >= url.n)) {
+    if (url.s == NULL || pos >= url.n) {
         return false;
     }
     size_t end = pos;
@@ -520,11 +502,10 @@ static bool parse_stream_path(v380_rtsp_span url, size_t pos,
 
 bool v380_rtsp_parse_url(v380_rtsp_span url, v380_rtsp_url *out)
 {
-    if (!V380_ASSERT((url.s != NULL) || (url.n == 0u)) ||
-        !V380_ASSERT(out != NULL)) {
+    if ((url.s == NULL && url.n != 0u) || out == NULL) {
         return false;
     }
-    (void)memset(out, 0, sizeof(*out));
+    memset(out, 0, sizeof(*out));
     size_t pos = 0;
     const char scheme[] = "rtsp://";
     if ((url.n >= sizeof(scheme) - 1u) &&

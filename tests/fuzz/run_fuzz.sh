@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 #
 # Runs a libFuzzer harness against a private copy of its seed corpus
-# (PLAN.md sections 16 and 17). FUZZ_SECONDS bounds the run; CI raises it.
+#. FUZZ_SECONDS bounds the run; CI raises it.
 # The harnesses run in parallel under Meson, so each one gets a work
 # directory of its own. args: <fuzz binary> <corpus dir>
 

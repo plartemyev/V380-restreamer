@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* libFuzzer harness for the camera handshake response parsers (PLAN.md
- * sections 3, 4, 5, 16, and 17): cmd 1168 (256 bytes), cmd 477 (16 bytes)
- * and cmd 401 (32 bytes, optional 6-byte zero ack). The input is split into
- * fixed offsets so mutations can reach all three parsers independently. All
- * inputs are synthetic; no real camera data is committed. Harness code is
- * exempt from the Power-of-Ten service rules. */
+/* libFuzzer harness for the camera handshake response parsers (* sections 3, 4,
+ * 5, 16, and 17): cmd 1168 (256 bytes), cmd 477 (16 bytes) and cmd 401 (32
+ * bytes, optional 6-byte zero ack). The input is split into fixed offsets so
+ * mutations can reach all three parsers independently. All inputs are
+ * synthetic; no real camera data is committed. Harness code is exempt from the
+ * Power-of-Ten service rules. */
 
 #include "v380/auth.h"
 #include "v380/media_login.h"

@@ -1,10 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* Shared low-level helpers (PLAN.md sections 5.2 and 7): checked length
- * arithmetic and base64. The backend selection below is the single
- * reviewed conditional-compilation directive of the service (section
- * 16.1 rule 8): C23 <stdckdint.h> where the toolchain provides it, the
- * equivalent compiler builtins otherwise. */
+/* Shared low-level helpers: checked length arithmetic and base64. The
+ * backend selection below is the single reviewed conditional-compilation
+ * directive of the service: C23 <stdckdint.h> where the toolchain provides
+ * it, the equivalent compiler builtins otherwise. */
 
 #ifndef V380_UTIL_H
 #define V380_UTIL_H
@@ -22,7 +21,7 @@
  * must not be read). */
 static inline bool v380_util_size_add(size_t a, size_t b, size_t *out)
 {
-    if (!V380_ASSERT(out != NULL)) {
+    if (out == NULL) {
         return false;
     }
     return !ckd_add(out, a, b);
@@ -32,7 +31,7 @@ static inline bool v380_util_size_add(size_t a, size_t b, size_t *out)
 /* Compiler-builtin backend for toolchains without <stdckdint.h>. */
 static inline bool v380_util_size_add(size_t a, size_t b, size_t *out)
 {
-    if (!V380_ASSERT(out != NULL)) {
+    if (out == NULL) {
         return false;
     }
     return !__builtin_add_overflow(a, b, out);

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* Unit tests for the bounded iterative XML tokenizer (PLAN.md 12.2, 17). */
+/* Unit tests for the bounded iterative XML tokenizer (12.2, 17). */
 
 #include "test_util.h"
 #include "v380/xml.h"

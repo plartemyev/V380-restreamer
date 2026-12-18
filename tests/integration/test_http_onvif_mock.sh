@@ -4,7 +4,7 @@
 # Integration test: M7 HTTP health/readyz/metrics, ONVIF Device/Media/PTZ,
 # audio-configuration consistency with SDP, capability-gated PTZ, 16-byte
 # wire PTZ delivery to the mock camera, auto-stop, rate limit, and XML
-# security rejection (PLAN.md sections 12, 17, 19).
+# security rejection.
 # args: <service binary> <mock camera binary> <rtsp probe binary>
 
 set -eu

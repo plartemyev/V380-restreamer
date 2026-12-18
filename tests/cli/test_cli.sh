@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 #
-# CLI acceptance checks (PLAN.md section 17): exit codes, option parsing and
+# CLI acceptance checks: exit codes, option parsing and
 # --check output. Runs in the Meson test workdir; all scratch files live in a
 # local cli-work directory.
 

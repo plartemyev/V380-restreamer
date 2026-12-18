@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* Session description of one camera stream (PLAN.md section 11.3;
+/* Session description of one camera stream (SDP;
  * RFC 8866): an H.264 video track with a dynamic payload type, the cached
  * SPS/PPS as sprop-parameter-sets, the track control URL, and, when the
  * stream offers audio (M5), a PCMA track behind it. */

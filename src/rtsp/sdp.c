@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* Session description of one camera stream (PLAN.md section 11.3). */
+/* Session description of one camera stream (SDP). */
 
 #include "v380/sdp.h"
 
@@ -10,24 +10,19 @@
 #include <stdio.h>
 #include <string.h>
 
-/* "a=fmtp:96 ..." line: the prefix, two base64 parameter sets, CRLF. */
+/* "a=fmtp:96..." line: the prefix, two base64 parameter sets, CRLF. */
 #define V380_SDP_FMTP_MAX 384u
 #define V380_SDP_SPS64_MAX 192u
 #define V380_SDP_PPS64_MAX 96u
 
 /* Builds the a=fmtp line; parameter sets appear only when the cache
- * holds both of them (PLAN.md section 11.3). */
+ * holds both of them (SDP). */
 static bool build_fmtp(const v380_h264_cache *cache, char *out, size_t cap,
                        size_t *out_len)
 {
-    if (!V380_ASSERT(out != NULL) || !V380_ASSERT(out_len != NULL)) {
-        return false;
-    }
     bool have = (cache != NULL) && cache->valid;
-    if (have && !V380_ASSERT((cache->sps_len > 0u) &&
-                             (cache->sps_len <= V380_H264_SPS_MAX) &&
-                             (cache->pps_len > 0u) &&
-                             (cache->pps_len <= V380_H264_PPS_MAX))) {
+    if (have && (cache->sps_len <= 0u || cache->sps_len > V380_H264_SPS_MAX ||
+                 cache->pps_len <= 0u || cache->pps_len > V380_H264_PPS_MAX)) {
         return false;
     }
     char sps64[V380_SDP_SPS64_MAX];
@@ -51,14 +46,14 @@ static bool build_fmtp(const v380_h264_cache *cache, char *out, size_t cap,
         n = snprintf(out, cap, "a=fmtp:%u packetization-mode=1\r\n",
                      V380_RTP_PT_H264);
     }
-    if (!V380_ASSERT((n >= 0) && ((size_t)n < cap))) {
+    if (n < 0 || (size_t)n >= cap) {
         return false;
     }
     *out_len = (size_t)n;
     return true;
 }
 
-/* The audio track (PLAN.md section 11.3): payload type 8, G.711 A-law,
+/* The audio track (SDP): payload type 8, G.711 A-law,
  * 8 kHz mono, in 20 ms packets. */
 static const char v380_sdp_audio[] =
     "m=audio 0 RTP/AVP 8\r\n"
@@ -69,12 +64,10 @@ static const char v380_sdp_audio[] =
 bool v380_sdp_build(const v380_sdp_input *in, char *out, size_t cap,
                     size_t *out_len)
 {
-    if (!V380_ASSERT(in != NULL) || !V380_ASSERT(out != NULL) ||
-        !V380_ASSERT(out_len != NULL) || !V380_ASSERT(cap > 0u) ||
-        !V380_ASSERT(in->name != NULL) || !V380_ASSERT(in->address != NULL) ||
-        !V380_ASSERT(strlen(in->name) <= V380_CONFIG_NAME_MAX) ||
-        !V380_ASSERT((in->quality == V380_STREAM_SD) ||
-                     (in->quality == V380_STREAM_HD))) {
+    if (in == NULL || out == NULL || out_len == NULL || cap <= 0u ||
+        in->name == NULL || in->address == NULL ||
+        strlen(in->name) > V380_CONFIG_NAME_MAX ||
+        (in->quality != V380_STREAM_SD && in->quality != V380_STREAM_HD)) {
         return false;
     }
     char fmtp[V380_SDP_FMTP_MAX];
@@ -100,7 +93,7 @@ bool v380_sdp_build(const v380_sdp_input *in, char *out, size_t cap,
                  family, in->address, in->name, v380_stream_name(in->quality),
                  family, in->address, V380_RTP_PT_H264, V380_RTP_PT_H264,
                  (int)fmtp_len, fmtp, in->audio ? v380_sdp_audio : "");
-    if (!V380_ASSERT((n >= 0) && ((size_t)n < cap))) {
+    if (n < 0 || (size_t)n >= cap) {
         return false;
     }
     *out_len = (size_t)n;

@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* Event loop implementation (PLAN.md sections 5.2, 7, 16.1): level-level
+/* Event loop implementation: level-triggered
  * epoll, signalfd shutdown, fixed-capacity watcher table, iterative timer
  * min-heap with generation handles. All storage lives in the single
- * startup-time allocation (rule 3); every drain loop carries an explicit
- * cap (rule 2); dispatch uses no function pointers (rule 9). */
+ * startup-time allocation; every drain loop carries an explicit
+ * cap; dispatch uses no function pointers (no function pointers). */
 
 #include "v380/loop.h"
 
@@ -74,12 +74,9 @@ static int64_t v380_loop_now_ms(void)
 }
 
 /* Builds the tracked-signal mask once; every call site checks the result, so
- * no sigemptyset()/sigaddset() return value is discarded (rule 7). */
+ * no sigemptyset/sigaddset return value is discarded (error handling). */
 static bool v380_loop_build_mask(sigset_t *mask)
 {
-    if (!V380_ASSERT(mask != NULL)) {
-        return false;
-    }
     if (sigemptyset(mask) != 0) {
         return false;
     }
@@ -88,7 +85,7 @@ static bool v380_loop_build_mask(sigset_t *mask)
             return false;
         }
     }
-    if (!V380_ASSERT(sigismember(mask, SIGTERM) == 1)) {
+    if (sigismember(mask, SIGTERM) != 1) {
         return false;
     }
     return true;
@@ -96,9 +93,6 @@ static bool v380_loop_build_mask(sigset_t *mask)
 
 static bool v380_loop_block(const sigset_t *mask, sigset_t *old)
 {
-    if (!V380_ASSERT(mask != NULL) || !V380_ASSERT(old != NULL)) {
-        return false;
-    }
     return pthread_sigmask(SIG_BLOCK, mask, old) == 0;
 }
 
@@ -107,9 +101,6 @@ static bool v380_loop_block(const sigset_t *mask, sigset_t *old)
  * so a shutdown signal cannot terminate the process mid-teardown. */
 static void v380_loop_restore_mask(v380_loop *l)
 {
-    if (!V380_ASSERT(l != NULL)) {
-        return;
-    }
     if (l->mask_saved) {
         if (pthread_sigmask(SIG_SETMASK, &l->saved_mask, NULL) != 0) {
             return; /* teardown path: no recovery and no safe log target */
@@ -119,7 +110,7 @@ static void v380_loop_restore_mask(v380_loop *l)
 }
 
 /* Drains at most a bounded number of queued signal records per wake so the
- * loop stays statically bounded (rule 2); leftovers are picked up next time
+ * loop stays statically bounded; leftovers are picked up next time
  * the signalfd becomes readable. The loop stops on every tracked signal:
  * SIGHUP returns to main for an in-process reload, termination signals end
  * the service. A termination signal in the same burst wins over SIGHUP, so
@@ -127,7 +118,7 @@ static void v380_loop_restore_mask(v380_loop *l)
  * kept as the reason. */
 static void v380_loop_drain_signals(v380_loop *l)
 {
-    if (!V380_ASSERT(l != NULL) || !V380_ASSERT(l->sigfd >= 0)) {
+    if (l->sigfd < 0) {
         return;
     }
     for (int i = 0; i < V380_LOOP_MAX_SIGNAL_DRAIN; i++) {
@@ -143,7 +134,7 @@ static void v380_loop_drain_signals(v380_loop *l)
                 l->stop = true;
             }
         } else {
-            if (!l->stop || (l->last_signal == SIGHUP)) {
+            if (!l->stop || l->last_signal == SIGHUP) {
                 l->last_signal = signo;
             }
             l->stop = true;
@@ -157,7 +148,7 @@ static void v380_loop_drain_signals(v380_loop *l)
  * signalfd uses the reserved cookie 0. */
 static uint64_t encode_watch(uint32_t gen, size_t slot)
 {
-    if (!V380_ASSERT(slot < V380_LOOP_MAX_WATCHERS)) {
+    if (slot >= V380_LOOP_MAX_WATCHERS) {
         return 0;
     }
     return ((uint64_t)gen << 32u) | (uint64_t)(slot + 1u);
@@ -165,9 +156,6 @@ static uint64_t encode_watch(uint32_t gen, size_t slot)
 
 static bool decode_watch(uint64_t data, uint32_t *gen, size_t *slot)
 {
-    if (!V380_ASSERT(gen != NULL) || !V380_ASSERT(slot != NULL)) {
-        return false;
-    }
     if (data == 0) {
         return false; /* reserved signalfd cookie */
     }
@@ -217,8 +205,7 @@ static uint32_t epoll_to_interest(uint32_t events)
 int v380_loop_watch(v380_loop *loop, int fd, v380_loop_kind kind, uint32_t id,
                     uint32_t events)
 {
-    if (!V380_ASSERT(loop != NULL) || !V380_ASSERT(loop->epfd >= 0) ||
-        !V380_ASSERT(fd >= 0)) {
+    if (loop == NULL || loop->epfd < 0 || fd < 0) {
         return -EINVAL;
     }
     size_t slot = V380_LOOP_MAX_WATCHERS;
@@ -233,7 +220,7 @@ int v380_loop_watch(v380_loop *loop, int fd, v380_loop_kind kind, uint32_t id,
     }
     watcher_rec *w = &loop->watchers[slot];
     struct epoll_event ev;
-    (void)memset(&ev, 0, sizeof(ev));
+    memset(&ev, 0, sizeof(ev));
     ev.events = interest_to_epoll(events);
     ev.data.u64 = encode_watch(w->gen, slot);
     if (epoll_ctl(loop->epfd, EPOLL_CTL_ADD, fd, &ev) != 0) {
@@ -248,18 +235,18 @@ int v380_loop_watch(v380_loop *loop, int fd, v380_loop_kind kind, uint32_t id,
 
 int v380_loop_watch_set(v380_loop *loop, int slot, uint32_t events)
 {
-    if (!V380_ASSERT(loop != NULL) || !V380_ASSERT(loop->epfd >= 0)) {
+    if (loop == NULL || loop->epfd < 0) {
         return -EINVAL;
     }
-    if (!V380_ASSERT((slot >= 0) && ((size_t)slot < V380_LOOP_MAX_WATCHERS))) {
+    if (slot < 0 || (size_t)slot >= V380_LOOP_MAX_WATCHERS) {
         return -EINVAL;
     }
     watcher_rec *w = &loop->watchers[slot];
-    if (!V380_ASSERT(w->active)) {
+    if (!w->active) {
         return -EINVAL;
     }
     struct epoll_event ev;
-    (void)memset(&ev, 0, sizeof(ev));
+    memset(&ev, 0, sizeof(ev));
     ev.events = interest_to_epoll(events);
     ev.data.u64 = encode_watch(w->gen, (size_t)slot);
     if (epoll_ctl(loop->epfd, EPOLL_CTL_MOD, w->fd, &ev) != 0) {
@@ -270,10 +257,10 @@ int v380_loop_watch_set(v380_loop *loop, int slot, uint32_t events)
 
 void v380_loop_unwatch(v380_loop *loop, int slot)
 {
-    if (!V380_ASSERT(loop != NULL) || !V380_ASSERT(loop->epfd >= 0)) {
+    if (loop == NULL || loop->epfd < 0) {
         return;
     }
-    if (!V380_ASSERT((slot >= 0) && ((size_t)slot < V380_LOOP_MAX_WATCHERS))) {
+    if (slot < 0 || (size_t)slot >= V380_LOOP_MAX_WATCHERS) {
         return;
     }
     watcher_rec *w = &loop->watchers[slot];
@@ -283,13 +270,14 @@ void v380_loop_unwatch(v380_loop *loop, int slot)
     /* DEL before the owner closes the fd; a failure here still invalidates
      * the slot, and the gen check discards any late event. */
     struct epoll_event ev;
-    (void)memset(&ev, 0, sizeof(ev));
+    memset(&ev, 0, sizeof(ev));
     (void)epoll_ctl(loop->epfd, EPOLL_CTL_DEL, w->fd, &ev);
     w->active = false;
     w->gen++;
 }
 
-/* --- timer min-heap (iterative; rule 1) --------------------------------- */
+/* --- timer min-heap (iterative; acyclic control flow)
+ * --------------------------------- */
 
 /* Hole-based sift-up: the moved entry travels in ent, so the loop only
  * reads parent slots; the caller passes pos = heap_n (0..MAX-1 guaranteed
@@ -309,13 +297,16 @@ static void heap_sift_up(v380_loop *l, size_t pos, heap_ent ent)
 
 static void heap_sift_down(v380_loop *l, size_t pos)
 {
-    if (!V380_ASSERT(pos < V380_LOOP_MAX_TIMERS)) {
+    if (pos >= V380_LOOP_MAX_TIMERS) {
         return;
     }
     /* Each step moves pos to a child index below heap_n, so a heap of at
-     * most V380_LOOP_MAX_TIMERS entries always settles before the cap
-     * (rule 2). */
+     * most V380_LOOP_MAX_TIMERS entries always settles before the cap.
+     * A node at or beyond half the fixed table has no child inside it. */
     for (size_t steps = 0; steps < V380_LOOP_MAX_TIMERS; steps++) {
+        if (pos >= (V380_LOOP_MAX_TIMERS / 2)) {
+            break;
+        }
         size_t left = (2 * pos) + 1;
         size_t right = left + 1;
         size_t small = pos;
@@ -350,7 +341,7 @@ static int heap_push(v380_loop *l, int64_t deadline, uint16_t idx)
 
 static void heap_pop(v380_loop *l)
 {
-    if (!V380_ASSERT(l->heap_n > 0)) {
+    if (l->heap_n <= 0) {
         return;
     }
     l->heap_n--;
@@ -373,7 +364,7 @@ static void heap_remove_idx(v380_loop *l, uint16_t idx)
             if (k < l->heap_n) {
                 heap_ent moved = l->heap[l->heap_n];
                 size_t pos = k;
-                /* The same explicit bound as heap_sift_down (rule 2). */
+                /* The same explicit bound as heap_sift_down. */
                 for (size_t steps = 0; steps < V380_LOOP_MAX_TIMERS; steps++) {
                     size_t left = (2 * pos) + 1;
                     size_t right = left + 1;
@@ -410,7 +401,7 @@ static void heap_remove_idx(v380_loop *l, uint16_t idx)
 int v380_loop_timer(v380_loop *loop, uint32_t delay_ms, v380_loop_kind kind,
                     uint32_t id, uint32_t period_ms)
 {
-    if (!V380_ASSERT(loop != NULL)) {
+    if (loop == NULL) {
         return -EINVAL;
     }
     size_t slot = V380_LOOP_MAX_TIMERS;
@@ -423,7 +414,7 @@ int v380_loop_timer(v380_loop *loop, uint32_t delay_ms, v380_loop_kind kind,
     if (slot == V380_LOOP_MAX_TIMERS) {
         return -ENOSPC;
     }
-    if (!V380_ASSERT(slot <= V380_TIMER_SLOT_MASK)) {
+    if (slot > V380_TIMER_SLOT_MASK) {
         return -EINVAL;
     }
     timer_rec *t = &loop->timers[slot];
@@ -442,7 +433,7 @@ int v380_loop_timer(v380_loop *loop, uint32_t delay_ms, v380_loop_kind kind,
 
 void v380_loop_timer_cancel(v380_loop *loop, int handle)
 {
-    if (!V380_ASSERT(loop != NULL)) {
+    if (loop == NULL) {
         return;
     }
     if (handle < 0) {
@@ -454,7 +445,7 @@ void v380_loop_timer_cancel(v380_loop *loop, int handle)
         return;
     }
     timer_rec *t = &loop->timers[slot];
-    if (!t->active || (t->gen != gen)) {
+    if (!t->active || t->gen != gen) {
         return; /* stale or already-fired handle: nothing to do */
     }
     t->active = false;
@@ -466,9 +457,6 @@ void v380_loop_timer_cancel(v380_loop *loop, int handle)
  * 2) and dispatches it. */
 static void v380_loop_dispatch_timers(v380_loop *l)
 {
-    if (!V380_ASSERT(l != NULL)) {
-        return;
-    }
     int64_t now = v380_loop_now_ms();
     unsigned dispatched = 0;
     while ((l->heap_n > 0) && (dispatched < V380_LOOP_MAX_TIMERS_PER_WAKE)) {
@@ -477,7 +465,7 @@ static void v380_loop_dispatch_timers(v380_loop *l)
             break;
         }
         heap_pop(l);
-        if (!V380_ASSERT(top.idx < V380_LOOP_MAX_TIMERS)) {
+        if (top.idx >= V380_LOOP_MAX_TIMERS) {
             continue;
         }
         timer_rec *t = &l->timers[top.idx];
@@ -527,9 +515,6 @@ static int v380_loop_wait_timeout(const v380_loop *l)
 static void v380_loop_dispatch_events(v380_loop *l, const struct epoll_event *evs,
                                       int n)
 {
-    if (!V380_ASSERT(l != NULL) || !V380_ASSERT(evs != NULL)) {
-        return;
-    }
     for (int i = 0; i < n; i++) {
         uint64_t raw = evs[i].data.u64;
         if (raw == 0) {
@@ -542,7 +527,7 @@ static void v380_loop_dispatch_events(v380_loop *l, const struct epoll_event *ev
             continue;
         }
         const watcher_rec *w = &l->watchers[slot];
-        if (!w->active || (w->gen != gen)) {
+        if (!w->active || w->gen != gen) {
             continue; /* stale event for a closed or reused slot */
         }
         v380_service_dispatch((v380_loop_kind)w->kind, w->id,
@@ -556,7 +541,7 @@ static void v380_loop_dispatch_events(v380_loop *l, const struct epoll_event *ev
 static bool v380_loop_ignore_sigpipe(void)
 {
     struct sigaction sa;
-    (void)memset(&sa, 0, sizeof(sa));
+    memset(&sa, 0, sizeof(sa));
     sa.sa_handler = SIG_IGN;
     sa.sa_flags = 0;
     if (sigemptyset(&sa.sa_mask) != 0) {
@@ -567,12 +552,12 @@ static bool v380_loop_ignore_sigpipe(void)
 
 v380_loop *v380_loop_new(void)
 {
-    /* Startup-time allocation only (rule 3). */
+    /* Startup-time allocation only. */
     v380_loop *l = malloc(sizeof(*l));
     if (l == NULL) {
         return NULL;
     }
-    (void)memset(l, 0, sizeof(*l));
+    memset(l, 0, sizeof(*l));
     l->epfd = -1;
     l->sigfd = -1;
 
@@ -609,7 +594,7 @@ v380_loop *v380_loop_new(void)
 
     /* Signalfd watcher encoding: the reserved cookie 0. */
     struct epoll_event ev;
-    (void)memset(&ev, 0, sizeof(ev));
+    memset(&ev, 0, sizeof(ev));
     ev.events = EPOLLIN;
     ev.data.u64 = 0u;
     if (epoll_ctl(l->epfd, EPOLL_CTL_ADD, l->sigfd, &ev) != 0) {
@@ -624,11 +609,10 @@ v380_loop *v380_loop_new(void)
 
 void v380_loop_free(v380_loop *loop)
 {
-    if (!V380_ASSERT(loop != NULL) || !V380_ASSERT(loop->sigfd >= 0) ||
-        !V380_ASSERT(loop->epfd >= 0)) {
+    if (loop == NULL || loop->sigfd < 0 || loop->epfd < 0) {
         return;
     }
-    /* close() failures on descriptors we own have no recovery path. */
+    /* close failures on descriptors we own have no recovery path. */
     (void)close(loop->sigfd);
     (void)close(loop->epfd);
     free(loop);
@@ -636,12 +620,11 @@ void v380_loop_free(v380_loop *loop)
 
 int v380_loop_run(v380_loop *loop)
 {
-    if (!V380_ASSERT(loop != NULL) || !V380_ASSERT(loop->epfd >= 0) ||
-        !V380_ASSERT(loop->sigfd >= 0)) {
+    if (loop == NULL || loop->epfd < 0 || loop->sigfd < 0) {
         return -EINVAL;
     }
     if (loop->stop) {
-        /* A stop()/abort() was requested before this run: consume it. */
+        /* A stop/abort was requested before this run: consume it. */
         loop->stop = false;
         int rc = loop->stop_rc;
         loop->stop_rc = 0;
@@ -650,7 +633,7 @@ int v380_loop_run(v380_loop *loop)
     loop->last_signal = 0;
 
     unsigned eintr_streak = 0;
-    /* Event-loop exception to rule 2: this loop is intentionally
+    /* Event-loop exception to bounded iteration: this loop is intentionally
      * non-terminating until a tracked signal arrives. The per-iteration work
      * is statically bounded. */
     while (!loop->stop) {
@@ -661,7 +644,7 @@ int v380_loop_run(v380_loop *loop)
             if (errno == EINTR) {
                 eintr_streak++;
                 if (eintr_streak > V380_LOOP_MAX_EINTR) {
-                    return -EINTR; /* signal storm; bounded bailout (rule 2) */
+                    return -EINTR; /* signal storm; bounded bailout */
                 }
                 continue;
             }
@@ -679,7 +662,7 @@ int v380_loop_run(v380_loop *loop)
 
 void v380_loop_stop(v380_loop *loop)
 {
-    if (!V380_ASSERT(loop != NULL) || !V380_ASSERT(loop->epfd >= 0)) {
+    if (loop == NULL || loop->epfd < 0) {
         return;
     }
     loop->stop = true;
@@ -688,10 +671,10 @@ void v380_loop_stop(v380_loop *loop)
 
 void v380_loop_abort(v380_loop *loop, int rc)
 {
-    if (!V380_ASSERT(loop != NULL) || !V380_ASSERT(loop->epfd >= 0)) {
+    if (loop == NULL || loop->epfd < 0) {
         return;
     }
-    if (!V380_ASSERT(rc != 0)) {
+    if (rc == 0) {
         return;
     }
     loop->stop = true;
@@ -700,7 +683,7 @@ void v380_loop_abort(v380_loop *loop, int rc)
 
 int v380_loop_last_signal(const v380_loop *loop)
 {
-    if (!V380_ASSERT(loop != NULL) || !V380_ASSERT(loop->sigfd >= 0)) {
+    if (loop == NULL || loop->sigfd < 0) {
         return 0;
     }
     return loop->last_signal;

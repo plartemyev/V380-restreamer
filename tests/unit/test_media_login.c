@@ -1,9 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* Media login unit tests (PLAN.md sections 8, 17; docs/PROTOCOL.md
- * sections 5 and 6): cmd 301 request layout, cmd 401 response parsing with
- * and without the optional 6-byte zero ack, short-read handling, the cmd 303
- * stream-start layout, and the sound/audio-enable command. All inputs are
+/* Media login unit tests : cmd 301 request layout, cmd 401 response parsing
+ * with and without the optional 6-byte zero ack, short-read handling, the cmd
+ * 303 stream-start layout, and the sound/audio-enable command. All inputs are
  * synthetic; no real device data. */
 
 #include "test_util.h"

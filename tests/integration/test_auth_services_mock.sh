@@ -3,7 +3,7 @@
 #
 # Integration test: optional Digest authentication shared by HTTP/ONVIF and
 # RTSP, DNS-rebinding Host guard, and the live555 Content-Base Digest URI on
-# SETUP (PLAN.md sections 11.5, 12.1, 12.2, 17).
+# SETUP.
 # args: <service binary> <mock camera binary> <rtsp probe binary>
 
 set -eu

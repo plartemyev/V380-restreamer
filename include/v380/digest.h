@@ -49,7 +49,7 @@ void v380_digest_auth_zero(v380_digest_auth *auth);
                                          bool with_qop, char *out,
                                          size_t out_cap, size_t *out_len);
 
-/* Verifies an Authorization header value ("Digest ...") for method and uri.
+/* Verifies an Authorization header value ("Digest...") for method and uri.
  * Returns V380_DIGEST_OK only when the response matches the configured
  * credentials and server nonce. */
 [[nodiscard]] v380_digest_err v380_digest_verify(const v380_digest_auth *auth,

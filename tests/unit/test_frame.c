@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* Frame layer unit tests (PLAN.md sections 8, 10, 17): fragment assembly,
+/* Frame layer unit tests : fragment assembly,
  * sequence and size rejection, resynchronization, the 2 s timeout, the
  * 16-byte media header skip with 64/80-byte decryption, H.264 Annex-B
  * validation, and the SPS/PPS/keyframe cache. All inputs are synthetic. */
@@ -613,7 +613,7 @@ static int h264_cache_rejects_oversize_sps(void)
 }
 
 /* Media header layout (docs/PROTOCOL.md section 7) and outer frame-type
- * classification (section 7 / 8). */
+ * classification. */
 static int media_header_and_kinds(void)
 {
     uint8_t raw[V380_FRAME_MEDIA_HEADER_SIZE];

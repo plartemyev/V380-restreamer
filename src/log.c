@@ -32,7 +32,7 @@ typedef struct {
     uint64_t dropped;
 } v380_log_runtime;
 
-/* Startup/configuration state. The PLAN.md section 16.1 rule 6 exceptions
+/* Startup/configuration state. The reviewed mutable-global exceptions
  * document the level and sink as process-wide state set once at startup (the
  * sink is the test hook); v380_log_state holds the bounded per-event rate
  * table and the drop counter of the non-blocking stderr sink. */
@@ -59,7 +59,7 @@ int v380_log_init(void)
 
 void v380_log_set_level(v380_log_level level)
 {
-    if (V380_ASSERT((level >= V380_LOG_DEBUG) && (level <= V380_LOG_ERROR))) {
+    if (((level >= V380_LOG_DEBUG) && (level <= V380_LOG_ERROR))) {
         v380_log_cur_level = level;
     }
 }
@@ -106,8 +106,9 @@ static uint64_t log_monotonic_ms(void)
     return ((uint64_t)ts.tv_sec * 1000u) + ((uint64_t)ts.tv_nsec / 1000000u);
 }
 
-/* FNV-1a over one key part; the bound keeps the hash loop statically bounded
- * (rule 2). The formatted fields are already capped at V380_LOG_FIELDS_MAX. */
+/* FNV-1a over one key part; the bound keeps the hash loop statically
+ * bounded. The formatted fields are already capped at
+ * V380_LOG_FIELDS_MAX. */
 static uint64_t log_hash_part(uint64_t hash, const char *text, unsigned char sep)
 {
     hash ^= (uint64_t)sep;
@@ -123,7 +124,7 @@ static uint64_t log_hash_part(uint64_t hash, const char *text, unsigned char sep
 /* One line per component/event/fields key per second; returns false when the
  * line is suppressed and true with the count of previously suppressed lines
  * in *suppressed when it may be emitted. No assertions here: the assertion
- * facility logs through this path (rule 1). */
+ * facility logs through this path. */
 static bool log_rate_allow(const char *component, const char *event,
                            const char *fields, uint64_t *suppressed)
 {
@@ -232,8 +233,8 @@ static void log_write_line(v380_log_level level, const char *component,
 }
 
 /* Bottom of the logging call graph: no V380_ASSERT, no call back into
- * v380_log(), so an assertion failure can be logged without recursing
- * (rule 1) and without depending on the current filter level. */
+ * v380_log, so an assertion failure can be logged without recursing
+ * and without depending on the current filter level. */
 void v380_log_emit(v380_log_level level, const char *component,
                    const char *event, const char *fields)
 {
@@ -247,7 +248,7 @@ void v380_log_emit(v380_log_level level, const char *component,
 void v380_log(v380_log_level level, const char *component, const char *event,
               const char *fmt, ...)
 {
-    if (!V380_ASSERT((level >= V380_LOG_DEBUG) && (level <= V380_LOG_ERROR))) {
+    if (level < V380_LOG_DEBUG || level > V380_LOG_ERROR) {
         return;
     }
     if (level < v380_log_cur_level) {

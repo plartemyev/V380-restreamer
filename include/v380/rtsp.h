@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* RTSP server (PLAN.md sections 6.2, 10.4 and 11; RFC 2326): one IPv4
+/* RTSP server (RFC 2326): one IPv4
  * listener, a fixed table of client sessions, TCP interleaved and unicast
  * UDP transports, and the fan-out of camera media to subscribers.
  *
@@ -19,7 +19,7 @@
  * level, so a chunk closed on a frame boundary is sent without padding.
  * Audio waits in a second, fixed queue of its own, 20 packets (400 ms):
  * it takes no chunk from the video pool and is dropped first when a client
- * falls behind. The queues are bounded (PLAN.md section 10.4): a client
+ * falls behind. The queues are bounded (backpressure): a client
  * whose video queue stays non-empty for more than 2 s loses non-keyframes
  * and audio, one that cannot drain within 10 s is disconnected, and a slow
  * client never delays the camera or the other clients.
@@ -43,7 +43,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Limits (PLAN.md sections 11.5 and 13.3). */
+/* Limits. */
 #define V380_RTSP_MAX_CLIENTS 64
 /* Half the table: an NVR may record every camera of a 16-camera setup,
  * while one address can never take all the client slots. Sessions that have
@@ -54,7 +54,7 @@
 /* Headroom over the 8 MiB frame cap: the RTP/FU-A headers and the
  * interleaved prefixes make the wire form of a maximum frame ~8.1 MiB,
  * so an 8 MiB queue would reject the largest documented frame. */
-#define V380_RTSP_QUEUE_MAX (9u * 1024u * 1024u)
+#define V380_RTSP_QUEUE_MAX ((size_t)9u * 1024u * 1024u)
 #define V380_RTSP_RX_SIZE 16384u
 #define V380_RTSP_HEAD_MAX 8192u
 #define V380_RTSP_MAX_HEADERS 64
@@ -68,18 +68,18 @@
  * costs 64 MiB once instead of 576 MiB of per-client buffers. A full
  * chunk always holds more than CHUNK_SIZE - V380_RTP_WIRE_MAX bytes
  * because frames are never split. */
-#define V380_RTSP_CHUNK_SIZE 65536u
+#define V380_RTSP_CHUNK_SIZE ((size_t)65536u)
 #define V380_RTSP_POOL_CHUNKS 1024u
 #define V380_RTSP_QUEUE_CHUNKS (V380_RTSP_QUEUE_MAX / V380_RTSP_CHUNK_SIZE)
 /* The audio queue holds whole frames in fixed slots: one slot is a 20 ms
  * packet with its RTP and interleaved headers (the RTCP report and BYE
  * of the audio track are shorter). Twenty slots are 400 ms of audio
- * (PLAN.md section 10.4: "a few hundred milliseconds"). */
-#define V380_RTSP_AUDIO_FRAME_MAX                                       \
-    ((size_t)V380_RTP_INTERLEAVED_HEADER + (size_t)V380_RTP_HEADER_LEN + \
-     (size_t)V380_AUDIO_PACKET_BYTES)
+ * ("a few hundred milliseconds"). */
+#define V380_RTSP_AUDIO_FRAME_MAX                                              \
+    (V380_RTP_INTERLEAVED_HEADER + V380_RTP_HEADER_LEN +                       \
+     V380_AUDIO_PACKET_BYTES)
 #define V380_RTSP_AUDIO_Q_PACKETS 20u
-/* Timeouts and pacing (PLAN.md sections 6.2, 10.4 and 11.3). A session that
+/* Timeouts and pacing. A session that
  * has not reached PLAY within the setup timeout is closed even if it keeps
  * sending keepalives, so idle connections cannot pin the table. */
 #define V380_RTSP_SETUP_TIMEOUT_MS 10000u
@@ -111,11 +111,11 @@ typedef enum {
 } v380_rtsp_transport;
 
 /* The media tracks of a session, named by their RTSP control trackID
- * (PLAN.md section 11.3): the video and, when the stream offers it, the
+ * (SDP): the video and, when the stream offers it, the
  * audio track. */
-#define V380_RTSP_TRACK_VIDEO 0u
-#define V380_RTSP_TRACK_AUDIO 1u
-#define V380_RTSP_TRACKS 2u
+#define V380_RTSP_TRACK_VIDEO ((size_t)0u)
+#define V380_RTSP_TRACK_AUDIO ((size_t)1u)
+#define V380_RTSP_TRACKS ((size_t)2u)
 
 /* One media track of a session (M5). Its RTP identity is drawn at the
  * track's SETUP so that the answer can name the SSRC; the audio track has
@@ -201,7 +201,7 @@ typedef struct {
     char sdp_base[V380_RTSP_URL_MAX]; /* Content-Base of that DESCRIBE */
     bool active;
     bool bound;    /* SETUP selected a camera stream */
-    bool wait_sdp; /* a DESCRIBE waits for SPS/PPS (PLAN.md 11.3) */
+    bool wait_sdp; /* a DESCRIBE waits for SPS/PPS (SDP) */
     bool sdp_has_cseq;
     bool want_out; /* current EPOLLOUT interest */
     bool local_v6; /* local side of the connection is IPv6 */
@@ -212,7 +212,7 @@ typedef struct {
     v380_rtsp_audio_slot audio_q[V380_RTSP_AUDIO_Q_PACKETS];
 } v380_rtsp_client;
 
-/* Cumulative per-stream RTSP delivery counters (PLAN.md section 15, M6/M7). */
+/* Cumulative per-stream RTSP delivery counters. */
 typedef struct {
     uint64_t video_packets; /* RTP video packets queued for subscribers */
     uint64_t video_dropped; /* video frames dropped under backpressure */
@@ -222,7 +222,7 @@ typedef struct {
     uint64_t audio_dropped;
 } v380_rtsp_stream_stats;
 
-/* Cumulative RTSP server counters (PLAN.md section 15, M6/M7). */
+/* Cumulative RTSP server counters. */
 typedef struct {
     uint64_t connections;   /* TCP connections accepted */
     uint64_t rejected_full; /* connections refused: client table full */
@@ -233,8 +233,18 @@ typedef struct {
     uint64_t rate_limited;  /* disconnects for exceeding the request rate */
 } v380_rtsp_stats;
 
+/* Callbacks into the camera/service side, provided by the owner (the
+ * service) or by a test/fuzz harness; the RTSP module never calls the
+ * service global (reviewed callback-table exception). */
+typedef struct {
+    void (*stream_demand)(uint32_t camera_index, v380_stream_kind quality,
+                          uint32_t demand);
+    void (*stream_touch)(uint32_t camera_index, v380_stream_kind quality);
+} v380_rtsp_sink;
+
 typedef struct {
     const v380_camera *cams; /* camera table of the service */
+    const v380_rtsp_sink *sink;
     size_t cam_count;
     int lfd;           /* listener */
     int lwatch;        /* listener watcher slot, or -1 */
@@ -320,7 +330,7 @@ typedef struct {
  * Only that path shape is accepted. */
 [[nodiscard]] bool v380_rtsp_parse_url(v380_rtsp_span url, v380_rtsp_url *out);
 
-/* --- backpressure (PLAN.md section 10.4) ---------------------------------- */
+/* --- backpressure (backpressure) ---------------------------------- */
 
 typedef enum {
     V380_RTSP_Q_SEND = 0, /* queue the access unit */
@@ -337,12 +347,13 @@ v380_rtsp_qdec v380_rtsp_queue_decision(uint64_t age_ms, bool keyframe);
 /* Binds the RTSP listener to cfg->bind_addr:cfg->rtsp_port (port 0 asks
  * for an ephemeral port, as the unit tests do; rs->port then holds the
  * port actually bound) and allocates the chunk pool (startup allocation,
- * rule 3). cams/count are the service's camera table, read for stream
- * names and SPS/PPS. Returns 0 or a negative errno; nothing is left
+ * startup-only allocation). cams/count are the service's camera table, read for
+ * stream names and SPS/PPS. Returns 0 or a negative errno; nothing is left
  * behind on failure. */
 [[nodiscard]] int v380_rtsp_init(v380_rtsp_server *rs, v380_loop *loop,
                                  const v380_server_config *cfg,
-                                 const v380_camera *cams, size_t cam_count);
+                                 const v380_camera *cams, size_t cam_count,
+                                 const v380_rtsp_sink *sink);
 
 /* Closes the listener and every client (RTCP BYE where a stream was
  * playing) and frees the pool. */
@@ -363,12 +374,12 @@ void v380_rtsp_on_rtcp(v380_rtsp_server *rs, uint32_t id);
 void v380_rtsp_on_timer(v380_rtsp_server *rs, uint32_t id, v380_loop *loop);
 
 /* Fans one decrypted, validated video access unit out to the PLAYING
- * subscribers of that camera stream (the frame bus, PLAN.md section
- * 5.1). au is the Annex-B payload without the media header; key_hint is
- * the camera's own I-frame flag; capture_ms is the unit's timestamp from
- * the media header, which places it on the stream's RTP timeline (the
- * camera's capture clock on the publish clock, v380_rtp_timeline). Called
- * from the camera dispatch; never blocks and never allocates. */
+ * subscribers of that camera stream (the frame bus). au is the Annex-B payload
+ * without the media header; key_hint is the camera's own I-frame flag;
+ * capture_ms is the unit's timestamp from the media header, which places it on
+ * the stream's RTP timeline (the camera's capture clock on the publish clock,
+ * v380_rtp_timeline). Called from the camera dispatch; never blocks and never
+ * allocates. */
 void v380_rtsp_publish(v380_rtsp_server *rs, v380_loop *loop, uint32_t camera,
                        v380_stream_kind quality, const uint8_t *au, size_t len,
                        const v380_h264_info *info, bool key_hint,

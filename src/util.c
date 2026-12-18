@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* Shared low-level helpers (PLAN.md sections 5.2 and 7). */
+/* Shared low-level helpers. */
 
 #include "v380/util.h"
 
@@ -12,15 +12,14 @@ static const char v380_util_b64_alphabet[] =
 bool v380_util_base64(const uint8_t *src, size_t len, char *out, size_t cap,
                       size_t *out_len)
 {
-    if (!V380_ASSERT((src != NULL) || (len == 0u)) ||
-        !V380_ASSERT(out != NULL) || !V380_ASSERT(out_len != NULL) ||
-        !V380_ASSERT(len <= V380_UTIL_BASE64_SRC_MAX)) {
+    if ((src == NULL && len != 0u) || out == NULL || out_len == NULL ||
+        len > V380_UTIL_BASE64_SRC_MAX) {
         return false;
     }
     /* Four output characters per three input bytes; the input cap keeps
      * the product far below any overflow, so a plain multiply is safe. */
     size_t need = ((len + 2u) / 3u) * 4u;
-    if (!V380_ASSERT((need >= len) && (need <= 1024u)) || (need > cap)) {
+    if ((need < len || need > 1024u) || need > cap) {
         return false;
     }
     size_t o = 0;

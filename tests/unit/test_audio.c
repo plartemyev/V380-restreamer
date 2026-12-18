@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* Audio frame unit tests (PLAN.md sections 8 step 7, 10.3, 17;
- * docs/PROTOCOL.md section 8): 16-byte plaintext media header, contiguous
+/* Audio frame unit tests : 16-byte plaintext media header, contiguous
  * AES-128-ECB decryption (not video stride), partial-block and
  * partial-packet tail dropping, silence passthrough, and error paths. All
  * inputs are synthetic. */

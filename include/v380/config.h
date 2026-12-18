@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* Strict INI-subset configuration (PLAN.md section 13.1). The parser keeps
+/* Strict INI-subset configuration. The parser keeps
  * everything in fixed-size buffers and performs no dynamic allocation. */
 
 #ifndef V380_CONFIG_H

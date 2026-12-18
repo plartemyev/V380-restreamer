@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
 /* Unit tests for ONVIF SOAP 1.2 Device, Media, and PTZ services
- * (PLAN.md sections 12.2, 12.3, 17). */
+ *. */
 
 #include "test_util.h"
 #include "v380/onvif.h"
@@ -17,9 +17,9 @@ static uint32_t g_last_stop_ms = 0u;
 static unsigned g_move_calls = 0u;
 static unsigned g_stop_calls = 0u;
 
-/* Service PTZ stubs so onvif.c can be tested without the full reactor. */
-v380_ptz_err v380_service_ptz_move(uint32_t camera_index, v380_ptz_cmd cmd,
-                                   uint32_t stop_ms)
+/* PTZ sink so onvif.c can be tested without the full reactor. */
+static v380_ptz_err sink_ptz_move(uint32_t camera_index, v380_ptz_cmd cmd,
+                                  uint32_t stop_ms)
 {
     g_last_cam = camera_index;
     g_last_cmd = cmd;
@@ -28,12 +28,17 @@ v380_ptz_err v380_service_ptz_move(uint32_t camera_index, v380_ptz_cmd cmd,
     return g_ptz_rc;
 }
 
-v380_ptz_err v380_service_ptz_stop(uint32_t camera_index)
+static v380_ptz_err sink_ptz_stop(uint32_t camera_index)
 {
     g_last_cam = camera_index;
     g_stop_calls++;
     return g_ptz_rc;
 }
+
+static const v380_onvif_ptz_sink g_ptz_sink = {
+    .move = sink_ptz_move,
+    .stop = sink_ptz_stop,
+};
 
 static v380_camera_config g_cfgs[2];
 static v380_camera g_cams[2];
@@ -74,6 +79,7 @@ static void setup_fixture(bool cam0_ptz, bool cam0_audio, bool cam1_audio)
 
     g_ctx.cams = g_cams;
     g_ctx.cam_count = 2u;
+    g_ctx.ptz = &g_ptz_sink;
     g_ctx.host = "192.0.2.1";
     g_ctx.http_port = 8080u;
     g_ctx.rtsp_port = 8554u;
@@ -290,6 +296,7 @@ static int max_profiles_fit(void)
     v380_onvif_ctx ctx = {
         .cams = cams,
         .cam_count = V380_CONFIG_MAX_CAMERAS,
+        .ptz = &g_ptz_sink,
         .host = "192.0.2.1",
         .http_port = 8080u,
         .rtsp_port = 8554u,

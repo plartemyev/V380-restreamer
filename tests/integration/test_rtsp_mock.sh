@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 #
-# Integration test: RTSP against the mock camera (PLAN.md sections 17 and
+# Integration test: RTSP against the mock camera (s 17 and
 # 19, M4/M5 acceptance). Scenarios: a TCP-interleaved client plays H.264 +
 # PCMA audio, a video-only client receives only video on an audio-enabled
 # stream, a second client joins and leaves early without disturbing the

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 #
 # Integration test: service authentication against the mock camera
-# (PLAN.md sections 17 and 19, M1 acceptance). Scenarios: success, two
+#. Scenarios: success, two
 # cameras in parallel, every documented rejection code, a camera-specific
 # code, truncated/aborted responses, a camera that closes before the request,
 # the auth-response timeout, and connection refusal with bounded backoff

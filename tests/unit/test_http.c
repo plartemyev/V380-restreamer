@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
 /* Unit tests for the HTTP/1.1 parser and loopback server (/healthz, /readyz,
- * /metrics, ONVIF SOAP POST, error codes) (PLAN.md sections 12.1, 15, 17). */
+ * /metrics, ONVIF SOAP POST, error codes). */
 
 #include "test_util.h"
 #include "v380/http.h"
@@ -45,23 +45,8 @@ void v380_service_dispatch(v380_loop_kind kind, uint32_t id, uint32_t events)
     }
 }
 
-void v380_service_stream_demand(uint32_t camera_index,
-                                v380_stream_kind quality, uint32_t demand)
-{
-    (void)camera_index;
-    (void)quality;
-    (void)demand;
-}
-
-void v380_service_stream_touch(uint32_t camera_index,
-                               v380_stream_kind quality)
-{
-    (void)camera_index;
-    (void)quality;
-}
-
-v380_ptz_err v380_service_ptz_move(uint32_t camera_index, v380_ptz_cmd cmd,
-                                   uint32_t stop_ms)
+static v380_ptz_err sink_ptz_move(uint32_t camera_index, v380_ptz_cmd cmd,
+                                  uint32_t stop_ms)
 {
     (void)camera_index;
     (void)stop_ms;
@@ -70,13 +55,18 @@ v380_ptz_err v380_service_ptz_move(uint32_t camera_index, v380_ptz_cmd cmd,
     return V380_PTZ_OK;
 }
 
-v380_ptz_err v380_service_ptz_stop(uint32_t camera_index)
+static v380_ptz_err sink_ptz_stop(uint32_t camera_index)
 {
     (void)camera_index;
     g_last_ptz_cmd = V380_PTZ_STOP;
     g_ptz_calls++;
     return V380_PTZ_OK;
 }
+
+static const v380_onvif_ptz_sink g_ptz_sink = {
+    .move = sink_ptz_move,
+    .stop = sink_ptz_stop,
+};
 
 static int head_parser_cases(void)
 {
@@ -277,7 +267,8 @@ static int loopback_endpoints(void)
 
     g_loop = v380_loop_new();
     CHECK(g_loop != NULL);
-    CHECK(v380_http_init(&g_hs, g_loop, &scfg, &g_cam, 1u, NULL) == 0);
+    CHECK(v380_http_init(&g_hs, g_loop, &scfg, &g_cam, 1u, NULL, &g_ptz_sink) ==
+          0);
     CHECK(g_hs.port > 0u);
 
     char resp[16384];
@@ -448,7 +439,8 @@ static int http_digest_auth(void)
 
     g_loop = v380_loop_new();
     CHECK(g_loop != NULL);
-    CHECK(v380_http_init(&g_hs, g_loop, &scfg, &g_cam, 1u, NULL) == 0);
+    CHECK(v380_http_init(&g_hs, g_loop, &scfg, &g_cam, 1u, NULL, &g_ptz_sink) ==
+          0);
     char resp[16384];
     CHECK(http_exchange("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
                         resp, sizeof(resp)) == 401);
@@ -519,7 +511,8 @@ static int early_error_drains_input(void)
 
     g_loop = v380_loop_new();
     CHECK(g_loop != NULL);
-    CHECK(v380_http_init(&g_hs, g_loop, &scfg, &g_cam, 1u, NULL) == 0);
+    CHECK(v380_http_init(&g_hs, g_loop, &scfg, &g_cam, 1u, NULL, &g_ptz_sink) ==
+          0);
     int big = 1 << 20;
     CHECK(setsockopt(g_hs.lfd, SOL_SOCKET, SO_RCVBUF, &big, sizeof(big)) == 0);
 

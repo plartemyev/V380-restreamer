@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
 /* PTZ command framing, velocity mapping, bounded queue, and rate limiter
- * (docs/PROTOCOL.md section 9, PLAN.md section 12.3). Zero allocation;
+ * (docs/PROTOCOL.md section 9). Zero allocation;
  * fixed 8-entry queue and 5 commands/s sliding window per camera. */
 
 #ifndef V380_PTZ_H

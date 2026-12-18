@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
 /* libFuzzer harness for the strict INI-subset config and password-file parser
- * (PLAN.md sections 13.1, 16, and 17, M8). Uses v380_config_parse_mem() so
+ *. Uses v380_config_parse_mem so
  * fuzzing runs entirely in memory without touching the filesystem. */
 
 #include "v380/config.h"

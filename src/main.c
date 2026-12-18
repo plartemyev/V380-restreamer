@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* Service entry point (PLAN.md section 13.2). Credentials are never accepted
+/* Service entry point. Credentials are never accepted
  * on the command line; passwords come from password files only. */
 
 #include "v380/assert.h"
@@ -16,7 +16,8 @@
 
 /* V380_VERSION is supplied unconditionally by the Meson build
  * (src/meson.build); there is no conditional-compilation fallback because
- * rule 8 (section 16.1) restricts directives to the reviewed allowlist. */
+ * conditional-compilation (coding rules) restricts directives to the reviewed
+ * allowlist. */
 
 static const char usage_text[] =
     "usage: v380-restreamer --config <path> [options]\n"
@@ -32,9 +33,6 @@ static const char usage_text[] =
 
 static void print_usage(FILE *out)
 {
-    if (!V380_ASSERT(out != NULL)) {
-        return;
-    }
     /* Diagnostics on a closed stream have no recovery path. */
     (void)fputs(usage_text, out);
 }
@@ -58,16 +56,13 @@ typedef struct {
 } opt_match;
 
 /* Matches "--name value" and "--name=value". The result is returned by value
- * so no pointer-to-pointer parameter is needed (rule 9). Anything beyond the
- * name (e.g. "--configx") does not match. */
+ * so no pointer-to-pointer parameter is needed (no function pointers). Anything
+ * beyond the name (e.g. "--configx") does not match. */
 static opt_match match_opt(const char *arg, const char *name)
 {
     opt_match m = { .matched = false, .inline_val = NULL };
-    if (!V380_ASSERT(arg != NULL) || !V380_ASSERT(name != NULL)) {
-        return m;
-    }
     size_t n = strlen(name);
-    if (!V380_ASSERT(n > 0)) {
+    if (n <= 0) {
         return m;
     }
     if (strncmp(arg, name, n) != 0) {
@@ -87,20 +82,19 @@ static opt_match match_opt(const char *arg, const char *name)
 /* Stores the value of one matched value option. next is the following argv
  * entry or NULL; the caller initializes *consumed to false and skips the
  * entry when it comes back true. No pointer-to-pointer parameter is used
- * (rule 9). */
+ * (no function pointers). */
 static opt_status apply_value_option(options *o, bool is_config, opt_match m,
                                      const char *next, bool *consumed)
 {
-    if (!V380_ASSERT(o != NULL) || !V380_ASSERT(m.matched) ||
-        !V380_ASSERT(consumed != NULL)) {
+    if (!m.matched) {
         return OPT_ERROR;
     }
     const char *name = is_config ? "--config" : "--log-level";
-    if (is_config && (o->config_path != NULL)) {
+    if (is_config && o->config_path != NULL) {
         (void)fprintf(stderr, "duplicate %s\n", name);
         return OPT_ERROR;
     }
-    if (!is_config && (o->log_level != NULL)) {
+    if (!is_config && o->log_level != NULL) {
         (void)fprintf(stderr, "duplicate %s\n", name);
         return OPT_ERROR;
     }
@@ -129,13 +123,12 @@ static opt_status apply_value_option(options *o, bool is_config, opt_match m,
 
 static opt_status parse_args(int argc, char *const argv[], options *o)
 {
-    if (!V380_ASSERT(argc >= 0) || !V380_ASSERT(argv != NULL) ||
-        !V380_ASSERT(o != NULL)) {
+    if (argc < 0) {
         return OPT_ERROR;
     }
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
-        if (!V380_ASSERT(a != NULL)) {
+        if (a == NULL) {
             return OPT_ERROR;
         }
         if (strcmp(a, "--help") == 0) {
@@ -152,7 +145,7 @@ static opt_status parse_args(int argc, char *const argv[], options *o)
             continue; /* the service is always foreground */
         }
 
-        /* stderr write failures have no recovery path (rule 7). */
+        /* stderr write failures have no recovery path (error handling). */
         const char *next = ((i + 1) < argc) ? argv[i + 1] : NULL;
         bool consumed = false;
         opt_match cm = match_opt(a, "--config");
@@ -185,11 +178,10 @@ static opt_status parse_args(int argc, char *const argv[], options *o)
 
 static void print_summary(const v380_config *cfg)
 {
-    if (!V380_ASSERT(cfg != NULL) ||
-        !V380_ASSERT(cfg->camera_count <= V380_CONFIG_MAX_CAMERAS)) {
+    if (cfg->camera_count > V380_CONFIG_MAX_CAMERAS) {
         return;
     }
-    /* stdout failures have no recovery path (rule 7). */
+    /* stdout failures have no recovery path (error handling). */
     (void)printf("config OK: %zu camera(s)\n", cfg->camera_count);
     for (size_t i = 0; i < cfg->camera_count; i++) {
         const v380_camera_config *c = &cfg->cameras[i];
@@ -215,9 +207,6 @@ static void print_summary(const v380_config *cfg)
 /* Applies the --log-level override to a freshly loaded configuration. */
 static void apply_log_override(v380_config *cfg, const char *log_level)
 {
-    if (!V380_ASSERT(cfg != NULL)) {
-        return;
-    }
     if (log_level == NULL) {
         return;
     }
@@ -235,10 +224,6 @@ static void apply_log_override(v380_config *cfg, const char *log_level)
 static bool reload_service(v380_loop *loop, const char *config_path,
                            const char *log_level, v380_config *cfg)
 {
-    if (!V380_ASSERT(loop != NULL) || !V380_ASSERT(config_path != NULL) ||
-        !V380_ASSERT(cfg != NULL)) {
-        return false;
-    }
     v380_config next;
     char err[V380_CONFIG_ERROR_MAX];
     v380_config_err crc =
@@ -270,8 +255,7 @@ static bool reload_service(v380_loop *loop, const char *config_path,
 static int run_service(const char *config_path, const char *log_level,
                        v380_config *cfg)
 {
-    if (!V380_ASSERT(config_path != NULL) || !V380_ASSERT(cfg != NULL) ||
-        !V380_ASSERT(cfg->camera_count <= V380_CONFIG_MAX_CAMERAS)) {
+    if (cfg->camera_count > V380_CONFIG_MAX_CAMERAS) {
         return 1;
     }
     int log_rc = v380_log_init();
@@ -327,7 +311,7 @@ static int run_service(const char *config_path, const char *log_level,
 
 int main(int argc, char **argv)
 {
-    if (!V380_ASSERT(argc >= 0) || !V380_ASSERT(argv != NULL)) {
+    if (argc < 0 || argv == NULL) {
         return 1;
     }
     options opts = { NULL, NULL, false };

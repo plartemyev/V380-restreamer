@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* RTP for the RTSP server (PLAN.md section 11.4; RFC 3550, RFC 6184):
+/* RTP for the RTSP server (RFC 3550, RFC 6184):
  * H.264 packetization, PCMA packets, the RTCP sender report, and RTCP BYE.
  * Every packet is emitted as an RTSP interleaved frame, "$" channel
  * length:u16be packet, which is the wire form of the TCP transport; the UDP
@@ -21,18 +21,18 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Dynamic payload type of the H.264 track (PLAN.md section 11.3). */
+/* Dynamic payload type of the H.264 track (SDP). */
 #define V380_RTP_PT_H264 96u
 /* Static payload type of the PCMA audio track: G.711 A-law, 8 kHz. */
 #define V380_RTP_PT_PCMA 8u
 /* First byte of an RTSP interleaved frame. */
 #define V380_RTP_MAGIC '$'
-#define V380_RTP_HEADER_LEN 12u
-#define V380_RTP_INTERLEAVED_HEADER 4u
+#define V380_RTP_HEADER_LEN ((size_t)12u)
+#define V380_RTP_INTERLEAVED_HEADER ((size_t)4u)
 /* Largest emitted packet, interleaved header included: 1400 bytes of RTP
- * (the PLAN.md section 11.4 MTU) leave 1388 bytes for a single NAL unit
+ * (the 1400-byte MTU) leave 1388 bytes for a single NAL unit
  * and 1386 bytes per FU-A fragment after the two fragment header bytes. */
-#define V380_RTP_PACKET_MAX 1400u
+#define V380_RTP_PACKET_MAX ((size_t)1400u)
 #define V380_RTP_WIRE_MAX (V380_RTP_PACKET_MAX + V380_RTP_INTERLEAVED_HEADER)
 #define V380_RTP_NAL_SINGLE_MAX (V380_RTP_PACKET_MAX - V380_RTP_HEADER_LEN)
 #define V380_RTP_FU_CHUNK (V380_RTP_PACKET_MAX - V380_RTP_HEADER_LEN - 2u)
@@ -45,8 +45,8 @@
 #define V380_RTCP_SR_WORDS 6u
 #define V380_RTCP_BYE_WORDS 1u
 /* Sender report: header, SSRC, NTP, RTP time, packet and octet counts. */
-#define V380_RTCP_SR_BYTES ((V380_RTCP_SR_WORDS + 1u) * 4u)
-#define V380_RTCP_BYE_BYTES ((V380_RTCP_BYE_WORDS + 1u) * 4u)
+#define V380_RTCP_SR_BYTES ((size_t)((V380_RTCP_SR_WORDS + 1u) * 4u))
+#define V380_RTCP_BYE_BYTES ((size_t)((V380_RTCP_BYE_WORDS + 1u) * 4u))
 
 /* Bounded append-only byte writer; cap counts the bytes available from
  * buf and len those already written. */
@@ -80,7 +80,7 @@ uint32_t v380_rtp_ts_from_us(uint64_t us);
  * (wraps mod 2^32). */
 uint32_t v380_rtp_audio_ts_from_us(uint64_t us, uint32_t packet);
 
-/* --- capture-clock timeline (PLAN.md section 11.4) -------------------------
+/* --- capture-clock timeline (RTP/RTCP) -------------------------
  *
  * Every camera frame carries its capture instant in the media header. The
  * RTP timestamps of a stream are that capture clock carried onto the
@@ -207,7 +207,7 @@ void v380_rtp_enc_init(v380_rtp_enc *enc, const uint8_t *au, size_t len);
  * V380_RTP_WIRE_MAX contiguous bytes, and advances s->seq. Single NAL
  * unit packets are used up to the MTU and FU-A fragments beyond it; the
  * marker bit is set on the last packet of the unit. au must have passed
- * v380_frame_h264_parse(). */
+ * v380_frame_h264_parse. */
 v380_rtp_step v380_rtp_next(v380_rtp_enc *enc, v380_rtp_buf *out,
                             v380_rtp_stream *s);
 

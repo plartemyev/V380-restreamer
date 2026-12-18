@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-/* Event loop unit tests (PLAN.md sections 7, 17): signal shutdown plus the
+/* Event loop unit tests : signal shutdown plus the
  * M1 watcher table and timer heap. The test provides its own stub
  * v380_service_dispatch (the loop header declares it; the service module is
  * not linked here), which records the routed events. */

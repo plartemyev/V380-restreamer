@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
 /* HTTP/1.1 server for health, readiness, Prometheus metrics, and ONVIF SOAP
- * 1.2 endpoints (PLAN.md sections 12.1, 12.2, 13.3, 15). Nonblocking sockets
+ * 1.2 endpoints. Nonblocking sockets
  * on the service reactor, Content-Length only (no chunked encoding),
  * Connection: close, fixed 32-slot client table allocated once at startup. */
 
@@ -12,6 +12,7 @@
 #include "v380/config.h"
 #include "v380/digest.h"
 #include "v380/loop.h"
+#include "v380/onvif.h"
 #include "v380/rtsp.h"
 
 #include <netinet/in.h>
@@ -94,6 +95,7 @@ typedef struct {
     const v380_camera *cams;
     size_t cam_count;
     const v380_rtsp_server *rtsp;
+    const v380_onvif_ptz_sink *ptz;
     int lfd;
     int lwatch;
     uint16_t port;      /* actual bound HTTP port (supports port 0 in tests) */
@@ -113,12 +115,14 @@ typedef struct {
                                                        v380_http_req *out);
 
 /* Binds the HTTP/1.1 listener on cfg->http_bind_addr:cfg->http_port and
- * allocates the 32-slot client table (startup allocation, rule 3). Returns 0
- * or a negative errno; leaves nothing allocated on failure. */
+ * allocates the 32-slot client table (startup allocation, startup-only
+ * allocation). Returns 0 or a negative errno; leaves nothing allocated on
+ * failure. */
 [[nodiscard]] int v380_http_init(v380_http_server *hs, v380_loop *loop,
                                  const v380_server_config *cfg,
                                  const v380_camera *cams, size_t cam_count,
-                                 const v380_rtsp_server *rtsp);
+                                 const v380_rtsp_server *rtsp,
+                                 const v380_onvif_ptz_sink *ptz);
 
 /* Closes listener and all clients and frees the client table. */
 void v380_http_shutdown(v380_http_server *hs, v380_loop *loop);

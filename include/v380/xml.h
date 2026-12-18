@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
 /* Bounded, zero-allocation iterative XML tokenizer for ONVIF SOAP 1.2
- * (PLAN.md section 12.2). Enforces depth 32, element/attribute name length
+ *. Enforces depth 32, element/attribute name length
  * 128, attribute count 16, and text length 4 KiB; rejects DTD/ENTITY
  * declarations, external entities, unknown entity references, and NUL bytes. */
 
@@ -12,9 +12,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define V380_XML_MAX_DEPTH 32u
-#define V380_XML_MAX_NAME 128u
-#define V380_XML_MAX_ATTRS 16u
+#define V380_XML_MAX_DEPTH ((size_t)32u)
+#define V380_XML_MAX_NAME ((size_t)128u)
+#define V380_XML_MAX_ATTRS ((size_t)16u)
 #define V380_XML_MAX_ATTR_VAL 256u
 #define V380_XML_MAX_TEXT 4096u
 
@@ -28,7 +28,7 @@ typedef enum {
 
 typedef enum {
     V380_XML_TOK_EOF = 0,
-    V380_XML_TOK_START, /* <name attr="val"> or <name .../> */
+    V380_XML_TOK_START, /* <name attr="val"> or <name.../> */
     V380_XML_TOK_END,   /* </name> */
     V380_XML_TOK_TEXT   /* decoded character data inside an element */
 } v380_xml_tok_kind;
@@ -40,7 +40,7 @@ typedef struct {
 
 typedef struct {
     v380_xml_tok_kind kind;
-    bool self_closing; /* true for <name .../> */
+    bool self_closing; /* true for <name.../> */
     size_t depth;      /* nesting depth of this element/text (root = 1) */
     char name[V380_XML_MAX_NAME + 1];
     v380_xml_attr_t attrs[V380_XML_MAX_ATTRS];

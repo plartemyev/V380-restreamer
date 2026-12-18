@@ -58,9 +58,6 @@ static char digest_lower(char c)
 
 static bool digest_ci_eq(const char *s, size_t n, const char *lit)
 {
-    if (!V380_ASSERT(s != NULL) || !V380_ASSERT(lit != NULL)) {
-        return false;
-    }
     size_t ln = strlen(lit);
     if (n != ln) {
         return false;
@@ -75,9 +72,6 @@ static bool digest_ci_eq(const char *s, size_t n, const char *lit)
 
 static bool hex_digit(char c, uint32_t *out)
 {
-    if (!V380_ASSERT(out != NULL)) {
-        return false;
-    }
     if ((c >= '0') && (c <= '9')) {
         *out = (uint32_t)(c - '0');
         return true;
@@ -96,7 +90,7 @@ static bool hex_digit(char c, uint32_t *out)
 static bool md5_hex(const char *data, size_t len,
                     char out[V380_DIGEST_HEX_LEN + 1u])
 {
-    if (!V380_ASSERT(data != NULL) || !V380_ASSERT(out != NULL)) {
+    if (out == NULL) {
         return false;
     }
     static const char digits[] = "0123456789abcdef";
@@ -119,7 +113,7 @@ static bool md5_hex(const char *data, size_t len,
 static void encode_nonce(const uint8_t raw[16],
                          char out[V380_DIGEST_NONCE_HEX + 1u])
 {
-    if (!V380_ASSERT(raw != NULL) || !V380_ASSERT(out != NULL)) {
+    if (out == NULL) {
         return;
     }
     static const char digits[] = "0123456789abcdef";
@@ -133,14 +127,14 @@ static void encode_nonce(const uint8_t raw[16],
 v380_digest_err v380_digest_auth_init(v380_digest_auth *auth, bool enabled,
                                       const char *user, const char *password)
 {
-    if (!V380_ASSERT(auth != NULL)) {
+    if (auth == NULL) {
         return V380_DIGEST_E_PARAM;
     }
-    (void)memset(auth, 0, sizeof(*auth));
+    memset(auth, 0, sizeof(*auth));
     if (!enabled) {
         return V380_DIGEST_OK;
     }
-    if (!V380_ASSERT(user != NULL) || !V380_ASSERT(password != NULL)) {
+    if (user == NULL || password == NULL) {
         return V380_DIGEST_E_PARAM;
     }
     size_t ulen = strlen(user);
@@ -149,8 +143,8 @@ v380_digest_err v380_digest_auth_init(v380_digest_auth *auth, bool enabled,
         (plen > V380_CONFIG_PASSWORD_MAX)) {
         return V380_DIGEST_E_PARAM;
     }
-    (void)memcpy(auth->user, user, ulen + 1u);
-    (void)memcpy(auth->password, password, plen + 1u);
+    memcpy(auth->user, user, ulen + 1u);
+    memcpy(auth->password, password, plen + 1u);
     uint8_t raw[16];
     v380_crypto_err crc = v380_crypto_rand_bytes(raw, sizeof(raw));
     if (crc != V380_CRYPTO_OK) {
@@ -166,7 +160,7 @@ v380_digest_err v380_digest_auth_init(v380_digest_auth *auth, bool enabled,
 
 void v380_digest_auth_zero(v380_digest_auth *auth)
 {
-    if (!V380_ASSERT(auth != NULL)) {
+    if (auth == NULL) {
         return;
     }
     v380_crypto_zero(auth, sizeof(*auth));
@@ -175,8 +169,7 @@ void v380_digest_auth_zero(v380_digest_auth *auth)
 bool v380_digest_challenge(const v380_digest_auth *auth, bool with_qop,
                            char *out, size_t out_cap, size_t *out_len)
 {
-    if (!V380_ASSERT(auth != NULL) || !V380_ASSERT(out != NULL) ||
-        !V380_ASSERT(out_len != NULL) || !V380_ASSERT(out_cap > 0u)) {
+    if (auth == NULL || out == NULL || out_len == NULL || out_cap <= 0u) {
         return false;
     }
     if (!auth->enabled) {
@@ -197,8 +190,7 @@ bool v380_digest_challenge(const v380_digest_auth *auth, bool with_qop,
 static bool parse_value(const char *s, size_t n, size_t *pos, char *out,
                         size_t cap)
 {
-    if (!V380_ASSERT(s != NULL) || !V380_ASSERT(pos != NULL) ||
-        !V380_ASSERT(out != NULL) || !V380_ASSERT(cap > 0u)) {
+    if (cap <= 0u) {
         return false;
     }
     size_t p = *pos;
@@ -240,8 +232,7 @@ static bool parse_value(const char *s, size_t n, size_t *pos, char *out,
 
 static bool copy_field_once(const char *val, char *dst, size_t cap, bool *seen)
 {
-    if (!V380_ASSERT(val != NULL) || !V380_ASSERT(dst != NULL) ||
-        !V380_ASSERT(seen != NULL) || !V380_ASSERT(cap > 0u)) {
+    if (cap <= 0u) {
         return false;
     }
     if (*seen) {
@@ -251,7 +242,7 @@ static bool copy_field_once(const char *val, char *dst, size_t cap, bool *seen)
     if (n >= cap) {
         return false;
     }
-    (void)memcpy(dst, val, n + 1u);
+    memcpy(dst, val, n + 1u);
     *seen = true;
     return true;
 }
@@ -259,10 +250,6 @@ static bool copy_field_once(const char *val, char *dst, size_t cap, bool *seen)
 static bool store_field(digest_fields *f, const char *key, size_t klen,
                         const char *val)
 {
-    if (!V380_ASSERT(f != NULL) || !V380_ASSERT(key != NULL) ||
-        !V380_ASSERT(val != NULL)) {
-        return false;
-    }
     if (digest_ci_eq(key, klen, "username")) {
         return copy_field_once(val, f->username, sizeof(f->username),
                                &f->has_username);
@@ -299,17 +286,14 @@ static bool store_field(digest_fields *f, const char *key, size_t klen,
 
 static bool parse_digest_fields(const char *s, digest_fields *f)
 {
-    if (!V380_ASSERT(s != NULL) || !V380_ASSERT(f != NULL)) {
-        return false;
-    }
-    (void)memset(f, 0, sizeof(*f));
+    memset(f, 0, sizeof(*f));
     size_t n = strlen(s);
     size_t pos = 0u;
     while ((pos < n) && ((s[pos] == ' ') || (s[pos] == '\t'))) {
         pos++;
     }
-    if (((n - pos) < 7u) || !digest_ci_eq(s + pos, 6u, "Digest") ||
-        ((s[pos + 6u] != ' ') && (s[pos + 6u] != '\t'))) {
+    if ((n - pos) < 7u || !digest_ci_eq(s + pos, 6u, "Digest") ||
+        (s[pos + 6u] != ' ' && s[pos + 6u] != '\t')) {
         return false;
     }
     pos += 6u;
@@ -349,9 +333,6 @@ static bool parse_digest_fields(const char *s, digest_fields *f)
 
 static bool valid_nc(const char *nc)
 {
-    if (!V380_ASSERT(nc != NULL)) {
-        return false;
-    }
     if (strlen(nc) != 8u) {
         return false;
     }
@@ -368,12 +349,8 @@ static v380_digest_err check_digest(const v380_digest_auth *auth,
                                     const digest_fields *f, const char *method,
                                     bool with_qop)
 {
-    if (!V380_ASSERT(auth != NULL) || !V380_ASSERT(f != NULL) ||
-        !V380_ASSERT(method != NULL)) {
-        return V380_DIGEST_E_PARAM;
-    }
     digest_scratch s;
-    (void)memset(&s, 0, sizeof(s));
+    memset(&s, 0, sizeof(s));
     v380_digest_err rc = V380_DIGEST_E_PARAM;
     int n = snprintf(s.ha1_in, sizeof(s.ha1_in), "%s:%s:%s", auth->user,
                      V380_DIGEST_REALM, auth->password);
@@ -425,8 +402,7 @@ v380_digest_err v380_digest_verify(const v380_digest_auth *auth,
                                    const char *header, const char *method,
                                    const char *uri)
 {
-    if (!V380_ASSERT(auth != NULL) || !V380_ASSERT(header != NULL) ||
-        !V380_ASSERT(method != NULL) || !V380_ASSERT(uri != NULL)) {
+    if (auth == NULL || header == NULL || method == NULL || uri == NULL) {
         return V380_DIGEST_E_PARAM;
     }
     if (!auth->enabled) {

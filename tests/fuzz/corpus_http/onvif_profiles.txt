@@ -1,0 +1,6 @@
+POST /onvif/media_service HTTP/1.1
+Host: 127.0.0.1
+Content-Type: application/soap+xml; charset=utf-8
+Content-Length: 131
+
+<?xml version="1.0"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><trt:GetProfiles/></s:Body></s:Envelope>

@@ -524,6 +524,23 @@ static int h264_parse_rejects(void)
     return 0;
 }
 
+/* More NAL units than the parser cap is malformed camera input, not an
+ * assertion failure: the cap is enforced without V380_ASSERT. */
+static int h264_parse_nal_cap(void)
+{
+    static uint8_t buf[(V380_H264_MAX_NALS + 1u) * 4u];
+    size_t n = 0u;
+    for (uint32_t i = 0u; i <= V380_H264_MAX_NALS; i++) {
+        n += put_sc(buf + n, false);
+        buf[n++] = 0x09u; /* access unit delimiter */
+    }
+    v380_h264_info info;
+    CHECK(v380_frame_h264_parse(buf, n - 4u, &info) == V380_FRAME_OK);
+    CHECK(info.nal_count == V380_H264_MAX_NALS);
+    CHECK(v380_frame_h264_parse(buf, n, &info) == V380_FRAME_E_MALFORMED);
+    return 0;
+}
+
 /* H.265 parameter-set headers are recognized so the camera module can log
  * the codec as unsupported instead of a generic H.264 failure. */
 static int h265_detection(void)
@@ -650,6 +667,7 @@ int main(void)
     RUN(decrypt_skips_media_header);
     RUN(h264_parse_valid);
     RUN(h264_parse_rejects);
+    RUN(h264_parse_nal_cap);
     RUN(h265_detection);
     RUN(h264_cache_update);
     RUN(h264_cache_rejects_oversize_sps);

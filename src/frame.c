@@ -471,7 +471,7 @@ v380_frame_err v380_frame_h264_parse(const uint8_t *buf, size_t len,
     (void)memset(info, 0, sizeof(*info));
     size_t off = 0;
     for (uint32_t nal = 0; off < len; nal++) {
-        if (!V380_ASSERT(nal < V380_H264_MAX_NALS)) {
+        if (nal >= V380_H264_MAX_NALS) {
             return V380_FRAME_E_MALFORMED;
         }
         size_t sc = start_code_len(buf + off, len - off);

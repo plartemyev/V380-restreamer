@@ -48,7 +48,7 @@ tests.
   configuration (see PLAN.md section 16.1 rule 6).
 - No `strcpy`, `sprintf`, `gets`, or unchecked string APIs.
 - Keep the hot path allocation-free where practical; use bounded pools.
-- Zeroize secrets with `memset_explicit`.
+- Zeroize secrets with `v380_crypto_zero()` (`OPENSSL_cleanse`).
 - Follow PLAN.md section 16.1: no `T **` beyond the `argv` chain, at least two
   assertions per function on average, and only the reviewed function-like
   macros (`V380_ASSERT`, `V380_PRINTF_FMT`).

@@ -47,7 +47,7 @@ typedef enum {
 [[nodiscard]] v380_crypto_err v380_crypto_aes128_ecb_decrypt(
     const uint8_t key[16], const uint8_t *in, size_t len, uint8_t *out);
 
-/* Secret wiping (C23 memset_explicit). */
+/* Secret wiping via OpenSSL OPENSSL_cleanse() (no C23 libc symbol needed). */
 void v380_crypto_zero(void *p, size_t n);
 
 /* Builds the 16-byte media key from the auth ticket returned by cmd 1168

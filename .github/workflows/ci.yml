@@ -2,7 +2,7 @@ name: ci
 
 # GitHub-hosted runners are Ubuntu-only. Every job therefore executes inside
 # an Arch Linux container: the VM host is unavoidable, but the compiler,
-# libc (glibc 2.43 for C23 memset_explicit), Meson and analyzers are Arch's.
+# libc, Meson and analyzers are Arch's.
 on: [push, pull_request]
 
 permissions:
@@ -23,7 +23,7 @@ jobs:
     steps:
       - name: Bootstrap container
         run: pacman -Syu --noconfirm --needed git ca-certificates
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: SPDX license headers
         run: |
           missing=$(grep -rL --include='*.c' --include='*.h' --include='*.py' \
@@ -53,7 +53,7 @@ jobs:
     steps:
       - name: Bootstrap container
         run: pacman -Syu --noconfirm --needed git ca-certificates
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install toolchain
         run: pacman -S --noconfirm --needed meson ninja gcc openssl valgrind
       - name: Setup
@@ -75,7 +75,7 @@ jobs:
     steps:
       - name: Bootstrap container
         run: pacman -Syu --noconfirm --needed git ca-certificates
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install toolchain
         # Arch ships clang-tidy in the clang package (there is no
         # clang-tools-extra package).
@@ -107,7 +107,7 @@ jobs:
     steps:
       - name: Bootstrap container
         run: pacman -Syu --noconfirm --needed git ca-certificates
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install toolchain
         run: pacman -S --noconfirm --needed meson ninja gcc openssl
       - name: Setup
@@ -129,7 +129,7 @@ jobs:
     steps:
       - name: Bootstrap container
         run: pacman -Syu --noconfirm --needed git ca-certificates
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install toolchain
         run: pacman -S --noconfirm --needed meson ninja clang openssl
       - name: Setup

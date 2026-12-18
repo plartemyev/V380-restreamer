@@ -10,6 +10,7 @@
 #include "v380/endian.h"
 
 #include <limits.h>
+#include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <stdlib.h>
@@ -49,7 +50,7 @@ void v380_crypto_zero(void *p, size_t n)
     if (!V380_ASSERT(p != NULL) || !V380_ASSERT(n > 0)) {
         return;
     }
-    (void)memset_explicit(p, 0, n);
+    (void)OPENSSL_cleanse(p, n);
 }
 
 v380_crypto_err v380_crypto_rand_bytes(uint8_t *buf, size_t len)
@@ -203,7 +204,7 @@ void v380_crypto_ecb_free(v380_crypto_ecb *ecb)
     if (ecb->ctx != NULL) {
         EVP_CIPHER_CTX_free(ecb->ctx);
     }
-    (void)memset_explicit(ecb, 0, sizeof(*ecb));
+    v380_crypto_zero(ecb, sizeof(*ecb));
     free(ecb);
 }
 

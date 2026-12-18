@@ -8,13 +8,14 @@ project(
     'c_std=c23',
     'buildtype=release',
     'warning_level=2', # -Wall -Wextra; the rest of the §16 set is added below
-    'werror=true',
+    'werror=false',
   ],
 )
 
-# Strict warning set per PLAN.md section 16; werror is on by default and CI
-# passes -Dwerror=true explicitly as well. -Wvla and -Walloca make the rule 3
-# ban on variable-length arrays and alloca() a compiler error.
+# Strict warning set per PLAN.md section 16; werror is opt-in (CI passes
+# -Dwerror=true explicitly) so newer compilers do not break distribution
+# builds. -Wvla and -Walloca make the rule 3 ban on variable-length arrays
+# and alloca() a compiler error.
 add_project_arguments(
   [
     '-D_POSIX_C_SOURCE=200809L',

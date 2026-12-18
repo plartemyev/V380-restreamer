@@ -119,7 +119,7 @@ License: GPL-2.0-only. See `LICENSE`.
 | Language | C23 (`-std=c23`), ISO C plus POSIX.1-2008 |
 | OS | Linux (aarch64 and x86_64), kernel 5.10+ |
 | Compilers | GCC >= 14 or Clang >= 18, `-Werror` in CI |
-| libc | glibc >= 2.43 for C23 `memset_explicit` (Arch ships 2.44) |
+| libc | glibc (no version-specific C23 symbols; `<stdckdint.h>` is optional with a compiler-builtin fallback) |
 | Build | Meson >= 1.6 + Ninja |
 | Crypto | OpenSSL libcrypto >= 3.0 (`EVP_*`, `RAND_bytes`) |
 | Event loop | Linux `epoll`, `signalfd`, timer min-heap, nonblocking sockets; single static dispatch, no callbacks |
@@ -548,10 +548,11 @@ mock camera and unit tests are built from the spec, not from copied code.
   stream: it is created at startup, re-keyed after each media login without
   reallocating, and decrypts with a strided 64/80-byte API in bounded batches
   instead of calling the 4 KiB-capped helper per block.
-- Zeroize passwords, random keys, and media keys with `memset_explicit` after
-  use. Do not log keys, tickets, or passwords. The camera close path wipes
-  the request copy and password envelope on every transition, including
-  failed auth, prelogin, and media stages, not only after a successful auth.
+- Zeroize passwords, random keys, and media keys with `v380_crypto_zero()`
+  (`OPENSSL_cleanse`) after use. Do not log keys, tickets, or passwords. The
+  camera close path wipes the request copy and password envelope on every
+  transition, including failed auth, prelogin, and media stages, not only
+  after a successful auth.
 - `RAND_bytes` for random key/session/SSRC; rejection sampling for the ASCII
   key to avoid modulo bias.
 - Add NIST AES-128-ECB known-answer tests and a deterministic password-envelope
@@ -807,6 +808,8 @@ v1 keeps the explicit path.
 
 - HTTP/1.1, `Content-Length`, connection close; no chunked requests.
 - Max request line 4 KiB, headers 8 KiB, body 64 KiB; 32 clients, 16 per IP.
+- `POST /onvif/*` requires `Content-Type: application/soap+xml` (415
+  otherwise) to reject browser simple-request CSRF.
 - Endpoints:
   - `/healthz` - 200 if the process is alive.
   - `/readyz` - 200 if at least one configured camera stream is streaming;

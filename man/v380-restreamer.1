@@ -229,7 +229,7 @@ is on).
 .B SIGTERM, SIGINT, SIGHUP
 Perform a graceful shutdown: stop listeners, send best-effort RTCP BYE to
 playing RTSP clients, close camera sessions, zeroize secret material with
-.BR memset_explicit (3),
+.BR OPENSSL_cleanse (3),
 log final per-stream statistics, and exit 0.
 Under
 .BR systemd (1)

@@ -125,8 +125,8 @@ of `tests/mock/mock_camera.c`.
 
 ## Building and testing
 
-Requirements: Linux, GCC >= 14 or Clang >= 18, Meson >= 1.6, Ninja, and a
-C23-capable libc providing `memset_explicit` (glibc >= 2.43).
+Requirements: Linux, GCC >= 14 or Clang >= 18, Meson >= 1.6, Ninja, and
+OpenSSL `libcrypto` >= 3.0.
 
 ```bash
 meson setup build

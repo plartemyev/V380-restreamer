@@ -383,9 +383,9 @@ static void close_socket(v380_camera *cam, v380_camera_stream *st,
     /* The response, request, and envelope buffers can hold a ticket,
      * session, random key, or encrypted password; never leave them behind,
      * including on failure paths that close before a stage completes. */
-    (void)memset_explicit(st->rx, 0, sizeof(st->rx));
-    (void)memset_explicit(st->tx, 0, sizeof(st->tx));
-    (void)memset_explicit(st->envelope, 0, sizeof(st->envelope));
+    v380_crypto_zero(st->rx, sizeof(st->rx));
+    v380_crypto_zero(st->tx, sizeof(st->tx));
+    v380_crypto_zero(st->envelope, sizeof(st->envelope));
     st->rx_len = 0;
     if (st->frame_buf != NULL) {
         v380_frame_parser_reset(&st->parser);
@@ -949,8 +949,8 @@ static bool adopt_control(v380_camera *cam, v380_camera_stream *st,
         v380_loop_timer_cancel(loop, st->timer);
         st->timer = -1;
     }
-    (void)memset_explicit(st->rx, 0, sizeof(st->rx));
-    (void)memset_explicit(st->tx, 0, sizeof(st->tx));
+    v380_crypto_zero(st->rx, sizeof(st->rx));
+    v380_crypto_zero(st->tx, sizeof(st->tx));
     st->rx_len = 0;
     v380_loop_unwatch(loop, st->watch_slot);
     st->watch_slot = -1;
@@ -1295,7 +1295,7 @@ static void handle_auth_response(v380_camera *cam, v380_camera_stream *st,
                  resp.caps.audio ? 1 : 0, resp.caps.ptz ? 1 : 0);
         start_prelogin(cam, st, loop);
     }
-    (void)memset_explicit(&resp, 0, sizeof(resp));
+    v380_crypto_zero(&resp, sizeof(resp));
 }
 
 /* Handles a fully received cmd 477 response. Any result other than 1001 is

@@ -12,6 +12,7 @@
 
 #include "v380/config.h"
 #include "v380/assert.h"
+#include "v380/crypto.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -107,7 +108,7 @@ void v380_config_zero(v380_config *cfg)
     if (!V380_ASSERT(cfg != NULL)) {
         return;
     }
-    (void)memset_explicit(cfg, 0, sizeof(*cfg));
+    v380_crypto_zero(cfg, sizeof(*cfg));
 }
 
 static bool c_is_ws(char c)
@@ -423,7 +424,7 @@ static v380_config_err read_password(parser_ctx *p, int fd, unsigned line,
                 retries++;
                 continue; /* bounded retry (rule 2) */
             }
-            (void)memset_explicit(data, 0, sizeof(data));
+            v380_crypto_zero(data, sizeof(data));
             set_err(p, line, "password_file: read error");
             return V380_CONFIG_E_PASSWORD;
         }
@@ -434,7 +435,7 @@ static v380_config_err read_password(parser_ctx *p, int fd, unsigned line,
     }
     v380_config_err rc =
         decode_password(p, data, total, line, out, out_cap, out_len);
-    (void)memset_explicit(data, 0, sizeof(data));
+    v380_crypto_zero(data, sizeof(data));
     return rc;
 }
 

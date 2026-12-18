@@ -153,12 +153,58 @@ jobs:
           --error-exitcode=2 --inline-suppr --suppress=missingIncludeSystem
           -Iinclude src
       - name: clang-tidy (zero findings required)
-        # src/*/*.c: the RTSP sources live in a subdirectory (PLAN.md 4).
+        # src/*/*.c: the RTSP sources live in a subdirectory.
         run: clang-tidy -p build src/*.c src/*/*.c
       - name: Coding rules (Power-of-Ten gate)
-        # Reads the PLAN.md section 16.1 allowlist tables. Every job that
+        # Reads tests/rules/exceptions.toml. Every job that
         # runs the whole test suite runs it too; the step names it here.
         run: meson test -C build --suite rules --print-errorlogs
+
+  coverage:
+    name: coverage (gcovr)
+    runs-on: ubuntu-24.04
+    container: archlinux:latest@sha256:41533ff3bb032b592d715e3b9cb77853bb2135778af096eb618cec6e80eac08c
+    timeout-minutes: 20
+    env:
+      CC: gcc
+    steps:
+      - name: Bootstrap container
+        run: pacman -Syu --noconfirm --needed git ca-certificates
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install toolchain
+        run: pacman -S --noconfirm --needed meson ninja gcc openssl gcovr
+      - name: Setup
+        run: meson setup build -Dwerror=true -Db_coverage=true
+      - name: Compile
+        run: meson compile -C build
+      - name: Test
+        run: meson test -C build --print-errorlogs
+      - name: Coverage report
+        run: |
+          mkdir -p coverage/html
+          gcovr --root . --filter '^src/' \
+            --html-details coverage/html/index.html \
+            --cobertura coverage/coverage.xml --cobertura-pretty \
+            --json-summary coverage/coverage-summary.json \
+            --json-summary-pretty --print-summary \
+            --fail-under-line 80 build | tee coverage/coverage.txt
+      - name: Coverage floors
+        run: python3 tests/coverage_floor.py coverage/coverage-summary.json | tee -a coverage/coverage.txt
+      - name: Publish coverage summary
+        if: always()
+        run: |
+          {
+            echo "## Coverage"
+            echo '```'
+            cat coverage/coverage.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: coverage-report
+          path: coverage/
 
   sanitize:
     name: sanitize (asan + ubsan)

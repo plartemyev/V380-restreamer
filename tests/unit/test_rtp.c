@@ -539,7 +539,53 @@ static int timeline_stall_and_catch_up(void)
     CHECK(tl_audio(&tl, 48u, TL_T0 + 3168100u, &start));
     CHECK(start ==
           v380_rtp_audio_ts_from_us(TL_T0, 0u) + (48u * TL_AUDIO_TICKS));
-    CHECK(!tl.broken && (tl.audio_skip == 0u));
+    CHECK(!tl.broken && (tl.audio_skip_us == 0u));
+    return 0;
+}
+
+/* A camera clock that runs 0.15 % fast over ten simulated minutes: its video
+ * units pull the timeline down by sub-frame amounts over and over. The debt
+ * accumulates until it covers whole audio frames, which are skipped while the
+ * published audio timeline stays within one frame of the capture timeline. */
+static int timeline_slow_clock_drift_keeps_audio_bounded(void)
+{
+    v380_rtp_timeline tl;
+    v380_rtp_timeline_reset(&tl);
+    uint32_t vi = 0u;
+    uint32_t drops = 0u;
+    uint32_t emitted = 0u;
+    uint32_t last_next = 0u;
+    bool have_next = false;
+    for (uint32_t j = 0u; j < 10000u; j++) {
+        uint64_t audio_capture_us = (uint64_t)j * 60000u;
+        uint64_t audio_now = TL_T0 + ((audio_capture_us * 2000u) / 2003u);
+        while ((vi < 10000u) && ((uint64_t)vi * 66000u <= audio_capture_us)) {
+            uint64_t vcap = TL_BASE_MS + ((uint64_t)vi * 66u);
+            uint64_t vnow = TL_T0 + (((uint64_t)vi * 66000u * 2000u) / 2003u);
+            (void)v380_rtp_timeline_video(&tl, vcap, vnow);
+            vi++;
+        }
+        uint64_t acap = TL_BASE_MS + ((uint64_t)j * 60u);
+        uint32_t start = 0u;
+        if (!v380_rtp_timeline_audio(&tl, acap, audio_now, 3u, &start)) {
+            drops++;
+            continue;
+        }
+        emitted++;
+        if (have_next) {
+            CHECK(start == last_next);
+        }
+        last_next = start + TL_AUDIO_TICKS;
+        have_next = true;
+        int64_t mapped = (int64_t)(acap * 1000u) + tl.anchor;
+        uint32_t natural = v380_rtp_audio_ts_from_us((uint64_t)mapped, 0u);
+        int32_t lead = (int32_t)(start - natural);
+        CHECK((lead >= 0) && (lead <= (int32_t)TL_AUDIO_TICKS));
+    }
+    CHECK((drops >= 10u) && (drops <= 20u));
+    CHECK(emitted > 9000u);
+    CHECK(!tl.broken);
+    CHECK(tl.audio_skip_us < (uint64_t)TL_AUDIO_TICKS * 125u);
     return 0;
 }
 
@@ -693,6 +739,7 @@ int main(void)
     RUN(timeline_shares_the_tracks);
     RUN(timeline_audio_jitter_and_gaps);
     RUN(timeline_pull_down_and_audio_skip);
+    RUN(timeline_slow_clock_drift_keeps_audio_bounded);
     RUN(timeline_stall_and_catch_up);
     RUN(timeline_reanchors_on_persistent_lag);
     RUN(timeline_camera_clock_steps);

@@ -326,8 +326,9 @@ void v380_rtsp_publish_audio(v380_rtsp_server *rs, v380_loop *loop,
     uint64_t us = now_us();
     uint32_t ts = 0u;
     if (!v380_rtp_timeline_audio(tl, capture_ms, us, (uint32_t)packets, &ts)) {
-        /* The timeline was pulled down and the frame belongs before audio
-         * already sent: it is dropped for every subscriber alike. */
+        /* The timeline's accumulated pull-down debt covers this frame and it
+         * belongs before audio already sent: drop it for every subscriber
+         * alike. */
         rs->stream_stats[camera][quality].audio_dropped++;
         return;
     }

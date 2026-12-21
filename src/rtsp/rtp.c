@@ -159,16 +159,17 @@ static void timeline_window(v380_rtp_timeline *tl, int64_t *mapped, int64_t now)
     if (lead > (int64_t)V380_RTP_TL_LEAD_US) {
         /* Ahead of the publish clock: the timeline comes down to the limit.
          * The audio already sent stays where it is, so the audio skips what
-         * no longer fits before it. */
+         * no longer fits before it. The debt accumulates in microseconds so
+         * many sub-frame pulls eventually add up to a whole skipped frame. */
         int64_t pull = sat_sub(lead, (int64_t)V380_RTP_TL_LEAD_US);
-        uint64_t ticks = (uint64_t)pull / V380_RTP_TL_AUDIO_TICK_US;
+        uint64_t add = (uint64_t)pull;
         tl->anchor = sat_sub(tl->anchor, pull);
         tl->adjust = V380_RTP_TL_ADJUST_PULL_DOWN;
         tl->adjust_us = -pull;
         *mapped = sat_add(now, (int64_t)V380_RTP_TL_LEAD_US);
-        tl->audio_skip = (ticks > (uint64_t)(UINT32_MAX - tl->audio_skip))
-                             ? UINT32_MAX
-                             : tl->audio_skip + (uint32_t)ticks;
+        tl->audio_skip_us = (add > (UINT64_MAX - tl->audio_skip_us))
+                                ? UINT64_MAX
+                                : tl->audio_skip_us + add;
         tl->lagging = 0u;
         lead = (int64_t)V380_RTP_TL_LEAD_US;
     } else if (lead < -(int64_t)V380_RTP_TL_LAG_US) {
@@ -238,25 +239,25 @@ bool v380_rtp_timeline_audio(v380_rtp_timeline *tl, uint64_t capture_ms,
     tl->have[V380_RTP_TL_AUDIO] = true;
     uint32_t frame = packets * (uint32_t)V380_AUDIO_PACKET_BYTES;
     uint32_t half = frame / 2u;
+    uint64_t frame_us = (uint64_t)frame * (uint64_t)V380_RTP_TL_AUDIO_TICK_US;
     uint32_t natural = v380_rtp_audio_ts_from_us((uint64_t)mapped, 0u);
-    if (!tl->audio_valid) {
+    if (!tl->audio_valid ||
+        ((int32_t)(natural - tl->audio_next) > (int32_t)half)) {
+        /* The first frame on the timeline, or a camera gap of more than
+         * half a frame (the stamps of its audio frames jitter by less than
+         * that): follow natural. Nothing was sent before the first frame to
+         * make room, and a gap absorbs pending pull-down debt because the
+         * timeline moved past audio already sent. */
         *start = natural;
-        /* Nothing was sent on the pulled-down timeline yet: no audio has to
-         * make room. */
-        tl->audio_skip = 0u;
-    } else if (tl->audio_skip >= half) {
+        tl->audio_skip_us = 0u;
+    } else if (tl->audio_skip_us >= frame_us) {
         /* The timeline was pulled down: this frame belongs before audio
-         * already sent. */
-        tl->audio_skip =
-            (tl->audio_skip > frame) ? (tl->audio_skip - frame) : 0u;
+         * already sent. Drop the whole frame and keep the remainder of the
+         * accumulated debt for the following ones. */
+        tl->audio_skip_us -= frame_us;
         return false;
     } else {
-        tl->audio_skip = 0u;
-        /* Contiguous unless the camera left a gap of more than half a frame:
-         * the stamps of its audio frames jitter by less than that. */
-        *start = ((int32_t)(natural - tl->audio_next) > (int32_t)half)
-                     ? natural
-                     : tl->audio_next;
+        *start = tl->audio_next;
     }
     tl->audio_next = *start + frame;
     tl->audio_valid = true;

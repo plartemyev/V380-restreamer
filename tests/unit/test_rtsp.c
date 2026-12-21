@@ -2686,6 +2686,10 @@ static int capture_clock_timeline(void)
     publish_stamped(stamp + 3600000u);
     CHECK(g_rs->timeline[0u][V380_STREAM_SD].anchored &&
           !g_rs->timeline[0u][V380_STREAM_SD].broken);
+    /* An audio frame on the new timeline places audio_next before the
+     * pull-down below adds its debt. */
+    publish_audio_stamped(stamp + 3600000u + 25u);
+    tc_drop_frames(tc);
     /* Every adjustment of the timeline is logged as it happens, with its
      * size: a unit captured 400 ms after that one and published at once
      * leads the publish clock, and the timeline comes down by the excess. */
@@ -2714,6 +2718,17 @@ static int capture_clock_timeline(void)
     CHECK(seen);
     CHECK(g_rs->timeline[0u][V380_STREAM_SD].adjust ==
           V380_RTP_TL_ADJUST_NONE); /* logged once, then cleared */
+    /* The pull-down made the next audio frame belong before the audio
+     * already sent: the timeline drops it whole and the stream counts it,
+     * without moving audio_next. */
+    uint64_t audio_dropped =
+        g_rs->stream_stats[0u][V380_STREAM_SD].audio_dropped;
+    uint32_t audio_next = g_rs->timeline[0u][V380_STREAM_SD].audio_next;
+    CHECK(g_rs->timeline[0u][V380_STREAM_SD].audio_skip_us >= 60000u);
+    publish_audio_stamped(stamp + 3600000u + 85u);
+    CHECK(g_rs->stream_stats[0u][V380_STREAM_SD].audio_dropped ==
+          audio_dropped + 1u);
+    CHECK(g_rs->timeline[0u][V380_STREAM_SD].audio_next == audio_next);
     tc_close(tc);
     table_is_idle();
     server_stop();

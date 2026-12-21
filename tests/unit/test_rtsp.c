@@ -2276,10 +2276,12 @@ static int audio_queue_is_bounded(void)
     CHECK(setsockopt(c->fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf)) ==
           0);
     /* Stall TCP sends without ever draining on the client side until the
-     * audio ring fills and starts dropping frames. */
+     * audio ring fills and starts dropping frames. The capture stamps
+     * advance a frame at a time so the timeline publishes every frame. */
+    uint64_t stamp = capture_ms();
     for (unsigned i = 0;
          (i < 500u) && (c->track[V380_RTSP_TRACK_AUDIO].dropped < 3u); i++) {
-        publish_audio();
+        publish_audio_stamped(stamp + ((uint64_t)i * 60u));
     }
     CHECK((c->audio_count > 0u) &&
           (c->audio_count <= V380_RTSP_AUDIO_Q_PACKETS));
@@ -2313,11 +2315,12 @@ static int audio_partial_write_framing(void)
     expected = tc->audio_seq;
     CHECK(setsockopt(g_rs->clients[slot].fd, SOL_SOCKET, SO_SNDBUF, &sndbuf,
                      sizeof(sndbuf)) == 0);
+    uint64_t stamp = capture_ms();
     for (unsigned i = 0;
          (i < 500u) &&
          (g_rs->clients[slot].track[V380_RTSP_TRACK_AUDIO].dropped < 3u);
          i++) {
-        publish_audio();
+        publish_audio_stamped(stamp + ((uint64_t)i * 60u));
     }
     CHECK(g_rs->clients[slot].track[V380_RTSP_TRACK_AUDIO].dropped >= 3u);
     tc->len = 0u; /* nothing before the audio is needed */
@@ -2573,6 +2576,7 @@ static int audio_timeline(void)
     uint32_t slot;
     uint32_t first_ats = 0;
     uint64_t queued_audio = 0;
+    uint64_t stamp = 0;
     rtp_pkt p;
     size_t off = 0;
     int sndbuf = 4096;
@@ -2586,8 +2590,9 @@ static int audio_timeline(void)
     c = &g_rs->clients[slot];
     /* Two frames published back-to-back (< 60 ms apart) advance monotonically
      * by 160 samples per packet instead of overlapping. */
-    publish_audio();
-    publish_audio();
+    stamp = capture_ms();
+    publish_audio_stamped(stamp);
+    publish_audio_stamped(stamp);
     tc_collect(tc);
     off = 0u;
     for (unsigned i = 0; i < (2u * AUDIO_PACKETS); i++) {
@@ -2608,7 +2613,7 @@ static int audio_timeline(void)
     CHECK(c->q_bytes > 0u);
     c->queued_since_ms -= 3000u;
     queued_audio = c->track[V380_RTSP_TRACK_AUDIO].packets;
-    publish_audio();
+    publish_audio_stamped(stamp + 180u);
     CHECK((c->track[V380_RTSP_TRACK_AUDIO].packets == queued_audio) &&
           (c->track[V380_RTSP_TRACK_AUDIO].dropped == 1u));
     tc_close(tc);
@@ -2724,7 +2729,6 @@ static int capture_clock_timeline(void)
     uint64_t audio_dropped =
         g_rs->stream_stats[0u][V380_STREAM_SD].audio_dropped;
     uint32_t audio_next = g_rs->timeline[0u][V380_STREAM_SD].audio_next;
-    CHECK(g_rs->timeline[0u][V380_STREAM_SD].audio_skip_us >= 60000u);
     publish_audio_stamped(stamp + 3600000u + 85u);
     CHECK(g_rs->stream_stats[0u][V380_STREAM_SD].audio_dropped ==
           audio_dropped + 1u);

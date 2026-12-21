@@ -539,7 +539,7 @@ static int timeline_stall_and_catch_up(void)
     CHECK(tl_audio(&tl, 48u, TL_T0 + 3168100u, &start));
     CHECK(start ==
           v380_rtp_audio_ts_from_us(TL_T0, 0u) + (48u * TL_AUDIO_TICKS));
-    CHECK(!tl.broken && (tl.audio_skip_us == 0u));
+    CHECK(!tl.broken);
     return 0;
 }
 
@@ -580,12 +580,59 @@ static int timeline_slow_clock_drift_keeps_audio_bounded(void)
         int64_t mapped = (int64_t)(acap * 1000u) + tl.anchor;
         uint32_t natural = v380_rtp_audio_ts_from_us((uint64_t)mapped, 0u);
         int32_t lead = (int32_t)(start - natural);
-        CHECK((lead >= 0) && (lead <= (int32_t)TL_AUDIO_TICKS));
+        CHECK((lead >= -(int32_t)TL_AUDIO_TICKS) &&
+              (lead <= (int32_t)TL_AUDIO_TICKS));
     }
     CHECK((drops >= 10u) && (drops <= 20u));
     CHECK(emitted > 9000u);
     CHECK(!tl.broken);
-    CHECK(tl.audio_skip_us < (uint64_t)TL_AUDIO_TICKS * 125u);
+    return 0;
+}
+
+/* A camera whose audio frames arrive 0.21 % faster than their nominal 60 ms
+ * RTP duration, with its real 30/90 and 0/120 stamp jitter, while capture
+ * timestamps and the publish clock stay on the same wall time (no video
+ * pull-downs). The audio timeline must drop whole frames without adding
+ * gap jumps or drifting ahead of the capture timeline. */
+static int timeline_audio_clock_drift_without_pull_downs(void)
+{
+    static const uint64_t prefix[8] = {0u,   60u,  120u, 150u,
+                                       240u, 240u, 360u, 420u};
+    v380_rtp_timeline tl;
+    v380_rtp_timeline_reset(&tl);
+    uint32_t drops = 0u;
+    uint32_t emitted = 0u;
+    uint32_t last_next = 0u;
+    bool have_next = false;
+    for (uint32_t j = 0u; j < 10000u; j++) {
+        uint64_t offset_ms = (((uint64_t)j / 8u) * 479u) + prefix[j % 8u];
+        uint64_t now = TL_T0 + (offset_ms * 1000u);
+        if ((j % 15u) == 0u) {
+            (void)v380_rtp_timeline_video(&tl, TL_BASE_MS + offset_ms, now);
+        }
+        uint32_t start = 0u;
+        if (!v380_rtp_timeline_audio(&tl, TL_BASE_MS + offset_ms, now, 3u,
+                                     &start)) {
+            drops++;
+            continue;
+        }
+        emitted++;
+        if (have_next) {
+            CHECK(start == last_next);
+        }
+        last_next = start + TL_AUDIO_TICKS;
+        have_next = true;
+        int64_t mapped =
+            (int64_t)((TL_BASE_MS + offset_ms) * 1000u) + tl.anchor;
+        uint32_t natural = v380_rtp_audio_ts_from_us((uint64_t)mapped, 0u);
+        int32_t lead = (int32_t)(start - natural);
+        CHECK((lead >= -(int32_t)TL_AUDIO_TICKS) &&
+              (lead <= (int32_t)TL_AUDIO_TICKS));
+    }
+    CHECK((drops >= 15u) && (drops <= 25u));
+    CHECK(emitted + drops == 10000u);
+    CHECK(!tl.broken);
+    CHECK(tl.adjust == V380_RTP_TL_ADJUST_NONE);
     return 0;
 }
 
@@ -740,6 +787,7 @@ int main(void)
     RUN(timeline_audio_jitter_and_gaps);
     RUN(timeline_pull_down_and_audio_skip);
     RUN(timeline_slow_clock_drift_keeps_audio_bounded);
+    RUN(timeline_audio_clock_drift_without_pull_downs);
     RUN(timeline_stall_and_catch_up);
     RUN(timeline_reanchors_on_persistent_lag);
     RUN(timeline_camera_clock_steps);

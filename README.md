@@ -207,10 +207,11 @@ run for 15 seconds each; `FUZZ_SECONDS` lengthens a run.
   jittery as the link. Please report the camera model and firmware.
 - `timeline_adjusted ... reason=pull_down` in the log. A unit arrived more
   than 100 ms sooner after its capture than the first unit of the session
-  did, so the timeline was brought down. Small pull-downs accumulate until
-  they cover an audio frame, which is then skipped whole and counted in
-  `rtsp_audio_dropped`: on a camera whose capture clock runs slightly fast
-  this happens periodically and keeps audio from drifting ahead of video.
+  did, so the timeline was brought down. Audio already sent stays, so audio
+  frames that are more than one frame ahead of the capture timeline are
+  skipped whole and counted in `rtsp_audio_dropped`; this also happens
+  periodically on a camera whose audio frames arrive slightly faster than
+  their nominal 60 ms duration and keeps audio from drifting ahead of video.
   Now and then is normal on a changing link; `reason=step` means the
   camera's clock was corrected and costs nothing.
 - A PTZ move does nothing. PTZ is offered only for cameras that log `ptz=1`

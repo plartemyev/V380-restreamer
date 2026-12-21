@@ -217,9 +217,8 @@ typedef struct {
     uint64_t video_packets; /* RTP video packets queued for subscribers */
     uint64_t video_dropped; /* video frames dropped under backpressure */
     uint64_t audio_packets; /* RTP audio packets queued for subscribers */
-    /* Audio frames dropped: under backpressure, or when the RTP timeline's
-     * accumulated pull-down debt skips a whole frame before audio already
-     * sent. */
+    /* Audio frames dropped: under backpressure, or when audio already sent
+     * is more than one frame ahead of the capture timeline. */
     uint64_t audio_dropped;
 } v380_rtsp_stream_stats;
 
@@ -391,9 +390,9 @@ void v380_rtsp_publish(v380_rtsp_server *rs, v380_loop *loop, uint32_t camera,
  * 20 ms G.711 A-law packets, placed on the same capture-clock timeline as
  * the video by their media-header timestamp capture_ms. Audio has no
  * keyframe gate and goes through the bounded audio queue of each client; a
- * queue that cannot hold the whole frame drops it. A frame that the timeline's
- * accumulated pull-down debt places before audio already sent is dropped here
- * for every client. */
+ * queue that cannot hold the whole frame drops it. A frame dropped because
+ * audio already sent is more than one frame ahead of the capture timeline is
+ * counted here for the stream. */
 void v380_rtsp_publish_audio(v380_rtsp_server *rs, v380_loop *loop,
                              uint32_t camera, v380_stream_kind quality,
                              const uint8_t *pcm, size_t packets,

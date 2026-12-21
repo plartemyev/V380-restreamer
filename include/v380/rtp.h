@@ -123,7 +123,7 @@ typedef struct {
     int64_t adjust_us; /* by how much the anchor last moved, signed */
     uint32_t video_last; /* RTP timestamp of the last video unit */
     uint32_t audio_next; /* RTP timestamp where the next audio frame starts */
-    uint64_t audio_skip_us; /* audio-clock us a pull-down takes out of it */
+    uint32_t audio_drop_ticks; /* RTP ticks skipped by dropped audio frames */
     v380_rtp_timeline_adjust adjust; /* the last adjustment, uncleared */
     uint8_t suspect; /* consecutive units with an unusable interval */
     uint8_t lagging; /* trailing video units that are not catching up */
@@ -147,9 +147,9 @@ uint32_t v380_rtp_timeline_video(v380_rtp_timeline *tl, uint64_t capture_ms,
 
 /* Places an audio frame of packets 20 ms packets stamped capture_ms on the
  * same timeline: *start receives the RTP timestamp (8 kHz) of its first
- * packet and the result is true. Pull-downs accumulate as debt; false when
- * the debt covers a whole frame that belongs before audio already sent, so
- * the caller drops it and the remainder stays below one frame. */
+ * packet and the result is true. False when audio already sent is more than
+ * one frame ahead of the capture timeline (a fast camera audio clock or a
+ * pulled-down timeline): the caller drops the whole frame. */
 [[nodiscard]] bool v380_rtp_timeline_audio(v380_rtp_timeline *tl,
                                            uint64_t capture_ms, uint64_t now_us,
                                            uint32_t packets, uint32_t *start);

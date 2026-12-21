@@ -526,9 +526,11 @@ mock camera and unit tests are built from the spec, not from copied code.
   packets; the frame starts on the capture-clock timeline it shares with
   video (section 11.4) and the timestamp increments by 160 per packet; marker
   0; per-track sequence and SSRC. A frame follows the audio already sent
-  contiguously: the camera's audio stamps jitter by up to a frame. Pull-downs
-  of the shared timeline accumulate as debt and drop whole frames once the
-  debt covers one, keeping audio from drifting ahead of video.
+  contiguously: the camera's audio stamps jitter by up to a frame. When audio
+  already sent is more than one frame ahead of the shared capture timeline
+  (a fast camera audio clock or a pulled-down timeline), the frame is dropped
+  whole and the skipped ticks are remembered so the camera's stamp jitter is
+  not mistaken for a gap, keeping audio from drifting ahead of video.
 - Startup: audio starts at the next frame after PLAY; no keyframe gate. Drop at
   most one pre-PLAY frame.
 - The camera sends audio regardless of cmd 301 offset 22 (tested `0`, `0x1000`,
@@ -649,11 +651,13 @@ later minor release; v1 keeps the explicit path.
     more than 100 ms, pulls the timeline down to that limit: a leading
     timeline makes a client that schedules by sender reports hold every unit.
     The audio already sent stays, so the audio skips whole frames until it
-    fits again. The pull-down debt accumulates in microseconds across frames:
-    a whole frame is dropped once the debt covers it (`rtsp_audio_dropped`)
-    and the remainder is kept, so residual audio lead stays below one 60 ms
-    frame. This catches a camera clock that runs slightly fast, whose many
-    sub-frame pulls would otherwise let audio race ahead of video.
+    fits again. The audio check is against the mapped capture time, not only
+    the anchor: when `audio_next` is more than one 60 ms frame ahead of it
+    (a pulled-down timeline, or a camera whose audio frames arrive faster
+    than their nominal 60 ms RTP duration), the frame is dropped
+    (`rtsp_audio_dropped`); the ticks of dropped frames are added to the gap
+    reference so normal audio-stamp jitter does not read as a camera gap, and
+    the residual stays within one frame.
   - Trailing the service clock costs nothing and is left alone: a stall
     delivers its frames late and in a burst, and they keep their capture
     times. A timeline that trails by more than 1 s for five video units
@@ -1194,9 +1198,10 @@ clean neighbours are not.
   SSRC.
 - Capture-clock timeline (`v380_rtp_timeline`): capture intervals survive
   arrival jitter and a stall with a catch-up burst; both tracks share it;
-  a leading unit pulls it down and accumulated debt skips whole audio
-  frames, including under slow clock drift; a lag that stays
-  re-anchors it; a capture clock that steps is corrected on either track;
+  a leading unit pulls it down and audio more than one frame ahead of the
+  capture timeline drops whole frames, including under slow audio clock
+  drift with stamp jitter; a lag that stays re-anchors it; a capture clock
+  that steps is corrected on either track;
   a stuck one is abandoned; a reset starts over. At the server: a unit
   reaches subscribers with its capture time, and a stream that went down
   starts a new timeline. A sender report's RTP timestamp is its track's
